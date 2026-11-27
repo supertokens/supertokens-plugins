@@ -1491,13 +1491,26 @@ export async function shouldLinkRowndAccounts(
   }
   const accountInfo = { ...newAccountInfo, email };
 
+  const normalizedEmail = email.trim().toLowerCase();
+  const reuseThirdPartyCache =
+    getPluginConfig()?.metadataMode === "canonical" &&
+    accountInfo.thirdParty !== undefined;
   const matchingUsers = existingUser
     ? [existingUser]
-    : await SuperTokens.listUsersByAccountInfo(
+    : (await SuperTokens.listUsersByAccountInfo(
       tenantId,
-      { email },
+      reuseThirdPartyCache
+        ? { email, thirdParty: accountInfo.thirdParty }
+        : { email },
       true,
       userContext,
+    )).filter((user) =>
+      !reuseThirdPartyCache ||
+      user.loginMethods.some(
+        (method) =>
+          method.tenantIds.includes(tenantId) &&
+          method.email?.trim().toLowerCase() === normalizedEmail,
+      ),
     );
 
   if (newAccountInfo.recipeId === "passwordless" && matchingUsers.length === 1 &&
@@ -1626,7 +1639,7 @@ async function hasAuthenticationEmailForTenant(
   userContext?: Record<string, any>,
 ) {
   if (isSyntheticEmail(email)) return false;
-  const metadata = (await inspectLinkedUserMetadata(user.id, userContext, user))
+  const metadata = (await inspectUserPresentationMetadata(user.id, userContext, user))
     .combinedMetadata;
   const canonical = resolveEmailForAuthentication({
     user,

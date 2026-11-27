@@ -755,14 +755,20 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
         token, rid: "thirdparty",
         body: { thirdPartyId: OFFLINE_PROVIDER_ID, oAuthTokens: { thirdPartyUserId: providerId, email } },
       });
-    const expectedOwner = mode === "canonical" ? donorId : guestId;
     expect({ status: response.status, body: await response.json() }).toMatchObject({
-      status: 200, body: { status: "OK", createdNewRecipeUser: false, user: { id: expectedOwner } },
+      status: 200, body: { status: "OK", createdNewRecipeUser: false, user: { id: guestId } },
     });
-    expect(await SuperTokens.getUser(donorId)).toMatchObject({ id: expectedOwner, isPrimaryUser: mode === "compatibility" });
-    expect((await SuperTokens.getUser(guestId))?.loginMethods).toHaveLength(mode === "canonical" ? 1 : 2);
+    expect(await SuperTokens.getUser(donorId)).toMatchObject({ id: guestId, isPrimaryUser: true });
+    expect((await SuperTokens.getUser(guestId))?.loginMethods).toHaveLength(2);
     expect((await UserMetadata.getUserMetadata(donorId)).metadata).toMatchObject({ preference: "donor-owned" });
-    if (mode === "canonical") expect((await sessionFrom(response)).getUserId()).toBe(donorId);
+    expect((await sessionFrom(response)).getUserId()).toBe(guestId);
+    if (mode === "canonical") {
+      expect((await UserMetadata.getUserMetadata(guestId)).metadata).toMatchObject({ preference: "donor-owned" });
+      const readStart = coreCalls.length;
+      const profile = await getUserById(guestId);
+      expect(profile.meta).toMatchObject({ preference: "donor-owned" });
+      expect(countCoreCalls(coreCalls.slice(readStart))).not.toHaveProperty("GET /recipe/userid/map");
+    }
   });
 
   it.each(["canonical", "compatibility"] as const)("characterizes historical-email passwordless sign-in in %s mode", async (mode) => {
@@ -778,19 +784,12 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
 
     const response = await consumePasswordlessCode(email);
     const body = await response.json();
-    if (mode === "canonical") {
-      expect({ status: response.status, body }).toEqual({
-        status: 200, body: { status: "SIGN_IN_UP_NOT_ALLOWED", reason: "No existing account found" },
-      });
-      expect(response.headers.get("st-access-token")).toBeNull();
-    } else {
-      expect({ status: response.status, body }).toMatchObject({ status: 200, body: { status: "OK", createdNewRecipeUser: true } });
-      expect((await sessionFrom(response)).getUserId()).toBe(ownerId);
-    }
+    expect({ status: response.status, body }).toMatchObject({ status: 200, body: { status: "OK", createdNewRecipeUser: true } });
+    expect((await sessionFrom(response)).getUserId()).toBe(ownerId);
     expect(await SuperTokens.listUsersByAccountInfo("public", { email }, true)).toEqual([
       expect.objectContaining({ id: ownerId, loginMethods: expect.any(Array) }),
     ]);
-    expect((await SuperTokens.getUser(ownerId))?.loginMethods).toHaveLength(mode === "canonical" ? 1 : 2);
+    expect((await SuperTokens.getUser(ownerId))?.loginMethods).toHaveLength(2);
   });
 
   async function presentation(sdkId: string, mode: "compatibility" | "canonical", tenantId: string) {
@@ -1018,7 +1017,7 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
     await migrationParity(rowndId, "credentials");
   }, 60_000);
 
-  it.each(["compatibility", "dual-write"] as const)("budgets a completed-owner migration in %s mode", async (mode) => {
+  it.each(["compatibility", "dual-write", "canonical"] as const)("budgets a completed-owner migration in %s mode", async (mode) => {
     blockNonLoopbackRequests();
     initialize(mode, "credentials");
     const rowndId = `rownd-${randomUUID()}`;
@@ -1029,5 +1028,120 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
     const counts = countCoreCalls(coreCalls.slice(start));
     console.info("completed-owner migration Core calls", JSON.stringify({ mode, counts }));
     expect(counts).not.toHaveProperty("PUT /recipe/user/metadata");
+  }, 60_000);
+
+  it("auto-links first-time thirdparty sign-in to an existing verified passwordless account in canonical mode without hot-path mapping calls", async () => {
+    blockNonLoopbackRequests();
+    initialize("canonical");
+    const email = `${randomUUID()}@example.com`;
+    const existing = await Passwordless.signInUp({ tenantId: "public", email });
+    if (existing.status !== "OK") throw new Error("Passwordless seed failed");
+    await updateUserData(existing.user.id, { first_name: "PrimaryEdit" }, "public");
+
+    const providerId = randomUUID();
+    const linkStart = coreCalls.length;
+    const response = await request("/signinup", {
+      rid: "thirdparty",
+      body: { thirdPartyId: OFFLINE_PROVIDER_ID, oAuthTokens: { thirdPartyUserId: providerId, email } },
+    });
+    expect({ status: response.status, body: await response.json() }).toMatchObject({
+      status: 200,
+      body: { status: "OK", createdNewRecipeUser: true, user: { id: existing.user.id } },
+    });
+    const session = await sessionFrom(response);
+    expect(session.getUserId()).toBe(existing.user.id);
+    expect((await SuperTokens.getUser(existing.user.id))?.loginMethods).toHaveLength(2);
+    // Brand-new thirdparty donor has empty metadata, so linkAccounts adds zero metadata writes.
+    expect(countCoreCalls(coreCalls.slice(linkStart))).not.toHaveProperty("PUT /recipe/user/metadata");
+    expect(countCoreCalls(coreCalls.slice(linkStart))).not.toHaveProperty("GET /recipe/userid/map");
+
+    // Subsequent protected profile read stays on the 3-call canonical budget (0 mappings).
+    const readStart = coreCalls.length;
+    expect(await profileRequest(session.getAccessToken(), "GET")).toMatchObject({
+      status: "OK",
+      data: { user_id: existing.user.id, email, first_name: "PrimaryEdit" },
+    });
+    expect(countCoreCalls(coreCalls.slice(readStart))).toEqual({
+      "POST /recipe/session/verify": 1,
+      "GET /user/id": 1,
+      "GET /recipe/user/metadata": 1,
+    });
+  }, 60_000);
+
+  it("migrates, reconciles canonical-edited users, serves keys-only exchange, and fails closed on republish failure in canonical mode", async () => {
+    blockNonLoopbackRequests();
+    initialize("canonical", "credentials");
+
+    // 1. Bulk-importing a new Rownd user directly in canonical mode publishes its presentation.
+    const imported = `rownd-${randomUUID()}`;
+    const importedEmail = `${randomUUID()}@example.com`;
+    // 2. Reconciling an existing unmapped user with an app variant in canonical mode.
+    const reconciled = `rownd-${randomUUID()}`;
+    const reconciledEmail = `${randomUUID()}@example.com`;
+    const existing = await Passwordless.signInUp({ tenantId: "public", email: reconciledEmail });
+    if (existing.status !== "OK") throw new Error("Passwordless seed failed");
+
+    // 3. Fail-closed candidate when republish fails in canonical mode.
+    const failing = `rownd-${randomUUID()}`;
+    const failingEmail = `${randomUUID()}@example.com`;
+    await Passwordless.signInUp({ tenantId: "public", email: failingEmail });
+
+    serveRowndProfiles(new Map([
+      [imported, rowndProfile(imported, importedEmail, "Imported first")],
+      [reconciled, rowndProfile(reconciled, reconciledEmail, "Rownd first")],
+      [failing, rowndProfile(failing, failingEmail, "Failing first")],
+    ]));
+
+    await migrate(imported);
+    const readStart = coreCalls.length;
+    expect(await getUserById(imported)).toMatchObject({
+      data: { user_id: imported, email: importedEmail, first_name: "Imported first", custom: { migrated: { nested: true } } },
+    });
+    expect(countCoreCalls(coreCalls.slice(readStart))).not.toHaveProperty("GET /recipe/userid/map");
+
+    const reconciledResponse = await request("/plugin/rownd/migrate?app_variant_id=added", { token: reconciled });
+    expect({ status: reconciledResponse.status, body: await reconciledResponse.json() }).toEqual({ status: 200, body: { status: "OK" } });
+    const reconciledSession = await sessionFrom(reconciledResponse);
+    expect(reconciledSession.getUserId()).toBe(reconciled);
+    expect(reconciledSession.getAccessTokenPayload()).toMatchObject({ first_name: "Rownd first" });
+    expect(await SuperTokens.getUserIdMapping({ userId: reconciled, userIdType: "EXTERNAL" }))
+      .toMatchObject({ status: "OK", superTokensUserId: existing.user.id });
+    expect(await getUserById(reconciled)).toMatchObject({
+      data: { user_id: reconciled, email: reconciledEmail, first_name: "Rownd first", last_name: "Migrated last" },
+      attributes: { "rownd:app_variants": ["existing", "added"] },
+    });
+
+    // Post-migration canonical edits are preserved when a completed owner migrates again (0 metadata PUTs).
+    await updateUserPresentationMetadata(reconciled, { first_name: "PostMigrationEdit" });
+    const repeatStart = coreCalls.length;
+    await migrate(reconciled);
+    expect(countCoreCalls(coreCalls.slice(repeatStart))).not.toHaveProperty("PUT /recipe/user/metadata");
+    expect((await getUserById(reconciled)).data.first_name).toBe("PostMigrationEdit");
+
+    // Keys-only session exchange works in canonical mode with zero metadata writes.
+    initialize("canonical", "keys-only");
+    const keysOnlyStart = coreCalls.length;
+    await migrate(reconciled, "/plugin/migrate-session");
+    expect(countCoreCalls(coreCalls.slice(keysOnlyStart))).not.toHaveProperty("PUT /recipe/user/metadata");
+
+    // Fail-closed: a republish failure in canonical mode revokes the created session and returns 400.
+    initialize("canonical", "credentials");
+    const realUpdate = UserMetadata.updateUserMetadata.bind(UserMetadata);
+    const failRepublish = vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(async (id, patch, context) => {
+      if (id === failing && Object.prototype.hasOwnProperty.call(patch, "original_rownd_user")) {
+        throw new Error("Canonical republish write failure");
+      }
+      return realUpdate(id, patch, context);
+    });
+    try {
+      const failedResponse = await request("/plugin/rownd/migrate", { token: failing });
+      expect({ status: failedResponse.status, body: await failedResponse.json() }).toEqual({
+        status: 400, body: { status: "ERROR", message: "Migration failed" },
+      });
+      expect(failedResponse.headers.get("st-access-token")).toBeNull();
+      expect(await Session.getAllSessionHandlesForUser(failing)).toEqual([]);
+    } finally {
+      failRepublish.mockRestore();
+    }
   }, 60_000);
 });

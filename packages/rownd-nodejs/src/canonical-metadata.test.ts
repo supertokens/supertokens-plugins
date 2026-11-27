@@ -65,13 +65,13 @@ describe("static presentation metadata configuration", () => {
     expect(getPluginConfig()?.metadataMode).toBe(mode);
   });
 
-  it.each([undefined, false])(
-    "rejects canonical mode with credentials unless migration is explicitly disabled: %s",
-    (disableRowndUserMigration) => {
-      expect(() => init({ metadataMode: "canonical", disableRowndUserMigration,
-        rowndAppKey: "key", rowndAppSecret: "secret", rowndAppId: "app",
-      })).toThrow("canonical metadata mode requires Rownd user migration to be disabled");
-    });
+  it.each([
+    { name: "with credentials", credentials: { rowndAppKey: "key", rowndAppSecret: "secret" } },
+    { name: "keys-only", credentials: {} },
+  ])("keeps migration enabled in canonical mode $name", ({ credentials }) => {
+    init({ metadataMode: "canonical", rowndAppId: "app", ...credentials });
+    expect(getPluginConfig()).toMatchObject({ metadataMode: "canonical", disableRowndUserMigration: false });
+  });
 
   it.each([
     { name: "with credentials", credentials: { rowndAppKey: "key", rowndAppSecret: "secret" } },

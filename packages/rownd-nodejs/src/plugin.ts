@@ -46,6 +46,7 @@ import {
   applyRowndOAuthResourceParams,
   buildRowndOAuthPayload,
   buildRowndOAuthUserInfo,
+  getRawUserMetadata,
   normalizeRowndOAuthScopes,
   doesRowndAccountInfoExist,
   findHistoricalEmailOwner,
@@ -55,6 +56,10 @@ import {
   type PasswordlessAuthSnapshot,
   shouldLinkRowndAccounts,
 } from "./rownd-compatibility";
+import {
+  mergeDonorMetadataIntoCanonicalOwner,
+  republishAfterMigration,
+} from "./canonical-republish";
 import { setRowndClient, setRowndTokenValidator } from "./rownd-repository";
 import { createRowndTokenValidator } from "./rownd-token-validator";
 import {
@@ -1159,6 +1164,41 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
           },
           accountlinking: {
             recipeInitRequired: true,
+            functions: (originalImplementation) => ({
+              ...originalImplementation,
+              linkAccounts: async (input) => {
+                const result = await originalImplementation.linkAccounts(input);
+                const mode = pluginConfig.metadataMode;
+                if (
+                  (mode === "canonical" || mode === "dual-write") &&
+                  result.status === "OK" &&
+                  !result.accountsAlreadyLinked
+                ) {
+                  const donorId = input.recipeUserId.getAsString();
+                  if (donorId !== result.user.id) {
+                    const donorMetadata = await getRawUserMetadata(donorId, input.userContext);
+                    if (Object.keys(donorMetadata).length > 0) {
+                      const effectiveConfig = getConfigForUserContext(input.userContext) ?? pluginConfig;
+                      if (mode === "canonical") {
+                        await mergeDonorMetadataIntoCanonicalOwner({
+                          primaryUserId: result.user.id,
+                          donorMetadata,
+                          userContext: input.userContext,
+                          config: effectiveConfig,
+                        });
+                      } else {
+                        await republishAfterMigration({
+                          userId: result.user.id,
+                          userContext: input.userContext,
+                          config: effectiveConfig,
+                        });
+                      }
+                    }
+                  }
+                }
+                return result;
+              },
+            }),
             config: (config) => {
               const originalShouldDoAutomaticAccountLinking =
                 config.shouldDoAutomaticAccountLinking;
@@ -1166,10 +1206,6 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
               return {
                 ...config,
                 shouldDoAutomaticAccountLinking: accountLinkingDecision = async (...input) => {
-                  if (pluginConfig.metadataMode === "canonical") {
-                    return { shouldAutomaticallyLink: false };
-                  }
-
                   if (input[4]?.rowndDisableAutomaticAccountLinking === true) {
                     return {
                       shouldAutomaticallyLink: false,
@@ -1394,11 +1430,6 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
     (config: RowndPluginConfig) => {
       if (config.metadataMode !== undefined && !["compatibility", "dual-write", "canonical"].includes(config.metadataMode)) {
         throw new Error("metadataMode must be compatibility, dual-write or canonical in plugin config");
-      }
-      // Migration writes alias records canonical mode never reads. Dual-write republishes
-      // each migrated owner's presentation instead (see canonical-republish.ts).
-      if (config.metadataMode === "canonical" && config.disableRowndUserMigration !== true) {
-        throw new Error(`${config.metadataMode} metadata mode requires Rownd user migration to be disabled`);
       }
       const telemetryProvider = (
         config.telemetry as { provider?: unknown } | undefined

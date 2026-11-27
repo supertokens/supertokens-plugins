@@ -326,8 +326,9 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
     let user: Awaited<ReturnType<typeof SuperTokens.getUser>>;
     let recipeUserId:
       Parameters<typeof Session.createNewSession>[3] | undefined;
-    // Set once the request may write owner state; dual-write converges it afterwards.
+    // Set once the request may write owner state; dual-write/canonical converges it afterwards.
     let republish: (() => Promise<unknown>) | undefined;
+    let republished = false;
 
     try {
       res.setHeader("x-rownd-migration-request-id", telemetry.requestId, false);
@@ -459,6 +460,15 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
       }
 
       telemetry.superTokensUserId = superTokensUserId;
+      if (resolved.config.metadataMode === "canonical") {
+        const alreadyPublishedInCanonicalMode =
+          plan.status === "NOOP" &&
+          discovery.metadataById.get(ownerId)?.original_rownd_user !== undefined;
+        republished = true;
+        if (!alreadyPublishedInCanonicalMode) {
+          await republish();
+        }
+      }
       telemetry.stage = "app_variant_metadata";
       if (superTokensUserId) {
         await recordRowndAppVariantForUser(
@@ -550,15 +560,20 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
         throw error;
       }
       for (const write of responseWrites) write();
+      if (!republished) {
+        republished = true;
+        await republish();
+      }
 
       telemetry.sessionCreated = true;
       telemetry.canonicalRowndUserId = consolidatedAlias?.canonicalRowndId ?? rowndUserId;
-      await republish();
       telemetry.emit("terminal", "session_created");
 
       return { status: "OK" as const };
     } catch (error) {
-      await republish?.();
+      if (!republished && republish) {
+        await republish().catch(() => {});
+      }
       if (error instanceof RowndLegacyUserNotFoundError) {
         telemetry.emit("terminal", "rownd_user_not_found", "error", error);
         return { status: "ERROR" as const, code: error.code, message: error.message };

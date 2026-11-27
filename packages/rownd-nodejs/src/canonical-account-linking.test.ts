@@ -36,32 +36,42 @@ function configureLinking(metadataMode?: RowndPluginConfig["metadataMode"]) {
   return { decide: () => shouldDoAutomaticAccountLinking!(...input), appDecision, input };
 }
 
-it("denies automatic linking in canonical mode before Rownd or the app decides", async () => {
-  rowndDecision.mockResolvedValue(undefined);
-  const { decide, appDecision } = configureLinking("canonical");
+it.each(["canonical", "dual-write", "compatibility", undefined] as const)(
+  "defers to Rownd and the app for automatic linking in %s mode",
+  async (metadataMode) => {
+    rowndDecision.mockResolvedValue(undefined);
+    const { decide, appDecision, input } = configureLinking(metadataMode);
 
-  await expect(decide()).resolves.toEqual({ shouldAutomaticallyLink: false });
-  expect(rowndDecision).not.toHaveBeenCalled();
-  expect(appDecision).not.toHaveBeenCalled();
-});
+    await expect(decide()).resolves.toEqual({
+      shouldAutomaticallyLink: true,
+      shouldRequireVerification: true,
+    });
+    expect(rowndDecision.mock.calls).toEqual([[input]]);
+    expect(appDecision.mock.calls).toEqual([input]);
+  },
+);
 
-it("defers to the app in default compatibility mode when Rownd has no decision", async () => {
-  rowndDecision.mockResolvedValue(undefined);
-  const { decide, appDecision, input } = configureLinking();
+it.each(["canonical", "compatibility"] as const)(
+  "keeps the Rownd decision ahead of the app in %s mode",
+  async (metadataMode) => {
+    const result = { shouldAutomaticallyLink: true, shouldRequireVerification: false };
+    rowndDecision.mockResolvedValue(result);
+    const { decide, appDecision } = configureLinking(metadataMode);
+
+    await expect(decide()).resolves.toEqual(result);
+    expect(appDecision).not.toHaveBeenCalled();
+  },
+);
+
+it("honors explicit rowndDisableAutomaticAccountLinking in canonical mode", async () => {
+  rowndDecision.mockResolvedValue({ shouldAutomaticallyLink: true, shouldRequireVerification: false });
+  const { decide, appDecision, input } = configureLinking("canonical");
+  input[4].rowndDisableAutomaticAccountLinking = true;
 
   await expect(decide()).resolves.toEqual({
-    shouldAutomaticallyLink: true,
-    shouldRequireVerification: true,
+    shouldAutomaticallyLink: false,
+    shouldRequireVerification: false,
   });
-  expect(rowndDecision.mock.calls).toEqual([[input]]);
-  expect(appDecision.mock.calls).toEqual([input]);
-});
-
-it("keeps the Rownd decision ahead of the app in compatibility mode", async () => {
-  const result = { shouldAutomaticallyLink: true, shouldRequireVerification: false };
-  rowndDecision.mockResolvedValue(result);
-  const { decide, appDecision } = configureLinking("compatibility");
-
-  await expect(decide()).resolves.toEqual(result);
+  expect(rowndDecision).not.toHaveBeenCalled();
   expect(appDecision).not.toHaveBeenCalled();
 });

@@ -22,14 +22,17 @@ import {
   isDualWriteMetadataMode,
   isIdentityField,
   isInternalMetadataField,
+  mergeMissingValues,
+  ROWND_APP_VARIANTS_KEY,
+  ROWND_PROFILE_AUTHORITY_PREFIX,
   type LinkedUserMetadataInspection,
   type RowndMetadata,
   type SuperTokensUser,
 } from "./rownd-compatibility";
 import { assembleUserProfile } from "./supertokens-repository";
 import type { MigrationTelemetry } from "./telemetry/migrationTelemetry";
-import type { RowndPluginNormalisedConfig } from "./types";
-import { clearSuperTokensCoreCallCache, isJsonRecord, type JsonRecord } from "./utils";
+import type { RowndPluginNormalisedConfig, RowndUser } from "./types";
+import { clearSuperTokensCoreCallCache, getStringList, isJsonRecord, type JsonRecord } from "./utils";
 
 export type CanonicalRepublishResult =
   | { status: "UNCHANGED" }
@@ -66,9 +69,44 @@ function assertSafeJson(value: unknown): void {
   refuse("unsupported-json");
 }
 
-function validateRecord(metadata: RowndMetadata, primaryUserId: string) {
+function mergeAppVariantOverlays(base: unknown, extra: unknown): JsonRecord | undefined {
+  const baseRecord = isJsonRecord(base) ? base : undefined;
+  const extraRecord = isJsonRecord(extra) ? extra : undefined;
+  if (!baseRecord && !extraRecord) return undefined;
+  const tenants = new Set([
+    ...Object.keys(baseRecord ?? {}),
+    ...Object.keys(extraRecord ?? {}),
+  ]);
+  const merged: JsonRecord = {};
+  for (const tenant of tenants) {
+    merged[tenant] = [...new Set([
+      ...getStringList(baseRecord?.[tenant]),
+      ...getStringList(extraRecord?.[tenant]),
+    ])];
+  }
+  return merged;
+}
+
+function validateRecord(metadata: RowndMetadata, primaryUserId: string, config?: RowndPluginNormalisedConfig) {
   assertSafeJson(metadata);
-  if (Object.keys(metadata).some(isCanonicalReservedMetadataKey)) refuse("reserved-metadata-collision");
+  const allowCanonicalReserved = config?.metadataMode === "canonical";
+  for (const [key, value] of Object.entries(metadata)) {
+    if (!isCanonicalReservedMetadataKey(key)) continue;
+    if (!allowCanonicalReserved) refuse("reserved-metadata-collision");
+    if (key === ROWND_APP_VARIANTS_KEY) {
+      if (!isJsonRecord(value) || Object.values(value).some((entry) =>
+        !Array.isArray(entry) || entry.some((item) => !nonEmptyText(item)))) {
+        refuse("reserved-metadata-collision");
+      }
+    } else if (key.startsWith(ROWND_PROFILE_AUTHORITY_PREFIX)) {
+      const field = key.slice(ROWND_PROFILE_AUTHORITY_PREFIX.length);
+      if (value !== true || !nonEmptyText(field) || field.startsWith("rownd_migration_") ||
+        field.startsWith("rownd_pending_") || isInternalMetadataField(field, config) ||
+        isCanonicalReservedMetadataKey(field) || isIdentityField(field)) {
+        refuse("invalid-authority");
+      }
+    }
+  }
   const plan = metadata[OWNER_PLAN_KEY];
   if ((isJsonRecord(plan) && own(plan, "retiredAliases")) ||
       own(metadata, "rownd_migration_superseded") || own(metadata, orphanCheckpointKey)) {
@@ -76,7 +114,7 @@ function validateRecord(metadata: RowndMetadata, primaryUserId: string) {
   }
   const authority = metadata.rownd_profile_authoritative_fields as unknown;
   if (authority !== undefined && (!Array.isArray(authority) || authority.some((key) => !nonEmptyText(key) ||
-    key.startsWith("rownd_migration_") || key.startsWith("rownd_pending_") || isInternalMetadataField(key) ||
+    key.startsWith("rownd_migration_") || key.startsWith("rownd_pending_") || isInternalMetadataField(key, config) ||
     isCanonicalReservedMetadataKey(key) || isIdentityField(key)) || new Set(authority).size !== authority.length)) {
     refuse("invalid-authority");
   }
@@ -124,7 +162,7 @@ function ownerRecords(inspection: LinkedUserMetadataInspection, destination: Row
 
 // The runtime subset of the offline admission rules. Ownership-graph proofs that
 // need extra Core reads per address are left to the final pre-switch check.
-function validateOwner(inspection: LinkedUserMetadataInspection, destination: RowndMetadata) {
+function validateOwner(inspection: LinkedUserMetadataInspection, destination: RowndMetadata, config?: RowndPluginNormalisedConfig) {
   const user = inspection.user;
   if (!user) refuse("owner-not-found");
   if (inspection.mapping && (inspection.mapping.externalUserId !== user.id ||
@@ -136,8 +174,8 @@ function validateOwner(inspection: LinkedUserMetadataInspection, destination: Ro
     userId === inspection.rowndMetadataSourceUserId && isDeepStrictEqual(metadata, inspection.rowndMetadataSourceMetadata))) {
     refuse("invalid-provenance");
   }
-  for (const { metadata } of records) validateRecord(metadata, inspection.primaryUserId);
-  validateRecord(inspection.combinedMetadata, inspection.primaryUserId);
+  for (const { metadata } of records) validateRecord(metadata, inspection.primaryUserId, config);
+  validateRecord(inspection.combinedMetadata, inspection.primaryUserId, config);
   const ownsEmailMethod = (id: unknown, tenantId?: string) => nonEmptyText(id) && user.loginMethods.some((method) =>
     method.recipeUserId.getAsString() === id && method.email && (tenantId === undefined || method.tenantIds.includes(tenantId)));
   for (const { metadata } of records) {
@@ -153,9 +191,9 @@ function validateOwner(inspection: LinkedUserMetadataInspection, destination: Ro
     metadata.original_rownd_user.data?.user_id === selectedId)
     .map(({ metadata }) => getCanonicalPresentationMetadata({ original_rownd_user: metadata.original_rownd_user! }).original_rownd_user);
   if (selected.some((original) => !isDeepStrictEqual(original, selected[0]))) refuse("ambiguous-original");
-  const combinedAuthority = getAuthoritativeProfileFields(inspection.combinedMetadata);
+  const combinedAuthority = getAuthoritativeProfileFields(inspection.combinedMetadata, config);
   for (const { metadata } of records) {
-    for (const key of getAuthoritativeProfileFields(metadata)) {
+    for (const key of getAuthoritativeProfileFields(metadata, config)) {
       if (!combinedAuthority.includes(key) || own(metadata, key) !== own(inspection.combinedMetadata, key) ||
         !isDeepStrictEqual(metadata[key], inspection.combinedMetadata[key])) refuse("conflicting-authority");
     }
@@ -171,9 +209,23 @@ function validateOwner(inspection: LinkedUserMetadataInspection, destination: Ro
  * compatibility presentation. The patch only touches presentation keys: stale
  * keys are deleted with null, operational members of the record are preserved.
  */
-export function planCanonicalRepublish(inspection: LinkedUserMetadataInspection, destination: RowndMetadata): JsonRecord {
-  validateOwner(inspection, destination);
+export function planCanonicalRepublish(
+  inspection: LinkedUserMetadataInspection,
+  destination: RowndMetadata,
+  config?: RowndPluginNormalisedConfig,
+): JsonRecord {
+  const isCanonicalMode = config?.metadataMode === "canonical";
+  validateOwner(inspection, destination, config);
   const presentation = structuredClone(getCanonicalPresentationMetadata(inspection.combinedMetadata));
+  if (isCanonicalMode) {
+    const mergedVariants = mergeAppVariantOverlays(
+      inspection.primaryMetadata[ROWND_APP_VARIANTS_KEY],
+      destination[ROWND_APP_VARIANTS_KEY],
+    );
+    if (mergedVariants !== undefined) {
+      presentation[ROWND_APP_VARIANTS_KEY] = mergedVariants;
+    }
+  }
   const patch: JsonRecord = {};
   for (const [key, value] of Object.entries(presentation)) {
     // Core deletes a key written as null, so a literal null survives only if already stored.
@@ -200,7 +252,7 @@ export function planCanonicalRepublish(inspection: LinkedUserMetadataInspection,
     }
   }
   for (const [key, value] of Object.entries(patch)) {
-    if (isCanonicalReservedMetadataKey(key)) refuse("reserved-metadata-collision");
+    if (!isCanonicalMode && isCanonicalReservedMetadataKey(key)) refuse("reserved-metadata-collision");
     if (value === null ? !own(destination, key) : isDeepStrictEqual(destination[key], value)) delete patch[key];
   }
   return patch;
@@ -268,16 +320,30 @@ export async function republishCanonicalPresentation(input: {
     const recorded = [{ userId: inspection.primaryUserId, metadata: inspection.primaryMetadata }, ...inspection.linkedMetadata]
       .find(({ userId }) => userId === user.id)?.metadata;
     const destination = recorded ?? await reader.record("metadata", user.id, () => getRawUserMetadata(user.id, input.userContext));
-    const patch = planCanonicalRepublish(inspection, destination);
+    const patch = planCanonicalRepublish(inspection, destination, config);
     const expectedDestination = applyPatch(destination, patch);
     const expected = await inspectLinkedUserMetadata(user.id, {}, user, reader.replay(user.id, expectedDestination));
-    validateOwner(expected, expectedDestination);
-    const compatibility = projectPresentation(user, inspection.combinedMetadata, config, "compatibility");
-    if (!isDeepStrictEqual(projectPresentation(user, expected.combinedMetadata, config, "compatibility"), compatibility)) {
-      refuse("compatibility-drift");
-    }
-    if (!isDeepStrictEqual(projectPresentation(user, expectedDestination, config, "canonical"), compatibility)) {
-      refuse("projection-mismatch");
+    validateOwner(expected, expectedDestination, config);
+    if (config.metadataMode === "canonical") {
+      const mergedVariants = mergeAppVariantOverlays(
+        inspection.primaryMetadata[ROWND_APP_VARIANTS_KEY],
+        destination[ROWND_APP_VARIANTS_KEY],
+      );
+      const canonicalSource: RowndMetadata = mergedVariants === undefined
+        ? inspection.combinedMetadata
+        : { ...inspection.combinedMetadata, [ROWND_APP_VARIANTS_KEY]: mergedVariants };
+      const canonicalBefore = projectPresentation(user, canonicalSource, config, "canonical");
+      if (!isDeepStrictEqual(projectPresentation(user, expectedDestination, config, "canonical"), canonicalBefore)) {
+        refuse("projection-mismatch");
+      }
+    } else {
+      const compatibility = projectPresentation(user, inspection.combinedMetadata, config, "compatibility");
+      if (!isDeepStrictEqual(projectPresentation(user, expected.combinedMetadata, config, "compatibility"), compatibility)) {
+        refuse("compatibility-drift");
+      }
+      if (!isDeepStrictEqual(projectPresentation(user, expectedDestination, config, "canonical"), compatibility)) {
+        refuse("projection-mismatch");
+      }
     }
     if (Object.keys(patch).length === 0) return { status: "UNCHANGED" };
     await UserMetadata.updateUserMetadata(user.id, patch as JSONObject, input.userContext);
@@ -289,10 +355,79 @@ export async function republishCanonicalPresentation(input: {
 }
 
 /**
- * Dual-write convergence after migration writes. The migration outcome is already
- * committed in Core and compatibility reads stay authoritative until the switch,
- * so a refusal or failure here is logged and never fails the caller; the final
- * pre-switch check republishes or reports every owner that did not converge.
+ * Merges presentation metadata from a newly linked donor recipe user into the
+ * primary owner's canonical record without overwriting primary edits or reading
+ * user-ID mappings.
+ */
+export async function mergeDonorMetadataIntoCanonicalOwner(input: {
+  primaryUserId: string;
+  donorMetadata: RowndMetadata;
+  userContext: Record<string, any>;
+  config?: RowndPluginNormalisedConfig;
+}): Promise<CanonicalRepublishResult> {
+  const config = input.config ?? getConfigForUserContext(input.userContext) ?? getPluginConfig();
+  const donorEntries = Object.entries(input.donorMetadata).filter(([key, value]) => {
+    if (value === undefined) return false;
+    if (key === ROWND_APP_VARIANTS_KEY) return isJsonRecord(value);
+    if (isCanonicalReservedMetadataKey(key)) return false;
+    if (key === "original_rownd_user") return isJsonRecord(value);
+    return !isInternalMetadataField(key, config);
+  });
+  if (donorEntries.length === 0) return { status: "UNCHANGED" };
+
+  const primaryMetadata = await getRawUserMetadata(input.primaryUserId, input.userContext);
+  const authoritativeFields = new Set(getAuthoritativeProfileFields(primaryMetadata, config));
+  const patch: JsonRecord = {};
+
+  for (const [key, value] of donorEntries) {
+    if (key === ROWND_APP_VARIANTS_KEY) {
+      const mergedVariants = mergeAppVariantOverlays(primaryMetadata[ROWND_APP_VARIANTS_KEY], value);
+      if (mergedVariants !== undefined && !isDeepStrictEqual(mergedVariants, primaryMetadata[ROWND_APP_VARIANTS_KEY])) {
+        patch[ROWND_APP_VARIANTS_KEY] = mergedVariants;
+      }
+      continue;
+    }
+    if (authoritativeFields.has(key)) continue;
+    if (key === "original_rownd_user") {
+      const donorOriginal = getCanonicalPresentationMetadata({ original_rownd_user: value as RowndUser }).original_rownd_user;
+      if (!isJsonRecord(donorOriginal)) continue;
+      const primaryOriginal = primaryMetadata.original_rownd_user;
+      if (primaryOriginal === undefined) {
+        patch.original_rownd_user = donorOriginal as JsonRecord;
+      } else if (isJsonRecord(primaryOriginal)) {
+        const primaryRowndId = isJsonRecord(primaryOriginal.data) ? primaryOriginal.data.user_id : undefined;
+        const donorRowndId = isJsonRecord(donorOriginal.data) ? donorOriginal.data.user_id : undefined;
+        if (primaryRowndId !== input.primaryUserId || donorRowndId === input.primaryUserId) {
+          const merged = mergeMissingValues(primaryOriginal, donorOriginal);
+          if (!isDeepStrictEqual(merged, primaryOriginal)) {
+            patch.original_rownd_user = merged;
+          }
+        }
+      }
+      continue;
+    }
+    const currentValue = primaryMetadata[key];
+    if (currentValue === undefined) {
+      if (value !== null) patch[key] = value;
+    } else if (isJsonRecord(currentValue) && isJsonRecord(value)) {
+      const merged = mergeMissingValues(currentValue, value);
+      if (!isDeepStrictEqual(merged, currentValue)) {
+        patch[key] = merged;
+      }
+    }
+  }
+
+  if (Object.keys(patch).length === 0) return { status: "UNCHANGED" };
+  await UserMetadata.updateUserMetadata(input.primaryUserId, patch as JSONObject, input.userContext);
+  return { status: "PUBLISHED", keys: Object.keys(patch).sort() };
+}
+
+/**
+ * Converges presentation metadata after migration writes.
+ * In dual-write mode, compatibility reads stay authoritative until the switch,
+ * so a refusal or failure is logged and never fails the caller.
+ * In canonical mode, reads only look at the SDK-visible record, so republish is
+ * required and fail-closed before session credentials are published.
  */
 export async function republishAfterMigration(input: {
   userId: string;
@@ -300,11 +435,19 @@ export async function republishAfterMigration(input: {
   config?: RowndPluginNormalisedConfig;
   telemetry?: MigrationTelemetry;
 }): Promise<CanonicalRepublishResult | { status: "FAILED" } | undefined> {
-  if (!isDualWriteMetadataMode(input.config ?? getPluginConfig())) return undefined;
+  const effectiveConfig = input.config ?? getPluginConfig();
+  const isDualWrite = isDualWriteMetadataMode(effectiveConfig);
+  const isCanonical = effectiveConfig?.metadataMode === "canonical";
+  if (!isDualWrite && !isCanonical) return undefined;
   if (input.telemetry) input.telemetry.stage = "canonical_republish";
   try {
     const result = await republishCanonicalPresentation(input);
     if (result.status === "SKIPPED") {
+      if (isCanonical) {
+        input.telemetry?.emit("transition", `canonical_republish_skipped:${result.reason}`, "error",
+          new CanonicalRepublishRefusal(result.reason));
+        throw new CanonicalRepublishRefusal(result.reason);
+      }
       console.warn(`RowndMigrationPlugin: dual-write canonical republish skipped (${result.reason}); owner is left for the final canonical check.`);
       input.telemetry?.emit("transition", `canonical_republish_skipped:${result.reason}`, "skipped");
     } else if (result.status === "PUBLISHED") {
@@ -312,6 +455,13 @@ export async function republishAfterMigration(input: {
     }
     return result;
   } catch (error) {
+    if (isCanonical) {
+      if (!(error instanceof CanonicalRepublishRefusal)) {
+        input.telemetry?.emit("transition", "canonical_republish_failed", "error",
+          new Error(`Canonical republish failed (${error instanceof Error ? error.name : "unknown"})`));
+      }
+      throw error;
+    }
     // Error messages can carry Core identifiers; log only the error class.
     console.warn(`RowndMigrationPlugin: dual-write canonical republish failed (${error instanceof Error ? error.name : "unknown"}); owner is left for the final canonical check.`);
     input.telemetry?.emit("transition", "canonical_republish_failed", "error",

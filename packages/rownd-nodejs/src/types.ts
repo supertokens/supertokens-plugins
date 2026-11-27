@@ -726,7 +726,9 @@ export interface RowndPluginConfig extends RowndPluginDynamicConfig {
   /**
    * `dual-write` keeps compatibility reads while mirroring presentation writes to the
    * SDK-visible user ID, and republishes owners after Rownd migration requests.
-   * Enable `canonical` only after offline publication; it requires migration disabled.
+   * Enable `canonical` only after offline publication of existing owners; canonical mode
+   * consolidates linked donor metadata on `linkAccounts` and republishes fail-closed
+   * after Rownd migration writes.
    */
   metadataMode?: RowndMetadataMode;
   rowndAppKey?: string;

@@ -145,9 +145,16 @@ the existing mapping discovery and alias merging. Opt in to `"canonical"` only
 after the deployment's complete presentation metadata has been reconciled at the
 **current SDK-visible `user.id`**, including mapped users.
 
-Canonical mode requires `disableRowndUserMigration: true`. Built-in Rownd
-migration/import publication is not a canonical writer; initialization rejects
-that combination instead of leaving converted records stale.
+Rownd user and session migration may remain enabled in canonical mode. After
+`/plugin/rownd/migrate` or `/plugin/migrate-session` with Rownd credentials
+modifies an owner, or after `reconcileUser` changes an owner, the plugin
+republishes that owner's presentation to its SDK-visible `user.id` before
+releasing session credentials. In canonical mode, republishing is fail-closed:
+a refusal or write error revokes the newly created session and fails the
+migration instead of leaving the canonical record stale. Already-published
+completed owners skip republish on repeat migration and preserve any
+post-migration canonical profile edits. Credential-free session exchange
+(without `rowndAppSecret`) works without metadata writes.
 
 Canonical presentation reads use that literal address without mapping discovery
 or alias merging. Empty records/absent fields stay empty/absent; errors propagate
@@ -167,11 +174,14 @@ Profile, field and metadata updates that use these keys or other internal
 plugin fields (such as `original_rownd_user`) are rejected in canonical mode,
 even if the schema marks them writable. In compatibility mode they remain ordinary public keys.
 
-Canonical mode also disables SuperTokens automatic account linking through the
-plugin's `shouldDoAutomaticAccountLinking` override, because a linked donor's
-metadata would not be read. The plugin's explicit verified-email linking still
-runs. Direct application calls to `linkAccounts` or `createPrimaryUser` are not
-covered.
+SuperTokens automatic account linking remains active in canonical mode through
+the plugin's `shouldDoAutomaticAccountLinking` and `accountlinking.functions.linkAccounts`
+overrides. When a newly linked donor recipe user carries presentation metadata,
+the `linkAccounts` override consolidates missing presentation fields (and app
+variants) onto the primary owner's SDK-visible `user.id` without overwriting
+primary authoritative edits or reading user-ID mappings. Brand-new recipe users
+with empty metadata add zero metadata writes, and returning sign-ins keep the
+zero-mapping hot path.
 
 Session verification, tenant/auth-origin checks and operational checkpoint
 handling are unchanged. Before reverting to compatibility, resynchronize legacy
@@ -231,11 +241,11 @@ be handled in the final verify and republish step. The runtime republish does
 not prove the full ownership graph the offline copy checks, so that step stays
 mandatory.
 
-Canonical mode still requires `disableRowndUserMigration: true`. Dual-write
-also rejects profile, field and meta writes to internal or canonical-reserved
-fields, and rejects null values for identity keys such as `google_id`.
-Otherwise compatibility could fall back to a linked value after deletion
-while canonical could not. Account linking stays in compatibility mode.
+Dual-write also rejects profile, field and meta writes to internal or
+canonical-reserved fields, and rejects null values for identity keys such as
+`google_id`. Otherwise compatibility could fall back to a linked value after
+deletion while canonical could not. Account linking consolidates donor metadata
+on `linkAccounts` in both dual-write and canonical modes.
 
 Recommended procedure:
 
@@ -246,7 +256,7 @@ Recommended procedure:
 3. Pause and drain writers, including migration. Verify every owner's compatibility and canonical
    presentations match (profile per tenant, configured session claims, OAuth
    claims and email selection). Republish any owner that differs.
-4. Switch to `metadataMode: "canonical"` with `disableRowndUserMigration: true`.
+4. Switch to `metadataMode: "canonical"` (migration may remain enabled or be disabled via `disableRowndUserMigration: true`).
 
 There is no compare-and-set. Concurrent writes can leave the SDK record stale,
 even if a value flips back to its previous value: a mirror can skip a key
