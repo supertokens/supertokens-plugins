@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import SuperTokens from "supertokens-node";
 import Session, { type SessionInformation } from "supertokens-node/recipe/session";
 import type { SessionContainerInterface } from "supertokens-node/recipe/session/types";
-import type { PluginRouteHandler, SuperTokensPublicConfig } from "supertokens-node/types";
+import type { PluginRouteHandler, SuperTokensPublicConfig, User } from "supertokens-node/types";
 import { z } from "zod";
 import { bufferSessionResponse } from "./buffer-session-response";
 import {
@@ -12,7 +12,7 @@ import {
   resolveConfirmationBypassTarget,
   resolvePluginConfigSnapshot,
 } from "./config";
-import { HUB_LOGIN_PAGE_PATH, PLUGIN_VERSION } from "./constants";
+import { HUB_LOGIN_PAGE_PATH, PLUGIN_VERSION, PUBLIC_TENANT_ID } from "./constants";
 import { RowndSessionHandoffError } from "./errors";
 import { logDebugMessage } from "./logger";
 import type { RowndRouteHandlerDeps } from "./pluginImplementation";
@@ -20,14 +20,10 @@ import { buildRowndAudience } from "./rownd-compatibility";
 import {
   isAnonymousSessionUser,
   readSessionAuthenticationOrigin,
+  SESSION_USER_SNAPSHOT_KEY,
   sessionAuthenticationOrigin,
   withSessionHandoffAuthentication,
 } from "./session-authentication";
-import {
-  isSessionHandoffCarrier,
-  SESSION_HANDOFF_KIND,
-  withSessionHandoffCarrier,
-} from "./session-handoff-carrier";
 import type { RowndTelemetryClient, RowndTelemetryEvent } from "./types";
 import {
   clearSuperTokensCoreCallCache,
@@ -55,9 +51,12 @@ export type CreateSessionHandoffLinkInput = {
   userContext?: JsonRecord;
 };
 
+export const SESSION_HANDOFF_SLOT_KEY = "rownd_session_handoff";
 const TTL_MS = 120_000;
 const INVALID_LINK_MESSAGE = "Invalid or expired handoff link";
-const TOKEN_PATTERN = /^([A-Za-z0-9_-]{1,256})\.([A-Za-z0-9_-]{43})$/;
+const SOURCE_HANDLE_PATTERN = /^[A-Za-z0-9_-]{1,256}$/;
+const HANDOFF_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+const TOKEN_PATTERN = /^([A-Za-z0-9_-]{1,256})\.([A-Za-z0-9_-]{22})\.([A-Za-z0-9_-]{43})$/;
 
 const targetBody = z.object({
   clientDomain: z.string().min(1).optional(),
@@ -66,14 +65,13 @@ const targetBody = z.object({
 });
 const consumeBody = targetBody.extend({ confirmSwitch: z.boolean().optional() });
 
-const carrierData = z.object({
-  kind: z.literal(SESSION_HANDOFF_KIND),
+const handoffSlotData = z.object({
   version: z.literal(1),
+  id: z.string().regex(HANDOFF_ID_PATTERN),
   secretHash: z.string().regex(/^[a-f0-9]{64}$/),
   userId: z.string().min(1),
   recipeUserId: z.string().min(1),
   tenantId: z.string().min(1),
-  sourceSessionHandle: z.string().min(1),
   redirectToPath: z.string().min(1),
   clientDomain: z.string().min(1),
   appVariantId: z.string().min(1).optional(),
@@ -81,9 +79,11 @@ const carrierData = z.object({
   expiresAt: z.number().int(),
 });
 
-type CarrierData = z.infer<typeof carrierData>;
-type SessionIdentity = Pick<CarrierData, "userId" | "recipeUserId" | "tenantId" | "sourceSessionHandle">;
-type RejectReason = "invalid_body" | "invalid_token" | "missing_carrier" | "not_carrier" | "invalid_carrier" |
+type HandoffSlotData = z.infer<typeof handoffSlotData>;
+type SessionIdentity = Pick<HandoffSlotData, "userId" | "recipeUserId" | "tenantId"> & {
+  sourceSessionHandle: string;
+};
+type RejectReason = "invalid_body" | "invalid_token" | "missing_slot" | "invalid_slot" |
   "wrong_secret" | "expired" | "invalid_target" | "target_mismatch" | "invalid_source" | "replay" | "internal_error";
 type MintRejectReason = RowndSessionHandoffError["reason"] | "internal_error";
 
@@ -91,6 +91,44 @@ class HandoffRejected extends Error {
   constructor(readonly reason: RejectReason) {
     super(INVALID_LINK_MESSAGE);
   }
+}
+
+type SourceLockEntry = {
+  tail: Promise<void>;
+  pendingCount: number;
+  consumedHandoffIds: Set<string>;
+};
+
+const sourceSessionLocks = new Map<string, SourceLockEntry>();
+
+async function withSourceSessionLock<T>(
+  sourceSessionHandle: string,
+  action: (entry: SourceLockEntry) => Promise<T>,
+): Promise<T> {
+  let entry = sourceSessionLocks.get(sourceSessionHandle);
+  if (!entry) {
+    entry = { tail: Promise.resolve(), pendingCount: 0, consumedHandoffIds: new Set() };
+    sourceSessionLocks.set(sourceSessionHandle, entry);
+  }
+  entry.pendingCount += 1;
+  const previous = entry.tail;
+  let release!: () => void;
+  entry.tail = new Promise<void>((resolve) => { release = resolve; });
+  await previous;
+  try {
+    return await action(entry);
+  } finally {
+    release();
+    entry.pendingCount -= 1;
+    if (entry.pendingCount === 0 && sourceSessionLocks.get(sourceSessionHandle) === entry) {
+      sourceSessionLocks.delete(sourceSessionHandle);
+    }
+  }
+}
+
+function isCanonicalBase64Url(value: string, expectedBytes: number) {
+  const decoded = Buffer.from(value, "base64url");
+  return decoded.length === expectedBytes && decoded.toString("base64url") === value;
 }
 
 function emit(
@@ -121,8 +159,24 @@ function hashSecret(secret: string) {
   return createHash("sha256").update(secret).digest();
 }
 
+async function writeSessionHandoffSlot(
+  sessionHandle: string,
+  existingData: unknown,
+  slot: HandoffSlotData | null,
+  userContext: JsonRecord,
+) {
+  const nextData = isRecord(existingData) ? { ...existingData } : {};
+  if (slot === null) {
+    delete nextData[SESSION_HANDOFF_SLOT_KEY];
+  } else {
+    nextData[SESSION_HANDOFF_SLOT_KEY] = slot;
+  }
+  return Session.updateSessionDataInDatabase(sessionHandle, nextData, userContext);
+}
+
 async function sameUserId(first: string, second: string, userContext: JsonRecord) {
   if (first === second) return true;
+  if (getPluginConfig()?.metadataMode === "canonical") return false;
   // Browser and Core sessions can expose IDs from different sides of a Rownd mapping.
   const coreId = async (userId: string) => {
     const mapping = await SuperTokens.getUserIdMapping({ userId, userIdType: "EXTERNAL", userContext });
@@ -158,9 +212,12 @@ async function classifyBrowserSession(
   session: SessionContainerInterface,
   target: Pick<SessionIdentity, "userId" | "tenantId">,
   userContext: JsonRecord,
+  targetUser?: User,
 ) {
   const userId = session.getUserId(userContext);
-  const user = await SuperTokens.getUser(userId, userContext);
+  const user = targetUser && targetUser.id === userId
+    ? targetUser
+    : await SuperTokens.getUser(userId, userContext);
   const origin = await sessionAuthenticationOrigin(
     user, session.getRecipeUserId(userContext).getAsString(), session.getAccessTokenPayload(userContext), userContext,
   );
@@ -169,20 +226,28 @@ async function classifyBrowserSession(
   return session.getTenantId(userContext) === target.tenantId ? "same_user" : "different_tenant";
 }
 
-async function checkSource(identity: SessionIdentity, context: JsonRecord) {
-  clearSuperTokensCoreCallCache(context);
-  const source = await Session.getSessionInformation(identity.sourceSessionHandle, context);
-  if (!source || source.expiry <= Date.now() || isSessionHandoffCarrier(source) || !await matchesIdentity(source, identity, context)) {
+async function validateSource(
+  source: SessionInformation | undefined,
+  identity: SessionIdentity,
+  context: JsonRecord,
+) {
+  if (!source || source.expiry <= Date.now() || !await matchesIdentity(source, identity, context)) {
     throw new RowndSessionHandoffError("inactive_source");
   }
   const user = await SuperTokens.getUser(identity.userId, context);
-  const method = user?.loginMethods.find((method) => method.recipeUserId.getAsString() === identity.recipeUserId &&
-    method.tenantIds.includes(identity.tenantId));
+  const method = user?.loginMethods.find((candidate) => candidate.recipeUserId.getAsString() === identity.recipeUserId &&
+    candidate.tenantIds.includes(identity.tenantId));
   if (!user || user.id !== identity.userId || !method) throw new RowndSessionHandoffError("inactive_source");
   const origin = await sessionAuthenticationOrigin(user, identity.recipeUserId, source.customClaimsInAccessTokenPayload, context);
   if (origin === "handoff") throw new RowndSessionHandoffError("handoff_source");
   if (isAnonymousSessionUser(user, origin)) throw new RowndSessionHandoffError("anonymous_source");
-  return method.recipeUserId;
+  return { source, user, recipeUserId: method.recipeUserId };
+}
+
+async function checkSource(identity: SessionIdentity, context: JsonRecord) {
+  clearSuperTokensCoreCallCache(context);
+  const source = await Session.getSessionInformation(identity.sourceSessionHandle, context);
+  return validateSource(source, identity, context);
 }
 
 async function resolveTarget(
@@ -202,47 +267,9 @@ async function resolveTarget(
   } catch (error) {
     throw new RowndSessionHandoffError("invalid_target", getErrorMessage(error));
   }
+  if (normalized.redirectToPath === "NATIVE_APP") throw new RowndSessionHandoffError("invalid_target");
   if (!normalized.clientDomain.startsWith("https://")) throw new RowndSessionHandoffError("insecure_client_domain");
   return { ...resolved, ...normalized };
-}
-
-async function pruneCarriers(identity: SessionIdentity, carrier: SessionContainerInterface, context: JsonRecord) {
-  clearSuperTokensCoreCallCache(context);
-  const handle = carrier.getHandle(context);
-  const info = await Session.getSessionInformation(handle, context);
-  if (!info || !await matchesIdentity(info, identity, context)) throw new HandoffRejected("invalid_carrier");
-  const handles = await Session.getAllSessionHandlesForUser(identity.userId, true, undefined, context);
-  let superseded = false;
-  const stale: string[] = [];
-  let nextIndex = 0;
-  let failure: { error: unknown } | undefined;
-  await Promise.all(Array.from({ length: Math.min(4, handles.length) }, async () => {
-    while (!failure && nextIndex < handles.length) {
-      const other = handles[nextIndex++]!;
-      if (other === handle) continue;
-      try {
-        const infoToCheck = await Session.getSessionInformation(other, context);
-        if (!infoToCheck || !isSessionHandoffCarrier(infoToCheck)) continue;
-        const result = carrierData.safeParse(infoToCheck.sessionDataInDatabase);
-        if (!result.success) continue;
-        if (result.data.expiresAt <= Date.now()) {
-          stale.push(other);
-        } else if (result.data.sourceSessionHandle === identity.sourceSessionHandle) {
-          // A stable ordering makes concurrent mints converge on one carrier across processes.
-          if (infoToCheck.timeCreated > info.timeCreated || (infoToCheck.timeCreated === info.timeCreated && other > handle)) {
-            superseded = true;
-          } else {
-            stale.push(other);
-          }
-        }
-      } catch (error) {
-        failure ??= { error };
-      }
-    }
-  }));
-  if (failure) throw failure.error;
-  if (stale.length) await Session.revokeMultipleSessions(stale, context);
-  if (superseded) throw new Error("Session handoff link was superseded");
 }
 
 export async function createSessionHandoffLink(input: CreateSessionHandoffLinkInput): Promise<string> {
@@ -266,12 +293,15 @@ async function mintSessionHandoffLink(input: CreateSessionHandoffLinkInput): Pro
 
   const { session, request, appVariantId, displayContext } = input;
   const context = input.userContext ?? {};
-  const identity = {
+  const identity: SessionIdentity = {
     sourceSessionHandle: session.getHandle(context),
     userId: session.getUserId(context),
     recipeUserId: session.getRecipeUserId(context).getAsString(),
     tenantId: session.getTenantId(context),
   };
+  if (!SOURCE_HANDLE_PATTERN.test(identity.sourceSessionHandle)) {
+    throw new RowndSessionHandoffError("inactive_source");
+  }
   if (input.tenantId !== undefined && input.tenantId !== identity.tenantId) {
     throw new RowndSessionHandoffError("tenant_mismatch");
   }
@@ -282,7 +312,6 @@ async function mintSessionHandoffLink(input: CreateSessionHandoffLinkInput): Pro
   if (!parsedTarget.success) throw new RowndSessionHandoffError("invalid_target");
   const target = await resolveTarget(config, stConfig, parsedTarget.data, identity.tenantId, request, context);
   const { clientDomain, redirectToPath, userContext } = target;
-  const recipeUserId = await checkSource(identity, userContext);
   const bootstrap = getMagicLinkBootstrapParams({
     appKey: target.config.rowndAppKey,
     apiDomain: getAppInfoString(stConfig.appInfo.apiDomain),
@@ -292,31 +321,41 @@ async function mintSessionHandoffLink(input: CreateSessionHandoffLinkInput): Pro
     redirectToPath,
     clientDomainKey: input.clientDomain,
   });
-  const secret = randomBytes(32).toString("base64url");
-  const data: CarrierData = {
-    kind: SESSION_HANDOFF_KIND, version: 1, secretHash: hashSecret(secret).toString("hex"),
-    ...identity, clientDomain, redirectToPath, appVariantId, displayContext, expiresAt: Date.now() + TTL_MS,
-  };
-  const carrier = await withSessionHandoffCarrier(() => Session.createNewSessionWithoutRequestResponse(
-    identity.tenantId, recipeUserId, {}, data, undefined, userContext,
-  ));
-  const handle = carrier.getHandle(userContext);
-  try {
-    await pruneCarriers(identity, carrier, userContext);
-    await checkSource(identity, userContext);
-    return rewriteLinkToBaseUrl(`#${handle}.${secret}`, HUB_LOGIN_PAGE_PATH, clientDomain, {
-      rownd_handoff: "1", ...bootstrap,
-    });
-  } catch (error) {
-    await Promise.allSettled([Session.revokeSession(handle, userContext)]);
-    throw error;
-  }
+
+  const { handoffId, secret } = await withSourceSessionLock(identity.sourceSessionHandle, async () => {
+    const { source } = await checkSource(identity, userContext);
+    const id = randomBytes(16).toString("base64url");
+    const rawSecret = randomBytes(32).toString("base64url");
+    const slot: HandoffSlotData = {
+      version: 1,
+      id,
+      secretHash: hashSecret(rawSecret).toString("hex"),
+      userId: identity.userId,
+      recipeUserId: identity.recipeUserId,
+      tenantId: identity.tenantId,
+      redirectToPath,
+      clientDomain,
+      ...(appVariantId !== undefined ? { appVariantId } : {}),
+      ...(displayContext !== undefined ? { displayContext } : {}),
+      expiresAt: Date.now() + TTL_MS,
+    };
+    const updated = await writeSessionHandoffSlot(identity.sourceSessionHandle, source.sessionDataInDatabase, slot, userContext);
+    if (!updated) throw new RowndSessionHandoffError("inactive_source");
+    return { handoffId: id, secret: rawSecret };
+  });
+
+  return rewriteLinkToBaseUrl(`#${identity.sourceSessionHandle}.${handoffId}.${secret}`, HUB_LOGIN_PAGE_PATH, clientDomain, {
+    rownd_handoff: "1",
+    ...bootstrap,
+    ...(identity.tenantId !== PUBLIC_TENANT_ID ? { tenantId: identity.tenantId } : {}),
+  });
 }
 
 export function handleSessionHandoffConsume(deps: RowndRouteHandlerDeps): PluginRouteHandler["handler"] {
   return async (req, res, _session, userContext) => {
     const startedAt = Date.now();
     let token = "";
+    let handoffId: string | undefined;
     let secret: string | undefined;
     res.setHeader("Cache-Control", "no-store", false);
     const consume = async () => {
@@ -324,90 +363,148 @@ export function handleSessionHandoffConsume(deps: RowndRouteHandlerDeps): Plugin
       if (mediaType !== "application/json") throw new HandoffRejected("invalid_body");
       const body = await getJsonBody(req).catch(() => { throw new HandoffRejected("invalid_body"); });
       token = isRecord(body) && typeof body.token === "string" ? body.token : "";
-      const [, handle, tokenSecret] = TOKEN_PATTERN.exec(token) ?? [];
+      const [, sourceSessionHandle, tokenHandoffId, tokenSecret] = TOKEN_PATTERN.exec(token) ?? [];
+      handoffId = tokenHandoffId;
       secret = tokenSecret;
-      if (!handle || !secret || Buffer.from(secret, "base64url").toString("base64url") !== secret) {
+      if (
+        !sourceSessionHandle ||
+        !handoffId ||
+        !secret ||
+        !isCanonicalBase64Url(handoffId, 16) ||
+        !isCanonicalBase64Url(secret, 32)
+      ) {
         throw new HandoffRejected("invalid_token");
       }
-      const info = await Session.getSessionInformation(handle, userContext);
-      if (!info) throw new HandoffRejected("missing_carrier");
-      if (!isSessionHandoffCarrier(info)) throw new HandoffRejected("not_carrier");
-      let revokeOnFailure = true;
-      try {
-        const parsed = carrierData.safeParse(info.sessionDataInDatabase);
-        if (!parsed.success) throw new HandoffRejected("invalid_carrier");
+
+      const locked = await withSourceSessionLock(sourceSessionHandle, async (lockEntry) => {
+        if (lockEntry.consumedHandoffIds.has(handoffId!)) {
+          throw new HandoffRejected("replay");
+        }
+        clearSuperTokensCoreCallCache(userContext);
+        const source = await Session.getSessionInformation(sourceSessionHandle, userContext);
+        if (!source) throw new HandoffRejected("missing_slot");
+        const rawSlot = isRecord(source.sessionDataInDatabase)
+          ? source.sessionDataInDatabase[SESSION_HANDOFF_SLOT_KEY]
+          : undefined;
+        if (rawSlot === undefined) throw new HandoffRejected("missing_slot");
+        const parsed = handoffSlotData.safeParse(rawSlot);
+        if (!parsed.success) {
+          await writeSessionHandoffSlot(sourceSessionHandle, source.sessionDataInDatabase, null, userContext).catch(() => {
+            logDebugMessage("Could not clear malformed session handoff slot");
+          });
+          throw new HandoffRejected("invalid_slot");
+        }
         const data = parsed.data;
-        if (!timingSafeEqual(hashSecret(secret), Buffer.from(data.secretHash, "hex"))) {
-          throw new HandoffRejected("wrong_secret");
-        }
-        if (Math.min(info.expiry, data.expiresAt) <= Date.now()) throw new HandoffRejected("expired");
-        if (!await matchesIdentity(info, data, userContext)) throw new HandoffRejected("invalid_carrier");
-        const bodyTarget = consumeBody.safeParse(body);
-        if (!bodyTarget.success) throw new HandoffRejected("invalid_body");
-        const target = await resolveTarget(deps.pluginConfig, deps.stConfig, bodyTarget.data, data.tenantId, req, userContext)
-          .catch((error: unknown) => {
-            if (error instanceof RowndSessionHandoffError) throw new HandoffRejected("invalid_target");
-            throw error;
-          });
-        if (target.clientDomain !== data.clientDomain || target.redirectToPath !== data.redirectToPath ||
-            bodyTarget.data.appVariantId !== data.appVariantId) {
-          throw new HandoffRejected("target_mismatch");
-        }
-        const context = createDerivedUserContext(target.userContext, { rowndAppVariantId: data.appVariantId });
-        const recipeUserId = await checkSource(data, context);
-        const expiresAt = Math.min(info.expiry, data.expiresAt);
-        if (expiresAt <= Date.now()) throw new HandoffRejected("expired");
-        const browser = await getBrowserSession(req, res, userContext);
-        if (browser.needsRefresh) {
-          revokeOnFailure = false;
-          emit(deps.telemetryClient.recordEvent, startedAt, "session_refresh_required");
-          return { status: "SESSION_REFRESH_REQUIRED" };
-        }
-        const browserAccount = browser.session ? await classifyBrowserSession(browser.session, data, context) : undefined;
-        if (expiresAt <= Date.now()) throw new HandoffRejected("expired");
-        if (browserAccount === "different_user" && bodyTarget.data.confirmSwitch !== true) {
-          revokeOnFailure = false;
-          logDebugMessage("Session handoff confirmation required");
-          emit(deps.telemetryClient.recordEvent, startedAt, "confirmation_required");
-          return { status: "CONFIRMATION_REQUIRED" };
+        if (!timingSafeEqual(Buffer.from(handoffId!), Buffer.from(data.id))) {
+          throw new HandoffRejected("missing_slot");
         }
 
-        // Core's revoke result is the single-use gate across concurrent callers.
-        const revoked = await Session.revokeSession(handle, context);
-        revokeOnFailure = false;
-        if (!revoked) throw new HandoffRejected("replay");
-        const success = () => {
-          emit(deps.telemetryClient.recordEvent, startedAt, "consume_ok");
-          return { status: "OK", redirectToPath: data.redirectToPath };
-        };
-        if (browserAccount === "same_user") return success();
-
-        const buffered = bufferSessionResponse(res);
-        const created = await withSessionHandoffAuthentication(() => Session.createNewSession(
-          req, buffered.response, data.tenantId, recipeUserId, buildRowndAudience({}, data.appVariantId, target.config), {}, context,
-        ));
+        let burnOnFailure = true;
         try {
-          if (created.getUserId(context) !== data.userId || created.getTenantId(context) !== data.tenantId ||
-              created.getRecipeUserId(context).getAsString() !== data.recipeUserId ||
-              readSessionAuthenticationOrigin(created.getAccessTokenPayload(context)) !== "handoff") {
-            throw new HandoffRejected("invalid_source");
+          if (!timingSafeEqual(hashSecret(secret!), Buffer.from(data.secretHash, "hex"))) {
+            throw new HandoffRejected("wrong_secret");
           }
-          await checkSource(data, context);
-        } catch (error) {
-          await Session.revokeSession(created.getHandle(context), context);
-          throw error;
+          const expiresAt = Math.min(source.expiry, data.expiresAt);
+          if (expiresAt <= Date.now()) throw new HandoffRejected("expired");
+          const bodyTarget = consumeBody.safeParse(body);
+          if (!bodyTarget.success) throw new HandoffRejected("invalid_body");
+          const target = await resolveTarget(deps.pluginConfig, deps.stConfig, bodyTarget.data, data.tenantId, req, userContext)
+            .catch((error: unknown) => {
+              if (error instanceof RowndSessionHandoffError) throw new HandoffRejected("invalid_target");
+              throw error;
+            });
+          if (target.clientDomain !== data.clientDomain || target.redirectToPath !== data.redirectToPath ||
+              bodyTarget.data.appVariantId !== data.appVariantId) {
+            throw new HandoffRejected("target_mismatch");
+          }
+          const context = createDerivedUserContext(target.userContext, { rowndAppVariantId: data.appVariantId });
+          const sourceIdentity: SessionIdentity = {
+            sourceSessionHandle,
+            userId: data.userId,
+            recipeUserId: data.recipeUserId,
+            tenantId: data.tenantId,
+          };
+          const { user, recipeUserId } = await validateSource(source, sourceIdentity, context);
+          if (expiresAt <= Date.now()) throw new HandoffRejected("expired");
+          const browser = await getBrowserSession(req, res, userContext);
+          if (browser.needsRefresh) {
+            burnOnFailure = false;
+            emit(deps.telemetryClient.recordEvent, startedAt, "session_refresh_required");
+            return { outcome: "early" as const, response: { status: "SESSION_REFRESH_REQUIRED" } };
+          }
+          const browserAccount = browser.session
+            ? await classifyBrowserSession(browser.session, data, context, user)
+            : undefined;
+          if (expiresAt <= Date.now()) throw new HandoffRejected("expired");
+          if (browserAccount === "different_user" && bodyTarget.data.confirmSwitch !== true) {
+            burnOnFailure = false;
+            logDebugMessage("Session handoff confirmation required");
+            emit(deps.telemetryClient.recordEvent, startedAt, "confirmation_required");
+            return { outcome: "early" as const, response: { status: "CONFIRMATION_REQUIRED" } };
+          }
+
+          const burned = await writeSessionHandoffSlot(sourceSessionHandle, source.sessionDataInDatabase, null, context);
+          burnOnFailure = false;
+          if (!burned) throw new HandoffRejected("invalid_source");
+          lockEntry.consumedHandoffIds.add(handoffId!);
+          return {
+            outcome: "burned" as const,
+            data,
+            sourceIdentity,
+            targetConfig: target.config,
+            context,
+            user,
+            recipeUserId,
+            browserSession: browser.session,
+            browserAccount,
+          };
+        } finally {
+          if (burnOnFailure) {
+            await writeSessionHandoffSlot(sourceSessionHandle, source.sessionDataInDatabase, null, userContext).catch(() => {
+              logDebugMessage("Could not clear session handoff slot after failure");
+            });
+          }
         }
-        buffered.flush();
-        if (browser.session) {
-          // Once the new credentials are published, a cleanup failure must not turn success into a 401.
-          await Session.revokeSession(browser.session.getHandle(userContext), userContext).catch(() => {
-            logDebugMessage("Could not revoke the previous browser session after handoff");
-          });
+      });
+
+      if (locked.outcome === "early") return locked.response;
+
+      const success = () => {
+        emit(deps.telemetryClient.recordEvent, startedAt, "consume_ok");
+        return { status: "OK", redirectToPath: locked.data.redirectToPath };
+      };
+      if (locked.browserAccount === "same_user") return success();
+
+      const createContext = createDerivedUserContext(locked.context, {
+        [SESSION_USER_SNAPSHOT_KEY]: locked.user,
+      });
+      const buffered = bufferSessionResponse(res);
+      const created = await withSessionHandoffAuthentication(() => Session.createNewSession(
+        req, buffered.response, locked.data.tenantId, locked.recipeUserId,
+        buildRowndAudience({}, locked.data.appVariantId, locked.targetConfig), {}, createContext,
+      ));
+      try {
+        if (created.getUserId(locked.context) !== locked.data.userId ||
+            created.getTenantId(locked.context) !== locked.data.tenantId ||
+            created.getRecipeUserId(locked.context).getAsString() !== locked.data.recipeUserId ||
+            readSessionAuthenticationOrigin(created.getAccessTokenPayload(locked.context)) !== "handoff") {
+          throw new HandoffRejected("invalid_source");
         }
-        return success();
-      } finally {
-        if (revokeOnFailure) await Session.revokeSession(handle, userContext);
+        await checkSource(locked.sourceIdentity, locked.context);
+      } catch (error) {
+        await Session.revokeSession(created.getHandle(locked.context), locked.context).catch(() => {
+          logDebugMessage("Could not revoke unconfirmed handoff session");
+        });
+        throw error;
       }
+      buffered.flush();
+      if (locked.browserSession) {
+        // Once the new credentials are published, a cleanup failure must not turn success into a 401.
+        await Session.revokeSession(locked.browserSession.getHandle(userContext), userContext).catch(() => {
+          logDebugMessage("Could not revoke the previous browser session after handoff");
+        });
+      }
+      return success();
     };
     try {
       const result = await consume();
@@ -419,7 +516,7 @@ export function handleSessionHandoffConsume(deps: RowndRouteHandlerDeps): Plugin
         : error instanceof RowndSessionHandoffError ? "invalid_source" : "internal_error";
       if (reason === "internal_error") {
         let details = error instanceof Error ? `${error.name}: ${error.message}` : "Unexpected non-Error exception";
-        for (const credential of [token, secret]) {
+        for (const credential of [token, secret, handoffId]) {
           if (credential) details = details.split(credential).join("[redacted]");
         }
         logDebugMessage(`Session handoff consume failed: ${details}`);

@@ -12,7 +12,16 @@ import { assertCompletedPlan } from "./migration-consolidation";
 import { GUEST_AUTH_METHOD_ID, INSTANT_AUTH_METHOD_ID } from "./constants";
 
 export const SESSION_AUTHENTICATION_KEY = "rownd_session_authentication";
+export const SESSION_USER_SNAPSHOT_KEY = Symbol("rowndSessionUserSnapshot");
 export type SessionAuthenticationOrigin = "instant" | "authenticated" | "handoff";
+
+export function readSessionUserSnapshot(
+  userContext: Record<PropertyKey, unknown> | undefined,
+  userId: string,
+): User | undefined {
+  const snapshot = userContext ? Reflect.get(userContext, SESSION_USER_SNAPSHOT_KEY) as User | undefined : undefined;
+  return snapshot && snapshot.id === userId ? snapshot : undefined;
+}
 
 export async function assertEmailChangeSessionClaims(handle: string, userContext: JsonRecord) {
   const result = await Session.validateClaimsForSessionHandle(handle, (validators, info) => {

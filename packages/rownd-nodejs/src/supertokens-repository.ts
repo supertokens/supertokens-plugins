@@ -7,7 +7,6 @@ import { backfillAdministrativeMetadata } from "./migration-admin-metadata";
 import { getAdministrativeRepairMetadata, prepareAdministrativeCanonicalEmail } from "./migration-admin-email";
 import { RowndMigrationPolicyError } from "./errors";
 import { sessionAuthenticationOrigin, assertEmailChangeSessionClaims, isAnonymousSessionUser, readSessionAuthenticationOrigin, SESSION_AUTHENTICATION_KEY } from "./session-authentication";
-import { isSessionHandoffCarrier } from "./session-handoff-carrier";
 import { assertMigrationPostconditions, assertMigrationOwnerGraph, reconcileAdministrativeEmailVerification } from "./migration-postconditions";
 import { assertCurrentRowndProviders, checkpointProviderIntroduction, finishProviderIntroductions, prepareRowndProviderRetirement, recoverProviderRevocations, type ProviderIntroduction } from "./migration-provider";
 import { finishAdministrativeProviderIntroductions, inspectAdministrativeProviderIntroductions } from "./migration-admin-provider";
@@ -1918,7 +1917,7 @@ async function getSessionActivity(
 
   const activity: SessionActivity = {};
   for (const sessionInfo of sessionInfos) {
-    if (!sessionInfo || isSessionHandoffCarrier(sessionInfo)) continue;
+    if (!sessionInfo) continue;
     if (!activity.latestSession || sessionInfo.timeCreated > activity.latestSession.timeCreated) {
       activity.latestSession = sessionInfo;
     }

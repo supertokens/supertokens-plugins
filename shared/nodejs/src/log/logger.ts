@@ -124,8 +124,7 @@ const logger = setup(config);
 
 // Add custom formatters for object inspection
 if (logger.formatters) {
-  const formatters: Record<string, (this: { useColors: boolean }, value: unknown) => string> = logger.formatters;
-  formatters.o = function (value) {
+  logger.formatters.o = function (this: any, value: any) {
     return util
       .inspect(value, { colors: this.useColors, compact: true })
       .split("\n")
@@ -133,7 +132,7 @@ if (logger.formatters) {
       .join(" ");
   };
 
-  formatters.O = function (value) {
+  logger.formatters.O = function (this: any, value: any) {
     return util.inspect(value, { colors: this.useColors, compact: false });
   };
 }

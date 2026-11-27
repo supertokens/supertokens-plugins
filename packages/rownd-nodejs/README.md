@@ -635,7 +635,9 @@ Handoff sessions carry the access-token claim `rownd_session_authentication: "ha
 
 When profile activity is requested, a handoff may advance `last_active`, but never counts as a sign-in. `last_sign_in` uses the latest remaining non-handoff session, falling back to the account's join time if only handoff sessions remain.
 
-Unused handoff carriers remain in SuperTokens Core until a later mint cleans them up or their refresh-token lifetime expires. They do not extend the two-minute link lifetime. The plugin hides carriers from profile activity, but raw `Session.getAllSessionHandlesForUser` results include them. Call `Session.getSessionInformation(handle)` and filter entries whose `sessionDataInDatabase.kind === "rownd_session_handoff"`. Custom `createNewSession` overrides also see carrier creation; use the same marker on the override's `sessionDataInDatabase` input to skip side effects intended only for real sign-ins.
+Pending handoff state is stored in the `rownd_session_handoff` top-level key of the source session's `sessionDataInDatabase` — no extra SuperTokens sessions are created or scanned. Existing application keys in `sessionDataInDatabase` are preserved when minting or clearing a handoff slot, and revoking the source session immediately invalidates any pending link. Avoid using the `rownd_session_handoff` key in application session data, and preserve it if your application calls `Session.updateSessionDataInDatabase` while a link is pending. Minted URLs include `tenantId` automatically when the source session belongs to a non-public tenant.
+
+Concurrent redeems within a single Node.js process are serialized per source session handle so only one succeeds. Because SuperTokens Core's `updateSessionDataInDatabase` has no cross-process compare-and-set, two simultaneous redeems that hit different backend pods within milliseconds can race on the same user's two-minute link.
 
 ## API Endpoints
 

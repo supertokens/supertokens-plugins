@@ -18,7 +18,7 @@ import { createSessionHandoffLink, init, isSessionHandoff } from "./index";
 import { SUPERTOKENS_FAKE_EMAIL_DOMAIN } from "./canonical-email";
 import { RowndSessionHandoffError } from "./errors";
 import { logDebugMessage } from "./logger";
-import { SESSION_HANDOFF_CARRIER_CLAIM } from "./session-handoff-carrier";
+import { SESSION_HANDOFF_SLOT_KEY } from "./session-handoff";
 import { buildRowndSessionAndAnonymousClaims, getUserById, RowndIsAnonymousClaim } from "./supertokens-repository";
 import type { RowndTelemetryEvent } from "./types";
 
@@ -125,7 +125,14 @@ async function seed(provider?: string) {
 async function mint(session: SessionContainerInterface) {
   const url = new URL(await createSessionHandoffLink({ session, ...destination, displayContext: "customer_web_view" }));
   const token = url.hash.slice(1);
-  return { url, token, handle: token.split(".")[0]! };
+  const [sourceHandle, handoffId, secret] = token.split(".");
+  return { url, token, sourceHandle: sourceHandle!, handoffId: handoffId!, secret: secret! };
+}
+
+async function readSlot(sessionHandle: string) {
+  const info = await Session.getSessionInformation(sessionHandle);
+  return (info?.sessionDataInDatabase as Record<string, unknown> | undefined)?.[SESSION_HANDOFF_SLOT_KEY] as
+    Record<string, unknown> | undefined;
 }
 
 function post(path: string, body: object, accessToken?: string, rid = "session", fdi = "1.18") {
@@ -161,23 +168,37 @@ async function expectConfirmation(response: Response) {
 
 it("hands off an Apple-only user with no existing browser session or contact", async () => {
   const source = await seed();
+  await Session.updateSessionDataInDatabase(source.getHandle(), { appPreference: "preserve-me" });
   expect(isSessionHandoff(source)).toBe(false);
-  const { url, token, handle } = await mint(source);
+  const { url, token, sourceHandle, handoffId, secret } = await mint(source);
+  expect(sourceHandle).toBe(source.getHandle());
   expect(url.origin + url.pathname).toBe("https://browser.example.com/account/login");
   expect(Object.fromEntries(url.searchParams)).toEqual({
     rownd_handoff: "1", appKey: "test-key", apiDomain: baseUrl, apiBasePath: "/auth",
     ...destination, displayContext: "customer_web_view",
   });
-  expect(url.search).not.toContain(handle);
-  const carrier = await Session.getSessionInformation(handle);
-  const secret = token.split(".")[1]!;
-  expect(carrier?.sessionDataInDatabase).toMatchObject({
-    kind: "rownd_session_handoff", version: 1, secretHash: createHash("sha256").update(secret).digest("hex"),
-    userId: source.getUserId(), sourceSessionHandle: source.getHandle(),
+  expect(url.searchParams.has("tenantId")).toBe(false);
+  expect(url.search).not.toContain(sourceHandle);
+  expect(url.search).not.toContain(handoffId);
+  expect(url.search).not.toContain(secret);
+  expect(await Session.getAllSessionHandlesForUser(source.getUserId())).toEqual([source.getHandle()]);
+  const sourceInfo = await Session.getSessionInformation(source.getHandle());
+  expect(sourceInfo?.sessionDataInDatabase).toMatchObject({
+    appPreference: "preserve-me",
+    [SESSION_HANDOFF_SLOT_KEY]: {
+      version: 1,
+      id: handoffId,
+      secretHash: createHash("sha256").update(secret).digest("hex"),
+      userId: source.getUserId(),
+      recipeUserId: source.getRecipeUserId().getAsString(),
+      tenantId: "public",
+      clientDomain: "https://browser.example.com",
+      redirectToPath: "/profile",
+      appVariantId: "brand",
+      displayContext: "customer_web_view",
+    },
   });
-  expect(JSON.stringify(carrier?.sessionDataInDatabase)).not.toContain(secret);
-  expect(carrier?.customClaimsInAccessTokenPayload[SESSION_HANDOFF_CARRIER_CLAIM]).toBe(true);
-  expect(carrier?.customClaimsInAccessTokenPayload.auth_level).toBeUndefined();
+  expect(JSON.stringify(sourceInfo?.sessionDataInDatabase)).not.toContain(secret);
 
   const response = await consume(token, { redirectToPath: "https://browser.example.com/profile" });
   expect(response.status).toBe(200);
@@ -195,6 +216,9 @@ it("hands off an Apple-only user with no existing browser session or contact", a
   });
   expect(await web.getClaimValue(RowndIsAnonymousClaim)).toBe(false);
   expect(await verify(source.getAccessToken())).toBeDefined();
+  expect((await Session.getSessionInformation(source.getHandle()))?.sessionDataInDatabase).toEqual({
+    appPreference: "preserve-me",
+  });
   await expectRejected(await consume(token));
   expect(events.map((event) => event.handoffEvent)).toEqual(["mint", "consume_ok", "reject"]);
 });
@@ -212,17 +236,19 @@ it("consumes the link without replacing an existing session for the same primary
     expect.arrayContaining([source.getHandle(), browser.getHandle()]),
   );
   expect(await Session.getAllSessionHandlesForUser(source.getUserId())).toHaveLength(2);
+  expect(await readSlot(source.getHandle())).toBeUndefined();
   await expectRejected(await consume(token, {}, browser.getAccessToken()));
 });
 
-it("replaces a same-user browser session from another tenant without confirmation", async () => {
+it("replaces a same-user browser session from another tenant without confirmation and includes tenantId in URL", async () => {
   const tenantId = `handoff-${randomUUID()}`;
   expect(await Multitenancy.createOrUpdateTenant(tenantId)).toMatchObject({ status: "OK" });
   const browser = await seed();
   const recipeUserId = browser.getRecipeUserId();
   expect(await Multitenancy.associateUserToTenant(tenantId, recipeUserId)).toMatchObject({ status: "OK" });
   const source = await Session.createNewSessionWithoutRequestResponse(tenantId, recipeUserId);
-  const { token, handle } = await mint(source);
+  const { url, token } = await mint(source);
+  expect(url.searchParams.get("tenantId")).toBe(tenantId);
 
   const response = await consume(token, {}, browser.getAccessToken());
   expect(response.status).toBe(200);
@@ -232,14 +258,14 @@ it("replaces a same-user browser session from another tenant without confirmatio
   expect(web.getTenantId()).toBe(tenantId);
   expect(isSessionHandoff(web)).toBe(true);
   expect(await Session.getSessionInformation(browser.getHandle())).toBeUndefined();
-  expect(await Session.getSessionInformation(handle)).toBeUndefined();
+  expect(await readSlot(source.getHandle())).toBeUndefined();
   expect(await verify(source.getAccessToken())).toBeDefined();
 });
 
 it("leaves a mismatched cookie session and link intact until the browser confirms a switch", async () => {
   const source = await seed();
   const browser = await seed();
-  const { token, handle } = await mint(source);
+  const { token } = await mint(source);
   const submit = (extra: { confirmSwitch?: boolean } = {}) => fetch(`${baseUrl}${route}`, {
     method: "POST",
     headers: {
@@ -249,7 +275,7 @@ it("leaves a mismatched cookie session and link intact until the browser confirm
     body: JSON.stringify({ token, ...destination, ...extra }),
   });
   await expectConfirmation(await submit());
-  expect(await Session.getSessionInformation(handle)).toBeDefined();
+  expect(await readSlot(source.getHandle())).toBeDefined();
   expect(await verify(browser.getAccessToken())).toBeDefined();
   expect(events).toContainEqual(expect.objectContaining({ handoffEvent: "confirmation_required", outcome: "success" }));
 
@@ -260,41 +286,49 @@ it("leaves a mismatched cookie session and link intact until the browser confirm
   const accessToken = accessTokenCookie?.split(";")[0]?.slice("sAccessToken=".length);
   expect((await verify(accessToken!)).getUserId()).toBe(source.getUserId());
   expect(await Session.getSessionInformation(browser.getHandle())).toBeUndefined();
+  expect(await readSlot(source.getHandle())).toBeUndefined();
   expect(await verify(source.getAccessToken())).toBeDefined();
   await expectRejected(await submit({ confirmSwitch: true }));
 });
 
 it("leaves the current browser session valid if a switch is cancelled and the link expires", async () => {
+  const source = await seed();
   const browser = await seed();
-  const { token, handle } = await mint(await seed());
-  const before = await Session.getSessionInformation(handle);
+  const { token } = await mint(source);
+  const before = await readSlot(source.getHandle());
   await expectConfirmation(await consume(token, { confirmSwitch: false }, browser.getAccessToken()));
-  const prompted = await Session.getSessionInformation(handle);
-  expect(prompted?.sessionDataInDatabase).toEqual(before?.sessionDataInDatabase);
+  const prompted = await readSlot(source.getHandle());
+  expect(prompted).toEqual(before);
 
-  const now = vi.spyOn(Date, "now").mockReturnValue(before!.sessionDataInDatabase.expiresAt + 1);
+  const now = vi.spyOn(Date, "now").mockReturnValue((before!.expiresAt as number) + 1);
   try {
     await expectRejected(await consume(token, { confirmSwitch: true }, browser.getAccessToken()));
   } finally {
     now.mockRestore();
   }
+  expect(await readSlot(source.getHandle())).toBeUndefined();
+  expect(await verify(source.getAccessToken())).toBeDefined();
   expect(await verify(browser.getAccessToken())).toBeDefined();
 });
 
 it("returns the uniform 401 without probing the browser session for an invalid link or confirmation flag", async () => {
+  const source = await seed();
   const browser = await seed();
-  const { token } = await mint(await seed());
+  const { token } = await mint(source);
   const probe = vi.spyOn(Session, "getSession");
   await expectRejected(await consume("invalid", {}, browser.getAccessToken()));
   await expectRejected(await consume(token, { confirmSwitch: "true" }, browser.getAccessToken()));
   expect(probe).not.toHaveBeenCalled();
+  expect(await readSlot(source.getHandle())).toBeUndefined();
+  expect(await verify(source.getAccessToken())).toBeDefined();
   expect(await verify(browser.getAccessToken())).toBeDefined();
 });
 
 it.each([false, true])("requires a browser session refresh with confirmSwitch=%s if the SDK cannot identify the account", async (confirmSwitch) => {
+  const source = await seed();
   const browser = await seed();
-  const { token, handle } = await mint(await seed());
-  const before = await Session.getSessionInformation(handle);
+  const { token } = await mint(source);
+  const before = await Session.getSessionInformation(source.getHandle());
   vi.spyOn(Session, "getSession").mockImplementationOnce(async (_req, res) => {
     res.setHeader("front-token", "discarded", false);
     throw new Session.Error({ type: Session.Error.TRY_REFRESH_TOKEN, message: "Access token expired" });
@@ -303,17 +337,18 @@ it.each([false, true])("requires a browser session refresh with confirmSwitch=%s
   expect(refresh.status).toBe(200);
   expect(await refresh.json()).toEqual({ status: "SESSION_REFRESH_REQUIRED" });
   expectNoSessionHeaders(refresh);
-  expect(await Session.getSessionInformation(handle)).toMatchObject({
-    sessionHandle: handle, expiry: before?.expiry, sessionDataInDatabase: before?.sessionDataInDatabase,
+  expect(await Session.getSessionInformation(source.getHandle())).toMatchObject({
+    sessionHandle: source.getHandle(), expiry: before?.expiry, sessionDataInDatabase: before?.sessionDataInDatabase,
   });
   expect(await verify(browser.getAccessToken())).toBeDefined();
   await expectConfirmation(await consume(token, {}, browser.getAccessToken()));
   expect((await consume(token, { confirmSwitch: true }, browser.getAccessToken())).status).toBe(200);
 });
 
-it("rejects a simple cross-site request without reading or consuming its carrier", async () => {
+it("rejects a simple cross-site request without reading or consuming its slot", async () => {
+  const source = await seed();
   const browser = await seed();
-  const { token, handle } = await mint(await seed());
+  const { token } = await mint(source);
   const load = vi.spyOn(Session, "getSessionInformation");
   const response = await fetch(`${baseUrl}${route}`, {
     method: "POST",
@@ -323,7 +358,7 @@ it("rejects a simple cross-site request without reading or consuming its carrier
   await expectRejected(response);
   expectNoSessionHeaders(response);
   expect(load).not.toHaveBeenCalled();
-  expect(await Session.getSessionInformation(handle)).toBeDefined();
+  expect(await readSlot(source.getHandle())).toBeDefined();
   expect(await verify(browser.getAccessToken())).toBeDefined();
 
   const json = await fetch(`${baseUrl}${route}`, {
@@ -415,14 +450,18 @@ it("allows exactly one concurrent consumer", async () => {
 });
 
 it.each(["expired", "source revoked", "all revoked", "redirect", "domain", "variant", "malformed target", "config changed", "wrong secret"] as const)(
-  "rejects %s with a uniform response and leaves no pending carrier", async (reason) => {
+  "rejects %s with a uniform response, clears the slot, and keeps an active source session intact", async (reason) => {
     const source = await seed();
-    const { token, handle } = await mint(source);
+    const { token, sourceHandle, handoffId } = await mint(source);
     const target: Record<string, unknown> = {};
     let submittedToken = token;
     if (reason === "expired") {
-      const info = await Session.getSessionInformation(handle);
-      await Session.updateSessionDataInDatabase(handle, { ...info?.sessionDataInDatabase, expiresAt: Date.now() - 1 });
+      const info = await Session.getSessionInformation(sourceHandle);
+      const slot = (info?.sessionDataInDatabase as Record<string, Record<string, unknown>>)[SESSION_HANDOFF_SLOT_KEY]!;
+      await Session.updateSessionDataInDatabase(sourceHandle, {
+        ...info?.sessionDataInDatabase,
+        [SESSION_HANDOFF_SLOT_KEY]: { ...slot, expiresAt: Date.now() - 1 },
+      });
     }
     if (reason === "source revoked") {
       await source.revokeSession();
@@ -435,13 +474,32 @@ it.each(["expired", "source revoked", "all revoked", "redirect", "domain", "vari
     if (reason === "malformed target") target.clientDomain = 123;
     if (reason === "config changed") allowedRedirectPaths = ["/other"];
     if (reason === "wrong secret") {
-      const offset = handle.length + 1;
+      const offset = sourceHandle.length + 1 + handoffId.length + 1;
       submittedToken = token.slice(0, offset) + (token[offset] === "A" ? "B" : "A") + token.slice(offset + 1);
     }
     await expectRejected(await consume(submittedToken, target));
-    expect(await Session.getSessionInformation(handle)).toBeUndefined();
+    if (reason === "source revoked" || reason === "all revoked") {
+      expect(await Session.getSessionInformation(sourceHandle)).toBeUndefined();
+    } else {
+      expect(await readSlot(sourceHandle)).toBeUndefined();
+      expect(await verify(source.getAccessToken())).toBeDefined();
+    }
   },
 );
+
+it("preserves rejection telemetry even if failure slot cleanup fails", async () => {
+  const source = await seed();
+  const { token, sourceHandle, handoffId } = await mint(source);
+  const offset = sourceHandle.length + 1 + handoffId.length + 1;
+  const wrongSecretToken = token.slice(0, offset) + (token[offset] === "A" ? "B" : "A") + token.slice(offset + 1);
+  vi.spyOn(Session, "updateSessionDataInDatabase").mockRejectedValueOnce(new Error("Core temporary failure"));
+  await expectRejected(await consume(wrongSecretToken));
+  expect(events).toContainEqual(expect.objectContaining({
+    handoffEvent: "reject",
+    reason: "wrong_secret",
+    outcome: "error",
+  }));
+});
 
 it("rejects a pending link if the source recipe user is unlinked from the minted owner", async () => {
   const primary = await socialUser();
@@ -450,37 +508,57 @@ it("rejects a pending link if the source recipe user is unlinked from the minted
   expect(await AccountLinking.linkAccounts(secondary.recipeUserId, primary.user.id)).toMatchObject({ status: "OK" });
   const source = await Session.createNewSessionWithoutRequestResponse("public", secondary.recipeUserId);
   expect(source.getUserId()).toBe(primary.user.id);
-  const { token, handle } = await mint(source);
+  const { token } = await mint(source);
 
   expect(await AccountLinking.unlinkAccount(secondary.recipeUserId)).toMatchObject({ status: "OK", wasLinked: true });
   expect((await SuperTokens.getUser(primary.user.id))?.loginMethods.map((method) => method.recipeUserId.getAsString()))
     .not.toContain(secondary.recipeUserId.getAsString());
   await expectRejected(await consume(token));
-  expect(await Session.getSessionInformation(handle)).toBeUndefined();
+  expect(await readSlot(source.getHandle())).toBeUndefined();
 });
 
-it("logs internal consume failure details without logging the token or secret", async () => {
-  const { token, handle } = await mint(await seed());
-  const secret = token.split(".")[1]!;
+it("logs internal consume failure details without logging the token, handoffId, or secret", async () => {
+  const source = await seed();
+  const { token, handoffId, secret } = await mint(source);
   vi.spyOn(Session, "createNewSession").mockRejectedValueOnce(new TypeError(`unexpected Core response: ${token}, ${secret}`));
   await expectRejected(await consume(token));
   expect(logDebugMessage).toHaveBeenCalledWith("Session handoff consume failed: TypeError: unexpected Core response: [redacted], [redacted]");
   expect(JSON.stringify(vi.mocked(logDebugMessage).mock.calls)).not.toContain(secret);
-  expect(await Session.getSessionInformation(handle)).toBeUndefined();
+  expect(JSON.stringify(vi.mocked(logDebugMessage).mock.calls)).not.toContain(handoffId);
+  expect(await readSlot(source.getHandle())).toBeUndefined();
 });
 
-it("rejects malformed tokens and never revokes a non-carrier handle", async () => {
+it("rejects malformed tokens and never revokes the source session or burns an active slot on mismatched handoffId", async () => {
   const source = await seed();
-  for (const token of ["", "handle.secret", `${source.getHandle()}.${"A".repeat(43)}`, null]) {
-    await expectRejected(await post(route, { token, ...destination }));
+  const { token: activeToken, handoffId } = await mint(source);
+  const wrongId = (handoffId[0] === "A" ? "B" : "A") + handoffId.slice(1);
+  for (const badToken of [
+    "",
+    "handle.secret",
+    "handle.id.secret",
+    `${source.getHandle()}.${wrongId}.${"A".repeat(43)}`,
+    null,
+  ]) {
+    await expectRejected(await post(route, { token: badToken, ...destination }));
   }
   expect(await verify(source.getAccessToken())).toBeDefined();
+  expect((await readSlot(source.getHandle()))?.id).toBe(handoffId);
+  const ok = await consume(activeToken);
+  expect(ok.status).toBe(200);
   await expect(createSessionHandoffLink({ session: source, redirectToPath: "/forbidden" })).rejects.toThrow("not allowed");
-  allowedRedirectPaths = ["//elsewhere.example.com"];
+  allowedRedirectPaths = ["//elsewhere.example.com", "NATIVE_APP", "/profile"];
   await expect(createSessionHandoffLink({
     session: source, redirectToPath: "https://app.example.com//elsewhere.example.com",
   })).rejects.toThrow("schemaless");
-  expect(await Session.getAllSessionHandlesForUser(source.getUserId())).toEqual([source.getHandle()]);
+  await expect(createSessionHandoffLink({
+    session: source, redirectToPath: "NATIVE_APP",
+  })).rejects.toMatchObject({ reason: "invalid_target" });
+  for (const malicious of ["/\\evil.com/profile", " javascript:alert(1)", " //evil.com"]) {
+    await expect(createSessionHandoffLink({
+      session: source, redirectToPath: malicious,
+    })).rejects.toMatchObject({ reason: "invalid_target" });
+  }
+  expect(await Session.getAllSessionHandlesForUser(source.getUserId())).toHaveLength(2);
 });
 
 it.each(["guest", "instant"])("cannot mint from a %s session", async (provider) => {
@@ -493,10 +571,11 @@ it.each(["guest", "instant"])("cannot mint from a %s session", async (provider) 
 it.each([
   [{ tenantId: "other-tenant" }, "tenant_mismatch", "Session handoff tenant must match the source session"],
   [{ clientDomain: "http" }, "insecure_client_domain", "Session handoff requires an HTTPS client domain"],
-] as const)("rejects mint with %j before creating a carrier", async (input, reason, message) => {
+] as const)("rejects mint with %j without writing a handoff slot", async (input, reason, message) => {
   const session = await seed();
   await expect(createSessionHandoffLink({ session, ...destination, ...input })).rejects.toMatchObject({ reason, message });
   expect(events).toEqual([expect.objectContaining({ handoffEvent: "mint_reject", reason })]);
+  expect(await readSlot(session.getHandle())).toBeUndefined();
   expect(await Session.getAllSessionHandlesForUser(session.getUserId())).toEqual([session.getHandle()]);
 });
 
@@ -509,41 +588,29 @@ it("cannot mint from an instant session after linking to a real login method", a
   await expect(mint(source)).rejects.toMatchObject({ reason: "anonymous_source" });
 });
 
-it("hides carriers from activity, refuses carrier credentials, and prunes replaced and expired carriers", async () => {
+it("stores only one active slot on the source session without creating extra sessions or scanning user handles", async () => {
   const source = await seed();
-  const capture = vi.spyOn(Session, "createNewSessionWithoutRequestResponse");
-  const { handle: expired } = await mint(source);
-  const issued = await capture.mock.results[0]!.value as SessionContainerInterface;
-  await expect(verify(issued.getAccessToken())).rejects.toThrow("Invalid session");
-  await expect(Session.refreshSessionWithoutRequestResponse(
-    issued.getAllSessionTokensDangerously().refreshToken!, true,
-  )).rejects.toThrow("Invalid session");
+  await Session.updateSessionDataInDatabase(source.getHandle(), { appField: 42 });
+  const listHandles = vi.spyOn(Session, "getAllSessionHandlesForUser");
+  const createWithoutReqRes = vi.spyOn(Session, "createNewSessionWithoutRequestResponse");
+
+  const first = await mint(source);
+  const second = await mint(source);
+
+  expect(listHandles).not.toHaveBeenCalled();
+  expect(createWithoutReqRes).not.toHaveBeenCalled();
+  expect(await Session.getAllSessionHandlesForUser(source.getUserId())).toEqual([source.getHandle()]);
+
   const profile = await getUserById(source.getUserId(), "public", undefined, { includeActivity: true });
   expect(profile.meta.last_sign_in).toBe(new Date(await source.getTimeCreated()).toISOString());
 
-  const info = await Session.getSessionInformation(expired);
-  await Session.updateSessionDataInDatabase(expired, { ...info?.sessionDataInDatabase, expiresAt: Date.now() - 1 });
-  const otherSource = await Session.createNewSessionWithoutRequestResponse("public", source.getRecipeUserId());
-  const first = await mint(otherSource);
-  expect(await Session.getSessionInformation(expired)).toBeUndefined();
-  const second = await mint(otherSource);
-  expect(await Session.getSessionInformation(first.handle)).toBeUndefined();
-  expect(await Session.getSessionInformation(second.handle)).toBeDefined();
-});
+  // Superseded first link is rejected without disturbing the second link.
+  await expectRejected(await consume(first.token));
+  expect((await readSlot(source.getHandle()))?.id).toBe(second.handoffId);
 
-it("limits carrier cleanup to four concurrent session detail reads", async () => {
-  const source = await seed();
-  await Promise.all(Array.from({ length: 8 }, () =>
-    Session.createNewSessionWithoutRequestResponse("public", source.getRecipeUserId())));
-  const load = Session.getSessionInformation.bind(Session);
-  let active = 0;
-  let peak = 0;
-  vi.spyOn(Session, "getSessionInformation").mockImplementation(async (...args) => {
-    peak = Math.max(peak, ++active);
-    try { return await load(...args); } finally { active--; }
-  });
-  await mint(source);
-  expect(peak).toBe(4);
+  const ok = await consume(second.token);
+  expect(ok.status).toBe(200);
+  expect((await Session.getSessionInformation(source.getHandle()))?.sessionDataInDatabase).toEqual({ appField: 42 });
 });
 
 it("revokes the new session without publishing credentials if source validation fails after creation", async () => {

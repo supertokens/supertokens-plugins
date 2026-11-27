@@ -93,9 +93,8 @@ import {
   handleValidatePasswordlessConfirmationBypass,
 } from "./pluginImplementation";
 
-import { isSessionHandoff, SESSION_AUTHENTICATION_KEY, withProvenSessionAuthentication } from "./session-authentication";
+import { isSessionHandoff, readSessionUserSnapshot, SESSION_AUTHENTICATION_KEY, withProvenSessionAuthentication } from "./session-authentication";
 import { handleSessionHandoffConsume } from "./session-handoff";
-import { isCreatingSessionHandoffCarrier, SESSION_HANDOFF_CARRIER_CLAIM } from "./session-handoff-carrier";
 import { withAppleJwksRetry } from "./apple-jwks-retry";
 
 const DISABLED_MIGRATION_ROWND_APP_KEY = "migration-disabled";
@@ -103,12 +102,6 @@ const PENDING_EMAIL_VERIFICATION_SESSION_ERROR =
   "email change verification requires the initiating session";
 const INACTIVE_PASSWORDLESS_EMAIL_REASON = "No existing account found";
 const HANDOFF_LINKING_REASON = "Sign in again before linking accounts";
-
-function rejectCarrierSession(session: SessionContainerInterface | undefined) {
-  if (session?.getAccessTokenPayload()[SESSION_HANDOFF_CARRIER_CLAIM] === true) {
-    throw new Session.Error({ type: Session.Error.UNAUTHORISED, message: "Invalid session" });
-  }
-}
 
 async function refreshRowndSessionClaims(input: {
   session: SessionContainerInterface;
@@ -1226,15 +1219,8 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
             functions: (originalImplementation) => ({
               ...originalImplementation,
               createNewSession: async (input) => {
-                if (isCreatingSessionHandoffCarrier()) {
-                  return originalImplementation.createNewSession({
-                    ...input,
-                    accessTokenPayload: { ...input.accessTokenPayload, [SESSION_HANDOFF_CARRIER_CLAIM]: true },
-                  });
-                }
                 const accessTokenPayload = { ...input.accessTokenPayload };
                 delete accessTokenPayload[SESSION_AUTHENTICATION_KEY];
-                delete accessTokenPayload[SESSION_HANDOFF_CARRIER_CLAIM];
                 const resolved = await resolvePluginConfigSnapshot(
                   pluginConfig,
                   {
@@ -1254,22 +1240,13 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                     resolved.userContext,
                     input.recipeUserId.getAsString(),
                     true,
+                    { userSnapshot: readSessionUserSnapshot(resolved.userContext, input.userId) },
                   );
                 return originalImplementation.createNewSession({
                   ...input,
                   accessTokenPayload: { ...accessTokenPayload, ...rowndSessionClaims, ...rowndIsAnonymousClaim },
                   userContext: resolved.userContext,
                 });
-              },
-              getSession: async (input) => {
-                const session = await originalImplementation.getSession(input);
-                rejectCarrierSession(session);
-                return session;
-              },
-              refreshSession: async (input) => {
-                const session = await originalImplementation.refreshSession(input);
-                rejectCarrierSession(session);
-                return session;
               },
             }),
           },

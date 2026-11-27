@@ -21,6 +21,7 @@ import AccountLinkingRaw from "supertokens-node/lib/build/recipe/accountlinking/
 import EmailVerificationRaw from "supertokens-node/lib/build/recipe/emailverification/recipe";
 import MultitenancyRaw from "supertokens-node/lib/build/recipe/multitenancy/recipe";
 import { init } from "./plugin";
+import { createSessionHandoffLink } from "./session-handoff";
 import { updateUserMetadata } from "./supertokens-repository";
 import { buildConfiguredSessionClaims, getAuthoritativeProfileFields, getCanonicalPresentationMetadata,
   ROWND_APP_VARIANTS_KEY, ROWND_PROFILE_AUTHORITY_PREFIX, type RowndCompatUserResponse, type RowndMetadata } from "./rownd-compatibility";
@@ -1007,5 +1008,437 @@ describe("complete protected route Core budgets (installed SDK)", () => {
     expect(calls()).toEqual({ user: 0, mapping: 0, metadataGet: 3, metadataPut: 1, verify: 0 });
     expect(steady()).toHaveLength(disableCache ? 4 : 3);
     expect(bootstrap()).toEqual({ cdi: 1, signingKeys: 0 });
+  });
+});
+
+describe("session handoff Core budgets (installed SDK)", () => {
+  let keys: Awaited<ReturnType<typeof generateKeyPair>>;
+  let jwk: Awaited<ReturnType<typeof exportJWK>>;
+  let coreServer: Server | undefined;
+  let appServer: Server | undefined;
+  let coreUrl: string;
+  let appUrl: string;
+  let mapped: boolean;
+  let attempts: Attempt[];
+  let unexpected: string[];
+  let metadata: Map<string, RowndMetadata>;
+  let sessions: Map<string, {
+    sessionHandle: string;
+    userId: string;
+    recipeUserId: string;
+    tenantId: string;
+    timeCreated: number;
+    expiry: number;
+    userDataInDatabase: Json;
+    userDataInJWT: Json;
+  }>;
+  let nextSessionId: number;
+  const internalId = "handoff-core-owner";
+  const externalId = "handoff-rownd-owner";
+  const otherInternalId = "handoff-core-other";
+  const otherExternalId = "handoff-rownd-other";
+  const ownerEmail = "owner@example.com";
+  const otherEmail = "other@example.com";
+  const sdkId = () => mapped ? externalId : internalId;
+  const otherSdkId = () => mapped ? otherExternalId : otherInternalId;
+
+  beforeAll(async () => {
+    keys = await generateKeyPair("RS256");
+    jwk = { ...await exportJWK(keys.publicKey), kid: "d-handoff-budget", alg: "RS256", use: "sig" };
+  });
+
+  function signToken(handle: string, userId: string, recipeId: string, payload: Json = {}) {
+    return new SignJWT({
+      ...payload,
+      sessionHandle: handle,
+      refreshTokenHash1: "hash",
+      rsub: recipeId,
+      tId: "public",
+      stt: 0,
+    })
+      .setProtectedHeader({ alg: "RS256", typ: "JWT", kid: "d-handoff-budget", version: "5" })
+      .setSubject(userId)
+      .setIssuedAt()
+      .setExpirationTime("1h")
+      .sign(keys.privateKey);
+  }
+
+  function initSDK(metadataMode: "compatibility" | "canonical") {
+    resetSDK();
+    SuperTokens.init({
+      telemetry: false,
+      supertokens: {
+        connectionURI: coreUrl,
+        networkInterceptor: (request) => {
+          if (new URL(request.url).origin !== coreUrl) {
+            unexpected.push(`External SDK traffic: ${request.url}`);
+            throw new Error(`External SDK traffic: ${request.url}`);
+          }
+          return request;
+        },
+      },
+      appInfo: { appName: "Handoff budgets", apiDomain: appUrl, websiteDomain: "https://app.example.com" },
+      recipeList: [Session.init(), UserMetadata.init(), EmailVerification.init({ mode: "OPTIONAL" })],
+      experimental: {
+        plugins: [init({
+          disableRowndUserMigration: true,
+          metadataMode,
+          clientDomains: { browser: "https://browser.example.com" },
+          crossDeviceConfirmationBypass: { allowedRedirectPaths: ["/profile"] },
+          subBrands: { brand: { variant: { id: "brand" } } },
+        })],
+      },
+    });
+  }
+
+  beforeEach(async () => {
+    resetSDK();
+    mapped = false;
+    attempts = [];
+    unexpected = [];
+    nextSessionId = 1;
+    sessions = new Map();
+    metadata = new Map([
+      [internalId, { first_name: "Owner" }],
+      [externalId, { first_name: "Owner" }],
+      [otherInternalId, { first_name: "Other" }],
+      [otherExternalId, { first_name: "Other" }],
+    ]);
+    coreServer = createServer(async (req, res) => {
+      const url = new URL(req.url!, coreUrl);
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) as Json : {};
+      const attempt = { method: req.method!, path: url.pathname, params: url.searchParams, body };
+      attempts.push(attempt);
+      res.setHeader("content-type", "application/json");
+      const reply = (value: unknown) => res.end(JSON.stringify(value));
+      const reject = () => {
+        unexpected.push(`${attempt.method} ${url.pathname}${url.search}`);
+        res.statusCode = 500;
+        reply({ message: "Unexpected fake Core request" });
+      };
+      const buildUser = (userId: string, emailAddress: string) => ({
+        id: userId,
+        isPrimaryUser: false,
+        timeJoined: 1000,
+        tenantIds: ["public"],
+        emails: [emailAddress],
+        phoneNumbers: [],
+        thirdParty: [],
+        loginMethods: [{
+          recipeUserId: userId,
+          recipeId: "passwordless",
+          email: emailAddress,
+          verified: true,
+          timeJoined: 1000,
+          tenantIds: ["public"],
+        }],
+      });
+      switch (`${attempt.method} ${url.pathname}`) {
+        case "GET /apiversion":
+          return reply({ versions: ["5.4"] });
+        case "GET /.well-known/jwks.json":
+          return reply({ keys: [jwk] });
+        case "GET /recipe/session": {
+          const handle = url.searchParams.get("sessionHandle")!;
+          const found = sessions.get(handle);
+          return reply(found ? { status: "OK", ...found } : { status: "UNAUTHORISED", message: "Not found" });
+        }
+        case "PUT /recipe/session/data": {
+          const handle = body.sessionHandle as string;
+          const found = sessions.get(handle);
+          if (!found) return reply({ status: "UNAUTHORISED", message: "Not found" });
+          found.userDataInDatabase = (body.userDataInDatabase ?? {}) as Json;
+          return reply({ status: "OK" });
+        }
+        case "POST /recipe/session/verify": {
+          if (body.checkDatabase !== true || typeof body.accessToken !== "string") return reject();
+          const claims = decodeJwt(body.accessToken);
+          const handle = claims.sessionHandle as string;
+          const found = sessions.get(handle);
+          if (!found) return reply({ status: "UNAUTHORISED", message: "Session revoked" });
+          return reply({
+            status: "OK",
+            session: {
+              handle: found.sessionHandle,
+              userId: found.userId,
+              recipeUserId: found.recipeUserId,
+              tenantId: found.tenantId,
+              userDataInJWT: found.userDataInJWT,
+            },
+          });
+        }
+        case "POST /public/recipe/session": {
+          const handle = `handoff-web-${nextSessionId++}`;
+          const userId = body.userId as string;
+          const payload = (body.userDataInJWT ?? {}) as Json;
+          const now = Date.now();
+          const record = {
+            sessionHandle: handle,
+            userId,
+            recipeUserId: userId,
+            tenantId: "public",
+            timeCreated: now,
+            expiry: now + 3_600_000,
+            userDataInDatabase: (body.userDataInDatabase ?? {}) as Json,
+            userDataInJWT: payload,
+          };
+          sessions.set(handle, record);
+          return reply({
+            status: "OK",
+            session: {
+              handle,
+              userId,
+              recipeUserId: userId,
+              tenantId: "public",
+              userDataInJWT: payload,
+            },
+            accessToken: {
+              token: await signToken(handle, userId, userId, payload),
+              createdTime: now,
+              expiry: now + 3_600_000,
+            },
+            refreshToken: {
+              token: `refresh-${handle}`,
+              createdTime: now,
+              expiry: now + 3_600_000,
+            },
+          });
+        }
+        case "POST /recipe/session/remove": {
+          const handles = (body.sessionHandles as string[]) ?? [];
+          const revokedHandles = handles.filter((handle) => sessions.delete(handle));
+          return reply({ status: "OK", sessionHandlesRevoked: revokedHandles });
+        }
+        case "GET /user/id": {
+          const id = url.searchParams.get("userId")!;
+          if ([internalId, sdkId()].includes(id)) return reply({ status: "OK", user: buildUser(sdkId(), ownerEmail) });
+          if ([otherInternalId, otherSdkId()].includes(id)) return reply({ status: "OK", user: buildUser(otherSdkId(), otherEmail) });
+          return reject();
+        }
+        case "GET /recipe/userid/map": {
+          const id = url.searchParams.get("userId");
+          const type = url.searchParams.get("userIdType");
+          if (mapped && ((id === internalId && type === "SUPERTOKENS") || (id === externalId && type === "EXTERNAL"))) {
+            return reply({ status: "OK", superTokensUserId: internalId, externalUserId: externalId });
+          }
+          if (mapped && ((id === otherInternalId && type === "SUPERTOKENS") || (id === otherExternalId && type === "EXTERNAL"))) {
+            return reply({ status: "OK", superTokensUserId: otherInternalId, externalUserId: otherExternalId });
+          }
+          return reply({ status: "UNKNOWN_MAPPING_ERROR" });
+        }
+        case "GET /recipe/user/email/verify":
+          return reply({ status: "OK", isVerified: true });
+        case "GET /recipe/user/metadata": {
+          const id = url.searchParams.get("userId")!;
+          return reply({ status: "OK", metadata: metadata.get(id) ?? {} });
+        }
+        default:
+          return reject();
+      }
+    });
+    coreUrl = await listen(coreServer);
+    const app = express();
+    appServer = createServer(app);
+    appUrl = await listen(appServer);
+    const originalFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, options) => {
+      const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+      if (![appUrl, coreUrl].includes(url.origin)) {
+        unexpected.push(`External fetch: ${url}`);
+        throw new Error(`External fetch: ${url}`);
+      }
+      return originalFetch(input, options);
+    });
+    initSDK("canonical");
+    app.use(middleware());
+    app.use(errorHandler());
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await close(appServer);
+    await close(coreServer);
+    resetSDK();
+    expect(unexpected).toEqual([]);
+  });
+
+  function steady() {
+    return attempts.filter(({ path }) => path !== "/apiversion" && path !== "/.well-known/jwks.json");
+  }
+
+  function countCoreCalls(calls = steady()) {
+    const counts: Record<string, number> = {};
+    for (const { method, path } of calls) {
+      const key = `${method} ${path}`;
+      counts[key] = (counts[key] ?? 0) + 1;
+    }
+    return counts;
+  }
+
+  async function seedSession(handle: string, userId: string, userDataInDatabase: Json = {}) {
+    const jwtPayload = { rownd_session_authentication: "authenticated", auth_level: "verified", is_verified_user: true };
+    const now = Date.now();
+    sessions.set(handle, {
+      sessionHandle: handle,
+      userId,
+      recipeUserId: userId,
+      tenantId: "public",
+      timeCreated: now,
+      expiry: now + 3_600_000,
+      userDataInDatabase,
+      userDataInJWT: jwtPayload,
+    });
+    const accessToken = await signToken(handle, userId, userId, jwtPayload);
+    const container = await Session.getSessionWithoutRequestResponse(accessToken, undefined, {
+      checkDatabase: false,
+      antiCsrfCheck: false,
+    });
+    return { accessToken, container };
+  }
+
+  async function postConsume(token: string, extra: Json = {}, browserAccessToken?: string) {
+    return fetch(`${appUrl}/auth/plugin/rownd/session-handoff/consume`, {
+      method: "POST",
+      headers: {
+        rid: "session",
+        "fdi-version": "1.18",
+        "st-auth-mode": "header",
+        "content-type": "application/json",
+        ...(browserAccessToken ? { Authorization: `Bearer ${browserAccessToken}` } : {}),
+      },
+      body: JSON.stringify({
+        token,
+        redirectToPath: "/profile",
+        clientDomain: "browser",
+        appVariantId: "brand",
+        ...extra,
+      }),
+    });
+  }
+
+  it.each([
+    { mode: "compatibility", isMapped: false },
+    { mode: "compatibility", isMapped: true },
+    { mode: "canonical", isMapped: false },
+    { mode: "canonical", isMapped: true },
+  ] as const)("budgets handoff mint and signed-out consume in $mode mode (mapped=$isMapped)", async ({ mode, isMapped }) => {
+    mapped = isMapped;
+    initSDK(mode);
+    const source = await seedSession("source-session", sdkId(), { appKey: "keep" });
+    attempts = [];
+
+    const link = await createSessionHandoffLink({
+      session: source.container,
+      redirectToPath: "/profile",
+      clientDomain: "browser",
+      appVariantId: "brand",
+    });
+    expect(countCoreCalls()).toEqual({
+      "GET /recipe/session": 1,
+      "GET /user/id": 1,
+      "PUT /recipe/session/data": 1,
+    });
+    expect(sessions.size).toBe(1);
+
+    const token = new URL(link).hash.slice(1);
+    attempts = [];
+    const response = await postConsume(token);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: "OK", redirectToPath: "/profile" });
+    expect(countCoreCalls()).toEqual(mode === "canonical" ? {
+      "GET /recipe/session": 2,
+      "GET /user/id": 3,
+      "PUT /recipe/session/data": 1,
+      "GET /recipe/user/metadata": 1,
+      "GET /recipe/user/email/verify": 1,
+      "POST /public/recipe/session": 1,
+    } : {
+      "GET /recipe/session": 2,
+      "GET /user/id": 3,
+      "PUT /recipe/session/data": 1,
+      "GET /recipe/userid/map": 2,
+      "GET /recipe/user/metadata": isMapped ? 2 : 1,
+      "GET /recipe/user/email/verify": 1,
+      "POST /public/recipe/session": 1,
+    });
+    expect(sessions.get("source-session")?.userDataInDatabase).toEqual({ appKey: "keep" });
+  });
+
+  it.each(["compatibility", "canonical"] as const)("budgets same_user consume in %s mode", async (mode) => {
+    mapped = true;
+    initSDK(mode);
+    const source = await seedSession("source-session", sdkId());
+    const browser = await seedSession("browser-session", sdkId());
+    const link = await createSessionHandoffLink({
+      session: source.container,
+      redirectToPath: "/profile",
+      clientDomain: "browser",
+      appVariantId: "brand",
+    });
+    const token = new URL(link).hash.slice(1);
+    attempts = [];
+
+    const response = await postConsume(token, {}, browser.accessToken);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: "OK", redirectToPath: "/profile" });
+    expect(countCoreCalls()).toEqual({
+      "GET /recipe/session": 1,
+      "GET /user/id": 1,
+      "POST /recipe/session/verify": 1,
+      "PUT /recipe/session/data": 1,
+    });
+  });
+
+  it.each(["compatibility", "canonical"] as const)("budgets different_user prompt and confirmed switch in %s mode (0 mapping calls in canonical)", async (mode) => {
+    mapped = true;
+    initSDK(mode);
+    const source = await seedSession("source-session", sdkId());
+    const browser = await seedSession("other-browser-session", otherSdkId());
+    const link = await createSessionHandoffLink({
+      session: source.container,
+      redirectToPath: "/profile",
+      clientDomain: "browser",
+      appVariantId: "brand",
+    });
+    const token = new URL(link).hash.slice(1);
+
+    attempts = [];
+    const prompt = await postConsume(token, {}, browser.accessToken);
+    expect(prompt.status).toBe(200);
+    expect(await prompt.json()).toEqual({ status: "CONFIRMATION_REQUIRED" });
+    expect(countCoreCalls()).toEqual({
+      "GET /recipe/session": 1,
+      "GET /user/id": 2,
+      "POST /recipe/session/verify": 1,
+      ...(mode === "compatibility" ? { "GET /recipe/userid/map": 2 } : {}),
+    });
+
+    attempts = [];
+    const confirmed = await postConsume(token, { confirmSwitch: true }, browser.accessToken);
+    expect(confirmed.status).toBe(200);
+    expect(await confirmed.json()).toEqual({ status: "OK", redirectToPath: "/profile" });
+    expect(countCoreCalls()).toEqual(mode === "canonical" ? {
+      "GET /recipe/session": 2,
+      "GET /user/id": 4,
+      "POST /recipe/session/verify": 1,
+      "PUT /recipe/session/data": 1,
+      "GET /recipe/user/metadata": 1,
+      "GET /recipe/user/email/verify": 1,
+      "POST /public/recipe/session": 1,
+      "POST /recipe/session/remove": 1,
+    } : {
+      "GET /recipe/session": 2,
+      "GET /user/id": 4,
+      "POST /recipe/session/verify": 1,
+      "PUT /recipe/session/data": 1,
+      "GET /recipe/userid/map": 4,
+      "GET /recipe/user/metadata": 2,
+      "GET /recipe/user/email/verify": 1,
+      "POST /public/recipe/session": 1,
+      "POST /recipe/session/remove": 1,
+    });
+    expect(sessions.has("other-browser-session")).toBe(false);
   });
 });
