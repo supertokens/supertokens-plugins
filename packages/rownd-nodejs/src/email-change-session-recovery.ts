@@ -125,6 +125,7 @@ async function restoreOriginalSession(
   if (!session) return "no-session";
   if (!recoverableRecipeUserId) return "not-recoverable";
   let stage = "read-tenant";
+  let recoveredSession: SessionContainerInterface | undefined;
   try {
     const tenantId = session.getTenantId(userContext);
     stage = "read-original-identity";
@@ -151,17 +152,61 @@ async function restoreOriginalSession(
       if (authorization.status !== "ALLOW") return "credential-not-authorized";
     }
     stage = "create-original-session";
-    await Session.createNewSession(
+    const pendingMutations: Array<() => void> = [];
+    let staged = true;
+    const stagedRes = new Proxy(input.res, {
+      get(target, prop, receiver) {
+        if (prop === "wrapperUsed") return true;
+        if (
+          prop === "setHeader" ||
+          prop === "removeHeader" ||
+          prop === "setCookie"
+        ) {
+          return (...args: unknown[]) => {
+            const apply = () =>
+              (
+                Reflect.get(target, prop, target) as (
+                  ...callArgs: unknown[]
+                ) => unknown
+              ).apply(target, args);
+            if (staged) pendingMutations.push(apply);
+            else apply();
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    recoveredSession = await Session.createNewSession(
       input.req,
-      input.res,
+      stagedRes,
       tenantId,
       method.recipeUserId,
       {},
       {},
       userContext,
     );
+    stage = "apply-recovery-tokens";
+    staged = false;
+    for (const apply of pendingMutations) {
+      apply();
+    }
   } catch {
-    logDebugMessage(`email_change_session_recovery_failed step=${error.step} stage=${stage}`);
+    logDebugMessage(
+      `email_change_session_recovery_failed step=${error.step} stage=${stage}`,
+    );
+    if (recoveredSession) {
+      try {
+        await Session.revokeSession(
+          recoveredSession.getHandle(userContext),
+          userContext,
+        );
+      } catch {
+        logDebugMessage(
+          `email_change_session_recovery_failed step=${error.step} stage=revoke-undelivered-recovery`,
+        );
+      }
+    }
     return "failed";
   }
   return "restored";

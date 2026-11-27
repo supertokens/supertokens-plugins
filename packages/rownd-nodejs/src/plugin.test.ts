@@ -13008,6 +13008,42 @@ describe("rownd-nodejs plugin", () => {
             Session.getSessionInformation(scenario.account.sessionHandle),
           ).resolves.toBeDefined();
         });
+
+        it("revokes sibling sessions and clears the client without recovering a session when revoking the initiating session throws", async () => {
+          const scenario = await startEmailChange("recover-revoke-throw");
+          const siblingSession =
+            await Session.createNewSessionWithoutRequestResponse(
+              "public",
+              scenario.account.recipeUserId,
+              {},
+              {},
+              true,
+            );
+          const originalRevoke = Session.revokeSession;
+          const revokeSession = vi
+            .spyOn(Session, "revokeSession")
+            .mockImplementationOnce(async (handle, context) => {
+              expect(handle).toBe(scenario.account.sessionHandle);
+              expect(await originalRevoke(handle, context)).toBe(true);
+              throw new Error("core response dropped after revoke");
+            });
+          const revokeAll = vi.spyOn(Session, "revokeAllSessionsForUser");
+          const createNewSession = vi.spyOn(Session, "createNewSession");
+
+          const response = await scenario.verify(200);
+
+          expect(revokeSession).toHaveBeenCalledOnce();
+          expect(revokeAll).toHaveBeenCalled();
+          expect(createNewSession).not.toHaveBeenCalled();
+          await expectClientSessionCleared(
+            response,
+            scenario.account.userId,
+            "email change could not be completed; try again",
+          );
+          await expect(
+            Session.getSessionInformation(siblingSession.getHandle()),
+          ).resolves.toBeUndefined();
+        });
       });
 
       it("allows ordinary Core verification when the pending marker is removed without changing the login method", async () => {
@@ -14131,6 +14167,179 @@ describe("rownd-nodejs plugin", () => {
         await expect(
           Session.getSessionInformation(otherSession.getHandle()),
         ).resolves.toBeDefined();
+      });
+
+      it.each(["PENDING", "COMMITTING"] as const)(
+        "does not unverify email or delete pending verification after losing the initiating revoke (status=%s)",
+        async (winnerStatus) => {
+          const emailVerificationLinks: string[] = [];
+          const { server: s, port } = await setup(coreConnectionURI, undefined, {
+            enableEmailVerification: true,
+            emailVerificationLinks,
+          });
+          server = s;
+          testPORT = port;
+          const initiating = await createPasswordlessSessionForUser(
+            `revoke-loser-preserve-${winnerStatus.toLowerCase()}-current@example.com`,
+          );
+          const targetEmail = `revoke-loser-preserve-${winnerStatus.toLowerCase()}-target@example.com`;
+          const updateRes = await requestEmailChange(
+            initiating.accessToken,
+            targetEmail,
+          );
+          expect(updateRes.status).toBe(200);
+          const otherSession =
+            await Session.createNewSessionWithoutRequestResponse(
+              "public",
+              initiating.recipeUserId,
+              {},
+              {},
+              true,
+            );
+          const verificationUrl = new URL(emailVerificationLinks[0]);
+          const pendingId = verificationUrl.searchParams.get(
+            "rowndPendingVerificationId",
+          )!;
+          const originalRevoke = Session.revokeSession;
+          vi.spyOn(Session, "revokeSession").mockImplementation(
+            async (handle, context) => {
+              expect(handle).toBe(initiating.sessionHandle);
+              expect(await originalRevoke(handle, context)).toBe(true);
+              if (winnerStatus === "COMMITTING") {
+                const { metadata } = await UserMetadata.getUserMetadata(
+                  initiating.userId,
+                );
+                const pending = (metadata.rownd_pending_verification as any[]).map(
+                  (entry) =>
+                    entry.id === pendingId
+                      ? {
+                        ...entry,
+                        status: "COMMITTING",
+                        targetCanonicalRecipeUserId: "winner-target-id",
+                        retiredMethods: [],
+                      }
+                      : entry,
+                );
+                await UserMetadata.updateUserMetadata(initiating.userId, {
+                  rownd_pending_verification: pending,
+                });
+              }
+              return false;
+            },
+          );
+          const revokeAll = vi.spyOn(Session, "revokeAllSessionsForUser");
+          const unverifyEmail = vi.spyOn(EmailVerification, "unverifyEmail");
+
+          const verifyRes = await verifyEmailToken(
+            verificationUrl.searchParams.get("token")!,
+            initiating.accessToken,
+            pendingId,
+          );
+
+          expect(revokeAll).not.toHaveBeenCalled();
+          expect(unverifyEmail).not.toHaveBeenCalled();
+          expect(verifyRes.status).toBe(200);
+          await expect(verifyRes.json()).resolves.toEqual({
+            status: "GENERAL_ERROR",
+            message:
+              "email change session is no longer active; start the email change again",
+          });
+          expect(verifyRes.headers.get("front-token")).not.toBe("remove");
+          await expect(
+            Session.getSessionInformation(otherSession.getHandle()),
+          ).resolves.toBeDefined();
+          const { metadata } = await UserMetadata.getUserMetadata(
+            initiating.userId,
+          );
+          expect(metadata.rownd_pending_verification).toEqual([
+            expect.objectContaining({
+              id: pendingId,
+              status: winnerStatus,
+              value: targetEmail,
+            }),
+          ]);
+        },
+      );
+
+      it("preserves a COMMITTING pending verification without unverifying when pending state changes after revoke", async () => {
+        const emailVerificationLinks: string[] = [];
+        const { server: s, port } = await setup(coreConnectionURI, undefined, {
+          enableEmailVerification: true,
+          emailVerificationLinks,
+        });
+        server = s;
+        testPORT = port;
+        const initiating = await createPasswordlessSessionForUser(
+          "pending-changed-committing-current@example.com",
+        );
+        const targetEmail = "pending-changed-committing-target@example.com";
+        const updateRes = await requestEmailChange(
+          initiating.accessToken,
+          targetEmail,
+        );
+        expect(updateRes.status).toBe(200);
+        const verificationUrl = new URL(emailVerificationLinks[0]);
+        const pendingId = verificationUrl.searchParams.get(
+          "rowndPendingVerificationId",
+        )!;
+        const originalRevokeAll = Session.revokeAllSessionsForUser;
+        let promoted = false;
+        vi.spyOn(Session, "revokeAllSessionsForUser").mockImplementation(
+          async (...args) => {
+            const result = await originalRevokeAll(...args);
+            if (!promoted) {
+              promoted = true;
+              const { metadata } = await UserMetadata.getUserMetadata(
+                initiating.userId,
+              );
+              const pending = (metadata.rownd_pending_verification as any[]).map(
+                (entry) =>
+                  entry.id === pendingId
+                    ? {
+                      ...entry,
+                      status: "COMMITTING",
+                      targetCanonicalRecipeUserId: "winner-target-id",
+                      retiredMethods: [],
+                    }
+                    : entry,
+              );
+              await UserMetadata.updateUserMetadata(initiating.userId, {
+                rownd_pending_verification: pending,
+              });
+            }
+            return result;
+          },
+        );
+        const unverifyEmail = vi.spyOn(EmailVerification, "unverifyEmail");
+        const createNewSession = vi.spyOn(Session, "createNewSession");
+
+        const verifyRes = await verifyEmailToken(
+          verificationUrl.searchParams.get("token")!,
+          initiating.accessToken,
+          pendingId,
+        );
+
+        expect(promoted).toBe(true);
+        expect(unverifyEmail).not.toHaveBeenCalled();
+        expect(createNewSession).not.toHaveBeenCalled();
+        expect(verifyRes.status).toBe(200);
+        await expect(verifyRes.json()).resolves.toEqual({
+          status: "GENERAL_ERROR",
+          message:
+            "email change cleanup incomplete; account reconciliation is required",
+        });
+        expect(verifyRes.headers.get("front-token")).toBe("remove");
+        expect(verifyRes.headers.get("st-access-token")).toBeFalsy();
+        const { metadata } = await UserMetadata.getUserMetadata(
+          initiating.userId,
+        );
+        expect(metadata.rownd_pending_verification).toEqual([
+          expect.objectContaining({
+            id: pendingId,
+            status: "COMMITTING",
+            targetCanonicalRecipeUserId: "winner-target-id",
+          }),
+        ]);
       });
 
       it("does not unverify another account when its token is submitted with a pending marker", async () => {

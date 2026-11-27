@@ -2394,6 +2394,14 @@ export async function completePendingEmailVerification(input: {
   }
 
   const initiatingSessionHandle = pendingVerification.initiatingSessionHandle;
+  if (pendingVerification.status === "COMMITTING") {
+    logFailure("pending-verification-committing", false);
+    throw new RowndEmailChangeError(
+      "CONFLICT",
+      409,
+      "email change cleanup incomplete; account reconciliation is required",
+    );
+  }
   if (
     (pendingVerification.status ?? "PENDING") !== "PENDING" ||
     !initiatingSessionHandle ||
@@ -2411,7 +2419,13 @@ export async function completePendingEmailVerification(input: {
 
   let rollbackCredentialChange: (() => Promise<void>) | undefined;
   let replacementPlanMayBePublished = false;
-  let sessionsRevoked = false;
+  let completionPhase:
+    | "PENDING"
+    | "REVOKING_INITIATOR"
+    | "REVOKE_LOST"
+    | "PREPARING"
+    | "COMPLETED" = "PENDING";
+  let skipPendingCleanup = false;
   let initiatingRecipeUserId: SuperTokensLoginMethod["recipeUserId"] | undefined;
   let step = "check-target-email-available";
   try {
@@ -2497,22 +2511,24 @@ export async function completePendingEmailVerification(input: {
       );
     }
 
+    completionPhase = "REVOKING_INITIATOR";
     step = "revoke-initiating-session";
     if (
       !(await Session.revokeSession(initiatingSessionHandle, input.userContext))
     ) {
       // Another completion (or a sign-out) won the revoke, so this request
-      // never held the completion lock and must not mint a session.
+      // never held the completion lock and must not mint a session or disturb
+      // pending verification state owned by a concurrent winner.
+      completionPhase = "REVOKE_LOST";
+      skipPendingCleanup = true;
       step = "initiating-session-already-revoked";
-      return rejectInactivePendingEmailVerification(
-        userId,
-        pendingVerification,
-        input.recipeUserId,
-        normalizedEmail,
-        input.userContext,
+      throw new RowndEmailChangeError(
+        "CONFLICT",
+        409,
+        "email change session is no longer active; start the email change again",
       );
     }
-    sessionsRevoked = true;
+    completionPhase = "PREPARING";
     user = currentUser;
     initiatingRecipeUserId = initiatingLoginMethod.recipeUserId;
     step = "revoke-all-sessions";
@@ -2523,28 +2539,43 @@ export async function completePendingEmailVerification(input: {
       input.userContext,
     );
     step = "reload-pending-verification";
+    clearSuperTokensCoreCallCache(userContext);
     const committingMetadata = await getPrimaryUserMetadata(
       userId,
       input.userContext,
     );
-    const committingVerification = getPendingVerifications(
+    const tenantPendingVerifications = getPendingVerifications(
       committingMetadata,
-    ).find(
+    ).filter(
       (verification) =>
-        verification.id === pendingVerification.id &&
+        verification.field === "email" &&
         (verification.tenantId ?? PUBLIC_TENANT_ID) === tenantId,
+    );
+    const committingVerification = tenantPendingVerifications.find(
+      (verification) => verification.id === pendingVerification.id,
     );
     if (
       committingVerification?.id !== pendingVerification.id ||
       (committingVerification.status ?? "PENDING") !== "PENDING"
     ) {
       step = "pending-verification-changed";
-      return rejectInactivePendingEmailVerification(
-        userId,
-        pendingVerification,
-        input.recipeUserId,
-        normalizedEmail,
-        input.userContext,
+      skipPendingCleanup = true;
+      if (
+        tenantPendingVerifications.some(
+          (verification) => verification.status === "COMMITTING",
+        )
+      ) {
+        initiatingRecipeUserId = undefined;
+        throw new RowndEmailChangeError(
+          "CONFLICT",
+          409,
+          "email change cleanup incomplete; account reconciliation is required",
+        );
+      }
+      throw new RowndEmailChangeError(
+        "CONFLICT",
+        409,
+        "email change session is no longer active; start the email change again",
       );
     }
 
@@ -2707,6 +2738,7 @@ export async function completePendingEmailVerification(input: {
       pendingVerification: committingPlan,
       userContext: input.userContext,
     });
+    completionPhase = "COMPLETED";
     return {
       userId,
       recipeUserId: passwordlessUser.recipeUserId,
@@ -2742,8 +2774,24 @@ export async function completePendingEmailVerification(input: {
         rollbackError = caughtRollbackError;
       }
     }
+    // A thrown revoke has an unknown outcome, unlike a confirmed loss.
+    const needsSessionCleanup =
+      completionPhase === "REVOKING_INITIATOR" ||
+      completionPhase === "PREPARING";
+    if (needsSessionCleanup) {
+      try {
+        await Session.revokeAllSessionsForUser(
+          userId,
+          true,
+          undefined,
+          input.userContext,
+        );
+      } catch (revokeError) {
+        logFailure("revoke-sessions-after-failure", true, revokeError);
+      }
+    }
     if (rollbackError !== undefined) {
-      logFailure(step, sessionsRevoked, rollbackError, "rollback-failed");
+      logFailure(step, needsSessionCleanup, rollbackError, "rollback-failed");
       throw new RowndEmailChangeSessionsRevokedError(
         new RowndEmailChangeError(
           "CONFLICT",
@@ -2755,27 +2803,33 @@ export async function completePendingEmailVerification(input: {
         undefined,
       );
     }
-    const [pendingCleanup] = await Promise.allSettled([
-      cleanupPendingEmailVerification(
-        userId,
-        pendingVerification,
-        input.recipeUserId,
-        normalizedEmail,
-        input.userContext,
-      ),
-    ]);
+    let pendingCleanupStatus = "skipped";
+    if (!skipPendingCleanup) {
+      const [pendingCleanup] = await Promise.allSettled([
+        cleanupPendingEmailVerification(
+          userId,
+          pendingVerification,
+          input.recipeUserId,
+          normalizedEmail,
+          input.userContext,
+        ),
+      ]);
+      pendingCleanupStatus = pendingCleanup.status;
+    }
     logFailure(
       step,
-      sessionsRevoked,
+      needsSessionCleanup,
       error,
-      `${rollbackCredentialChange ? "rolled-back" : "nothing-to-roll-back"},pending-cleanup-${pendingCleanup.status}`,
+      `${rollbackCredentialChange ? "rolled-back" : "nothing-to-roll-back"},pending-cleanup-${pendingCleanupStatus}`,
     );
-    if (!sessionsRevoked) throw error;
+    if (!needsSessionCleanup) throw error;
     throw new RowndEmailChangeSessionsRevokedError(
       error,
       userId,
       step,
-      initiatingRecipeUserId?.getAsString(),
+      completionPhase === "PREPARING"
+        ? initiatingRecipeUserId?.getAsString()
+        : undefined,
     );
   }
 }
@@ -3089,11 +3143,25 @@ async function removePendingEmailVerification(
   tenantId: string,
   userContext?: Record<string, any>,
 ) {
-  const metadata = await getPrimaryUserMetadata(userId, userContext);
+  const metadata = await getPrimaryUserMetadata(
+    userId,
+    createUncachedUserContext(userContext ?? {}),
+  );
+  const existing = getPendingVerifications(metadata);
+  if (
+    existing.some(
+      (verification) =>
+        verification.id === pendingVerificationId &&
+        (verification.tenantId ?? PUBLIC_TENANT_ID) === tenantId &&
+        verification.status === "COMMITTING",
+    )
+  ) {
+    return;
+  }
   await updatePrimaryUserMetadata(
     userId,
     {
-      rownd_pending_verification: getPendingVerifications(metadata).filter(
+      rownd_pending_verification: existing.filter(
         (verification) =>
           verification.id !== pendingVerificationId ||
           (verification.tenantId ?? PUBLIC_TENANT_ID) !== tenantId,

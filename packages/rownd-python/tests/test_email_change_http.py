@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -979,3 +980,121 @@ async def test_failed_completion_before_revoke_keeps_session_and_raises(
     with pytest.raises(RuntimeError, match="core unavailable"):
         scenario.verify()
     assert await sessions.get_session_information(scenario.session.get_handle()) is not None
+
+
+@pytest.mark.parametrize("winner_promoted_committing", [False, True])
+async def test_revoke_race_loser_does_not_unverify_or_delete_pending_verification(
+    core_url,
+    rownd_client,
+    monkeypatch,
+    winner_promoted_committing: bool,
+):
+    scenario = await _start_email_change(core_url, rownd_client)
+    other_session = await sessions.create_new_session_without_request_response(
+        "public", scenario.old.recipe_user_id, {}, {}, True
+    )
+    before = (await metadata.get_user_metadata(scenario.old.user.id)).metadata
+    pending_before = list(before.get("rownd_pending_verification", []))
+    assert len(pending_before) == 1
+    pending_id = pending_before[0]["id"]
+    original_revoke = sessions.revoke_session
+
+    async def lose_revoke(handle: str, user_context: Any) -> bool:
+        assert handle == scenario.session.get_handle()
+        assert await original_revoke(handle, user_context)
+        if winner_promoted_committing:
+            await metadata.update_user_metadata(
+                scenario.old.user.id,
+                {
+                    "rownd_pending_verification": [
+                        {
+                            **pending_before[0],
+                            "status": "COMMITTING",
+                            "targetCanonicalRecipeUserId": "winner-target-id",
+                            "retiredMethods": [],
+                        }
+                    ]
+                },
+            )
+        return False
+
+    revoke = AsyncMock(side_effect=lose_revoke)
+    revoke_all = AsyncMock(wraps=sessions.revoke_all_sessions_for_user)
+    unverify = AsyncMock(wraps=repository.emailverification_asyncio.unverify_email)
+    monkeypatch.setattr(repository.session_asyncio, "revoke_session", revoke)
+    monkeypatch.setattr(repository.session_asyncio, "revoke_all_sessions_for_user", revoke_all)
+    monkeypatch.setattr(repository.emailverification_asyncio, "unverify_email", unverify)
+
+    response = scenario.verify()
+
+    revoke.assert_awaited_once()
+    revoke_all.assert_not_awaited()
+    unverify.assert_not_awaited()
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "status": "GENERAL_ERROR",
+        "message": "email change session is no longer active; start the email change again",
+    }
+    assert response.headers.get("front-token") != "remove"
+    assert await sessions.get_session_information(other_session.get_handle()) is not None
+    after = (await metadata.get_user_metadata(scenario.old.user.id)).metadata
+    expected_status = "COMMITTING" if winner_promoted_committing else "PENDING"
+    assert len(after.get("rownd_pending_verification", [])) == 1
+    assert after["rownd_pending_verification"][0]["id"] == pending_id
+    assert after["rownd_pending_verification"][0]["status"] == expected_status
+
+
+async def test_pending_verification_changed_to_committing_is_preserved_without_unverify(
+    core_url,
+    rownd_client,
+    monkeypatch,
+):
+    scenario = await _start_email_change(core_url, rownd_client)
+    before = (await metadata.get_user_metadata(scenario.old.user.id)).metadata
+    pending_before = list(before.get("rownd_pending_verification", []))
+    assert len(pending_before) == 1
+    pending_id = pending_before[0]["id"]
+    original_revoke_all = sessions.revoke_all_sessions_for_user
+    promoted = False
+
+    async def promote_during_revoke_all(*args: Any, **kwargs: Any):
+        nonlocal promoted
+        result = await original_revoke_all(*args, **kwargs)
+        if not promoted:
+            promoted = True
+            await metadata.update_user_metadata(
+                scenario.old.user.id,
+                {
+                    "rownd_pending_verification": [
+                        {
+                            **pending_before[0],
+                            "status": "COMMITTING",
+                            "targetCanonicalRecipeUserId": "winner-target-id",
+                            "retiredMethods": [],
+                        }
+                    ]
+                },
+            )
+        return result
+
+    unverify = AsyncMock(wraps=repository.emailverification_asyncio.unverify_email)
+    monkeypatch.setattr(
+        repository.session_asyncio, "revoke_all_sessions_for_user", promote_during_revoke_all
+    )
+    monkeypatch.setattr(repository.emailverification_asyncio, "unverify_email", unverify)
+
+    response = scenario.verify()
+
+    assert promoted is True
+    unverify.assert_not_awaited()
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "status": "GENERAL_ERROR",
+        "message": "email change cleanup incomplete; retry sign-in with the verified email",
+    }
+    assert response.headers.get("front-token") == "remove"
+    assert not response.headers.get("st-access-token")
+    after = (await metadata.get_user_metadata(scenario.old.user.id)).metadata
+    assert len(after.get("rownd_pending_verification", [])) == 1
+    assert after["rownd_pending_verification"][0]["id"] == pending_id
+    assert after["rownd_pending_verification"][0]["status"] == "COMMITTING"

@@ -10,6 +10,7 @@ vi.mock("./logger", () => ({ logDebugMessage: vi.fn() }));
 
 afterEach(() => {
   vi.doUnmock("supertokens-node/lib/build/recipe/session/cookieAndHeaders");
+  vi.restoreAllMocks();
   vi.resetModules();
   vi.clearAllMocks();
 });
@@ -126,3 +127,64 @@ it("clears the client session when reading the recovery tenant throws", async ()
   expect(setHeader).toHaveBeenCalledWith("front-token", "remove", false);
   expect(logDebugMessage).toHaveBeenCalledWith(expect.stringContaining("stage=read-tenant"));
 });
+
+it.each([false, true])(
+  "revokes the undelivered recovered session and clears client headers when writing recovery headers throws (revokeFails=%s)",
+  async (revokeFails) => {
+    vi.doMock("supertokens-node/lib/build/recipe/session/cookieAndHeaders", () => ({}));
+    const { restoreSessionAfterFailedEmailChange } = await import("./email-change-session-recovery");
+    const recipeUserId = SuperTokens.convertToRecipeUserId("recipe-id");
+    vi.spyOn(SuperTokens, "getUser").mockResolvedValue({
+      id: "user-id",
+      loginMethods: [
+        {
+          recipeId: "thirdparty",
+          recipeUserId,
+          tenantIds: ["public"],
+        },
+      ],
+    } as never);
+    vi.spyOn(Session, "createNewSession").mockImplementation(async (_req, res) => {
+      res.setHeader("st-access-token", "recovered-access", false);
+      res.setHeader("st-refresh-token", "recovered-refresh", false);
+      return {
+        getHandle: () => "recovered-handle",
+      } as unknown as SessionContainerInterface;
+    });
+    const revokeSession = revokeFails
+      ? vi.spyOn(Session, "revokeSession").mockRejectedValue(new Error("Core unavailable"))
+      : vi.spyOn(Session, "revokeSession").mockResolvedValue(true);
+    const setHeader = vi.fn((name: string) => {
+      if (name === "st-refresh-token") throw new Error("header write failed");
+    });
+    const userContext = {};
+
+    await restoreSessionAfterFailedEmailChange({
+      error: new RowndEmailChangeSessionsRevokedError(
+        new Error("link failed"),
+        "user-id",
+        "link-accounts",
+        "recipe-id",
+      ),
+      session: {
+        getTenantId: () => "public",
+        revokeSession: vi.fn(),
+      } as unknown as SessionContainerInterface,
+      req: {} as APIOptions["req"],
+      res: { setHeader, removeHeader: vi.fn(), setCookie: vi.fn() } as unknown as APIOptions["res"],
+      userContext,
+    });
+
+    expect(revokeSession).toHaveBeenCalledOnce();
+    expect(revokeSession).toHaveBeenCalledWith("recovered-handle", userContext);
+    expect(setHeader).toHaveBeenCalledWith("front-token", "remove", false);
+    expect(logDebugMessage).toHaveBeenCalledWith(
+      expect.stringContaining("stage=apply-recovery-tokens"),
+    );
+    if (revokeFails) {
+      expect(logDebugMessage).toHaveBeenCalledWith(
+        expect.stringContaining("stage=revoke-undelivered-recovery"),
+      );
+    }
+  },
+);

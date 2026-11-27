@@ -3768,6 +3768,7 @@ async def complete_pending_email_verification(
         )
 
     completion_phase = "PENDING"
+    skip_pending_cleanup = False
     rollback_credential_change: Optional[Callable[[], Awaitable[None]]] = None
     initiating_session = await session_asyncio.get_session_information(
         cast(str, initiating_session_handle), user_context
@@ -3878,8 +3879,10 @@ async def complete_pending_email_verification(
             cast(str, initiating_session_handle), user_context
         ):
             # Another completion (or a sign-out) won the revoke, so this request
-            # never held the lock and must not invalidate anyone else's session.
-            completion_phase = "PENDING"
+            # never held the lock and must not invalidate anyone else's session
+            # or disturb pending verification state owned by a concurrent winner.
+            completion_phase = "REVOKE_LOST"
+            skip_pending_cleanup = True
             step = "initiating-session-already-revoked"
             raise RowndEmailChangeError(
                 "CONFLICT",
@@ -3891,23 +3894,35 @@ async def complete_pending_email_verification(
         step = "revoke-all-sessions"
         await session_asyncio.revoke_all_sessions_for_user(user_id, True, None, user_context)
         step = "reload-pending-verification"
+        clear_supertokens_core_call_cache(user_context)
         committing_metadata = await get_raw_user_metadata(primary_metadata_user_id, user_context)
+        tenant_pending = [
+            item
+            for item in get_pending_verifications(committing_metadata)
+            if item.get("field") == "email"
+            and (item.get("tenantId") or PUBLIC_TENANT_ID) == tenant_id
+        ]
         committing_verification = next(
-            (
-                item
-                for item in get_pending_verifications(committing_metadata)
-                if item.get("field") == "email"
-            ),
+            (item for item in tenant_pending if item.get("id") == pending_verification.get("id")),
             None,
         )
         if (
             committing_verification is None
-            or committing_verification.get("id") != pending_verification.get("id")
             or committing_verification.get("status", "PENDING") != "PENDING"
         ):
             step = "pending-verification-changed"
-            await reject_inactive_pending_email_verification(
-                user_id, pending_verification, recipe_user_id, normalized_email, user_context
+            skip_pending_cleanup = True
+            if any(item.get("status") == "COMMITTING" for item in tenant_pending):
+                initiating_recipe_user_id = None
+                raise RowndEmailChangeError(
+                    "CONFLICT",
+                    409,
+                    "email change cleanup incomplete; retry sign-in with the verified email",
+                )
+            raise RowndEmailChangeError(
+                "CONFLICT",
+                409,
+                "email change session is no longer active; start the email change again",
             )
 
         step = "passwordless-sign-in-up"
@@ -4149,17 +4164,20 @@ async def complete_pending_email_verification(
                     step=step,
                     recoverable_recipe_user_id=None,
                 ) from rollback_error
-            pending_cleanup = "fulfilled"
-            try:
-                await cleanup_pending_email_verification(
-                    user_id,
-                    pending_verification,
-                    recipe_user_id,
-                    normalized_email,
-                    user_context,
-                )
-            except Exception:
-                pending_cleanup = "rejected"
+            if skip_pending_cleanup:
+                pending_cleanup = "skipped"
+            else:
+                pending_cleanup = "fulfilled"
+                try:
+                    await cleanup_pending_email_verification(
+                        user_id,
+                        pending_verification,
+                        recipe_user_id,
+                        normalized_email,
+                        user_context,
+                    )
+                except Exception:
+                    pending_cleanup = "rejected"
             rolled_back = "rolled-back" if rollback_credential_change else "nothing-to-roll-back"
             log_failure(
                 step,
@@ -4915,15 +4933,19 @@ async def ensure_stable_primary_user(
 async def remove_pending_email_verification(
     user_id: str, pending_id: str, user_context: UserContext
 ) -> None:
+    clear_supertokens_core_call_cache(user_context)
     mapping = await get_primary_user_mapping(user_id, user_context)
     metadata = await get_raw_user_metadata(
         mapping.supertokens_user_id if mapping else user_id, user_context
     )
+    existing = get_pending_verifications(metadata)
+    if any(item.get("id") == pending_id and item.get("status") == "COMMITTING" for item in existing):
+        return
     await update_primary_user_metadata(
         user_id,
         {
             "rownd_pending_verification": [
-                item for item in get_pending_verifications(metadata) if item.get("id") != pending_id
+                item for item in existing if item.get("id") != pending_id
             ]
         },
         user_context,

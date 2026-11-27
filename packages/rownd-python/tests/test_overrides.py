@@ -30,7 +30,10 @@ from supertokens_rownd.constants import (
     RESERVED_SESSION_CLAIMS,
     ROWND_JWT_CLAIMS,
 )
-from supertokens_rownd.errors import RowndEmailChangeError
+from supertokens_rownd.errors import (
+    RowndEmailChangeError,
+    RowndEmailChangeSessionsRevokedError,
+)
 from supertokens_rownd.types import RowndPluginConfig
 from supertokens_rownd.types import (
     EmailCredentialAuthorization,
@@ -4866,3 +4869,222 @@ async def test_passwordless_observe_mode_diagnostics_preserve_original_behavior(
         assert diagnostic_configs == [config]
         assert all("sensitive classifier failure" not in diagnostic for diagnostic in diagnostics)
     assert config.enable_debug_logs is False
+
+
+@pytest.mark.parametrize("pending_status", ["PENDING", "COMMITTING"])
+async def test_revoke_race_loser_skips_unverify_and_preserves_pending_verification(
+    monkeypatch: pytest.MonkeyPatch,
+    pending_status: str,
+):
+    user_id = "revoke-loser-user"
+    recipe_user_id = RecipeUserId("original-recipe-user")
+    target_email = "new@example.com"
+    user = SimpleNamespace(
+        id=user_id,
+        is_primary_user=True,
+        login_methods=[
+            LoginMethod(
+                recipe_id="passwordless",
+                recipe_user_id=recipe_user_id.get_as_string(),
+                tenant_ids=["public"],
+                email="old@example.com",
+                phone_number=None,
+                third_party=None,
+                webauthn=None,
+                time_joined=0,
+                verified=True,
+            )
+        ],
+    )
+    pending_entry: Dict[str, Any] = {
+        "id": "pending-id",
+        "field": "email",
+        "value": target_email,
+        "created_at": "2026-01-01T00:00:00Z",
+        "purpose": "UPDATE_PASSWORDLESS",
+        "status": "PENDING",
+        "tenantId": "public",
+        "verificationRecipeUserId": recipe_user_id.get_as_string(),
+        "initiatingSessionHandle": "session-handle",
+    }
+    metadata: Dict[str, Any] = {"rownd_pending_verification": [pending_entry]}
+
+    async def lose_revoke(*_args: Any, **_kwargs: Any) -> bool:
+        if pending_status == "COMMITTING":
+            metadata["rownd_pending_verification"] = [
+                {
+                    **pending_entry,
+                    "status": "COMMITTING",
+                    "targetCanonicalRecipeUserId": "winner-target-id",
+                    "retiredMethods": [],
+                }
+            ]
+        return False
+
+    unverify = AsyncMock()
+    update_metadata = AsyncMock()
+    revoke_all = AsyncMock()
+    monkeypatch.setattr(supertokens_repository, "get_active_rownd_config", make_config)
+    monkeypatch.setattr(supertokens_repository, "get_user", AsyncMock(return_value=user))
+    monkeypatch.setattr(
+        supertokens_repository, "get_primary_user_mapping", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        supertokens_repository,
+        "get_raw_user_metadata",
+        AsyncMock(side_effect=lambda *_args, **_kwargs: deepcopy(metadata)),
+    )
+    monkeypatch.setattr(
+        supertokens_repository,
+        "inspect_linked_user_metadata",
+        AsyncMock(return_value={"primary_metadata": deepcopy(metadata), "combined_metadata": {}}),
+    )
+    monkeypatch.setattr(supertokens_repository, "update_primary_user_metadata", update_metadata)
+    monkeypatch.setattr(supertokens_repository, "assert_email_available_for_user", AsyncMock())
+    monkeypatch.setattr(
+        supertokens_repository, "assert_email_change_session_claims", AsyncMock()
+    )
+    monkeypatch.setattr(
+        supertokens_repository.session_asyncio,
+        "get_session_information",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                user_id=user_id, tenant_id="public", recipe_user_id=recipe_user_id
+            )
+        ),
+    )
+    monkeypatch.setattr(supertokens_repository.session_asyncio, "revoke_session", lose_revoke)
+    monkeypatch.setattr(
+        supertokens_repository.session_asyncio, "revoke_all_sessions_for_user", revoke_all
+    )
+    monkeypatch.setattr(
+        supertokens_repository.emailverification_asyncio, "unverify_email", unverify
+    )
+
+    with pytest.raises(
+        RowndEmailChangeError,
+        match="email change session is no longer active; start the email change again",
+    ) as caught:
+        await supertokens_repository.complete_pending_email_verification(
+            recipe_user_id,
+            target_email,
+            {},
+            session_handle="session-handle",
+            pending_verification_id="pending-id",
+            pending_user_id=user_id,
+        )
+
+    assert not isinstance(caught.value, RowndEmailChangeSessionsRevokedError)
+    unverify.assert_not_awaited()
+    update_metadata.assert_not_awaited()
+    revoke_all.assert_not_awaited()
+    assert metadata["rownd_pending_verification"][0]["status"] == pending_status
+
+
+async def test_pending_verification_changed_to_committing_preserves_record_without_unverify(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    user_id = "pending-changed-user"
+    recipe_user_id = RecipeUserId("original-recipe-user")
+    target_email = "new@example.com"
+    user = SimpleNamespace(
+        id=user_id,
+        is_primary_user=True,
+        login_methods=[
+            LoginMethod(
+                recipe_id="passwordless",
+                recipe_user_id=recipe_user_id.get_as_string(),
+                tenant_ids=["public"],
+                email="old@example.com",
+                phone_number=None,
+                third_party=None,
+                webauthn=None,
+                time_joined=0,
+                verified=True,
+            )
+        ],
+    )
+    pending_entry: Dict[str, Any] = {
+        "id": "pending-id",
+        "field": "email",
+        "value": target_email,
+        "created_at": "2026-01-01T00:00:00Z",
+        "purpose": "UPDATE_PASSWORDLESS",
+        "status": "PENDING",
+        "tenantId": "public",
+        "verificationRecipeUserId": recipe_user_id.get_as_string(),
+        "initiatingSessionHandle": "session-handle",
+    }
+    metadata: Dict[str, Any] = {"rownd_pending_verification": [pending_entry]}
+
+    async def promote_during_revoke_all(*_args: Any, **_kwargs: Any) -> list[str]:
+        metadata["rownd_pending_verification"] = [
+            {
+                **pending_entry,
+                "status": "COMMITTING",
+                "targetCanonicalRecipeUserId": "winner-target-id",
+                "retiredMethods": [],
+            }
+        ]
+        return []
+
+    unverify = AsyncMock()
+    update_metadata = AsyncMock()
+    monkeypatch.setattr(supertokens_repository, "get_active_rownd_config", make_config)
+    monkeypatch.setattr(supertokens_repository, "get_user", AsyncMock(return_value=user))
+    monkeypatch.setattr(
+        supertokens_repository, "get_primary_user_mapping", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        supertokens_repository,
+        "get_raw_user_metadata",
+        AsyncMock(side_effect=lambda *_args, **_kwargs: deepcopy(metadata)),
+    )
+    monkeypatch.setattr(
+        supertokens_repository,
+        "inspect_linked_user_metadata",
+        AsyncMock(return_value={"primary_metadata": deepcopy(metadata), "combined_metadata": {}}),
+    )
+    monkeypatch.setattr(supertokens_repository, "update_primary_user_metadata", update_metadata)
+    monkeypatch.setattr(supertokens_repository, "assert_email_available_for_user", AsyncMock())
+    monkeypatch.setattr(
+        supertokens_repository, "assert_email_change_session_claims", AsyncMock()
+    )
+    monkeypatch.setattr(
+        supertokens_repository.session_asyncio,
+        "get_session_information",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                user_id=user_id, tenant_id="public", recipe_user_id=recipe_user_id
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        supertokens_repository.session_asyncio, "revoke_session", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        supertokens_repository.session_asyncio,
+        "revoke_all_sessions_for_user",
+        promote_during_revoke_all,
+    )
+    monkeypatch.setattr(
+        supertokens_repository.emailverification_asyncio, "unverify_email", unverify
+    )
+
+    with pytest.raises(
+        RowndEmailChangeSessionsRevokedError,
+        match="email change cleanup incomplete; retry sign-in with the verified email",
+    ) as caught:
+        await supertokens_repository.complete_pending_email_verification(
+            recipe_user_id,
+            target_email,
+            {},
+            session_handle="session-handle",
+            pending_verification_id="pending-id",
+            pending_user_id=user_id,
+        )
+
+    assert caught.value.recoverable_recipe_user_id is None
+    unverify.assert_not_awaited()
+    update_metadata.assert_not_awaited()
+    assert metadata["rownd_pending_verification"][0]["status"] == "COMMITTING"
