@@ -609,6 +609,28 @@ function isRetiredPrimaryRecipe(gate: Gate, recipeId: string) {
     gate.policy?.methods.some((entry) => entry.recipeUserId === gate.owner.id);
 }
 
+export function isLoginMethodAllowedByPolicyGate(
+  method: User["loginMethods"][number],
+  tenantId: string,
+  gate: Gate,
+): boolean {
+  if (!gate.policy || (gate.policy.unknown && !gate.policy.methods.length)) return true;
+  const recipeId = method.recipeUserId.getAsString();
+  if (isRetiredPrimaryRecipe(gate, recipeId) || gate.policy.methods.some((entry) =>
+    entry.tenantId === tenantId && entry.recipeUserId === recipeId)) {
+    return false;
+  }
+  if (method.recipeId === "thirdparty" && method.thirdParty) {
+    const hash = signInIdentityHash({
+      tenantId, providerId: method.thirdParty.id, providerUserId: method.thirdParty.userId,
+    });
+    if (gate.policy.identities.some((entry) => entry.tenantId === tenantId && entry.identityHash === hash)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function assertNotRetiredPrimaryRecipe(recipeId: string, user: User, userContext: Context) {
   const gate = await readPolicyGate(user.id, userContext, { user });
   if (isRetiredPrimaryRecipe(gate, recipeId)) {
@@ -626,7 +648,7 @@ export async function readPolicyGate(
   const published = linkedMetadata.find(({ userId }) => userId === sdkId)?.metadata ?? {};
   for (const { userId, metadata } of linkedMetadata) {
     if (userId !== sdkId && Object.values(signInMethodPolicyFields(metadata)).some((value) =>
-      isRecord(value) && value.userId === userId)) {
+      isRecord(value) && typeof value.userId === "string" && value.userId !== primaryUserId)) {
       throw new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", primaryUserId);
     }
   }

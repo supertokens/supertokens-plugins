@@ -1563,9 +1563,6 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                     input.tenantId, resolved.userContext, { presence: inspection });
                   if (passwordlessIssuance && gate.policy) passwordlessIssuance.policyGate = gate;
                   if (authentication && gate.policy) authentication.policyGate = gate;
-                  if (input.userContext.rowndMigrationRequestId && gate.policy) {
-                    throw new DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED");
-                  }
                 } catch (error) {
                   if (!(error instanceof DisconnectedSignInMethodError) || authentication || passwordlessIssuance ||
                     input.userContext.rowndMigrationRequestId) throw error;

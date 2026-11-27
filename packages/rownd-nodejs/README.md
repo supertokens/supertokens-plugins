@@ -76,10 +76,12 @@ The primary ID, Rownd mapping, canonical email, profile, tenant roles and backen
 TOTP are preserved. **A disconnect is permanent for that identity on the account.**
 The user cannot re-add it, and support cannot undo it on a live account. Once the
 whole account is deleted, the identity can sign up again as a new account.
-Accounts with policy cannot be migrated from Rownd or reconciled; use the native
-retained-email sign-in. A policy-blocked `/plugin/rownd/migrate` or
-`/plugin/migrate-session` returns HTTP 400 with `status: "ERROR"`,
-`error_code: "DISCONNECT_RESTORATION_BLOCKED"` and a human-readable `message`.
+Accounts with disconnect policy cannot be re-imported from Rownd or reconciled
+in ways that restore disconnected SSO providers. Already-migrated accounts can
+still migrate valid, non-expired Rownd JWT sessions via `/plugin/rownd/migrate`
+or `/plugin/migrate-session` onto a surviving, non-disconnected login method
+without restoring any disconnected provider; incomplete or corrupted policy
+states return HTTP 400 with `status: "ERROR"` and a policy `error_code`.
 
 Custom session issuance must use a **live recipe user ID**. When a disconnected
 SSO recipe was the primary anchor, the account's internal primary ID and mapped

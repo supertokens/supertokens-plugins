@@ -190,7 +190,7 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     expect(session.getUserId()).not.toBe(f.rowndId);
   });
 
-  it("denies Add-method and migration with stable codes without replacing the retained session", async () => {
+  it("denies Add-method while allowing valid Rownd JWT session migration onto the retained method without restoring SSO", async () => {
     const f = await fixture();
     await disconnect(f);
     const retained = await emailSignIn(f.email);
@@ -204,10 +204,14 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
       const migration = await request(`${origin}/plugin/rownd/migrate`, { method: "POST",
         headers: { authorization: "Bearer test-rownd-token" },
       });
-      expect(migration.status).toBe(400);
-      expect(await migration.json()).toEqual({ status: "ERROR", error_code: "DISCONNECT_RESTORATION_BLOCKED",
-        message: "Migration and reconciliation are unavailable for accounts with disconnected sign-in methods" });
-      expect(migration.headers.get("st-access-token")).toBeNull();
+      expect(migration.status).toBe(200);
+      expect(await migration.json()).toEqual({ status: "OK" });
+      const migratedAccessToken = migration.headers.get("st-access-token");
+      expect(migratedAccessToken).toBeTruthy();
+      const migratedSession = await Session.getSessionWithoutRequestResponse(migratedAccessToken!);
+      expect(migratedSession.getUserId()).toBe(f.rowndId);
+      const liveUser = await SuperTokens.getUser(f.rowndId);
+      expect(liveUser?.loginMethods.map((method) => method.recipeId)).toEqual(["passwordless"]);
     } finally {
       setRowndTokenValidator(undefined);
     }

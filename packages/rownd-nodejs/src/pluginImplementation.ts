@@ -24,7 +24,13 @@ import {
 } from "./constants";
 import { RowndEmailChangeError, RowndLegacyUserNotFoundError, RowndPluginError, RowndSignInMethodError } from "./errors";
 import { assertConnectedSignInMethodsEnabled, connectedSignInMethodsAreAvailable, disconnectConnectedSignInMethod, listConnectedSignInMethods } from "./connected-sign-in-methods";
-import { assertNoPolicyInMetadata, DisconnectedSignInMethodError } from "./disconnected-sign-in-identities";
+import {
+  assertNoPolicyInMetadata,
+  DisconnectedSignInMethodError,
+  hasSignInMethodPolicy,
+  isLoginMethodAllowedByPolicyGate,
+  readPolicyGate,
+} from "./disconnected-sign-in-identities";
 import { logSignInMethodPolicy, signInMethodPolicyFailureLevel } from "./sign-in-method-policy-log";
 import { logDebugMessage } from "./logger";
 import type {
@@ -417,7 +423,24 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
 
       telemetry.stage = "supertokens_lookup";
       const discovery = await discoverMigrationById(rowndUserId, tenantId, resolved.userContext);
-      assertNoMigrationDisconnectPolicy(discovery);
+      if (discoveryHasDisconnectPolicy(discovery)) {
+        if (discovery.mapping.status === "OK" && discovery.user) {
+          telemetry.stage = "completed_mapping_lookup";
+          republish = () => republishAfterMigration({
+            userId: rowndUserId!, userContext: resolved.userContext, config: resolved.config, telemetry,
+          });
+          await migrateExistingMappedUser({
+            rowndUserId, tenantId, appVariantId, req, res,
+            config: resolved.config, userContext: resolved.userContext, telemetry,
+          });
+          telemetry.sessionCreated = true;
+          telemetry.canonicalRowndUserId = rowndUserId;
+          await republish();
+          telemetry.emit("terminal", "session_created");
+          return { status: "OK" as const };
+        }
+        assertNoMigrationDisconnectPolicy(discovery);
+      }
       const plan = planMigration(discovery, stUserImport);
       if (plan.status === "BLOCKED") throw new Error(plan.reason);
       let ownerId = rowndUserId;
@@ -626,6 +649,14 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
   };
 }
 
+function discoveryHasDisconnectPolicy(discovery: Awaited<ReturnType<typeof discoverMigrationById>>) {
+  const ownerId = discovery.mapping.status === "OK" ? discovery.mapping.superTokensUserId : discovery.user?.id ?? discovery.sourceId;
+  for (const id of new Set([ownerId, discovery.sourceId, discovery.user?.id ?? discovery.sourceId])) {
+    if (hasSignInMethodPolicy(discovery.metadataById.get(id) ?? {})) return true;
+  }
+  return false;
+}
+
 function assertNoMigrationDisconnectPolicy(discovery: Awaited<ReturnType<typeof discoverMigrationById>>) {
   const ownerId = discovery.mapping.status === "OK" ? discovery.mapping.superTokensUserId : discovery.user?.id ?? discovery.sourceId;
   for (const id of new Set([ownerId, discovery.sourceId, discovery.user?.id ?? discovery.sourceId])) {
@@ -644,10 +675,9 @@ async function migrateExistingMappedUser(input: {
   telemetry: MigrationTelemetry;
 }) {
   const { rowndUserId, tenantId, appVariantId, req, res, config, userContext, telemetry } = input;
-  const checkOwner = async (checkDisconnectPolicy = false) => {
+  const checkOwner = async () => {
     clearSuperTokensCoreCallCache(userContext);
     const discovery = await discoverMigrationById(rowndUserId, tenantId, userContext);
-    if (checkDisconnectPolicy) assertNoMigrationDisconnectPolicy(discovery);
     const { mapping, reverse } = discovery;
     if (mapping.status !== "OK" || mapping.externalUserId !== rowndUserId ||
         reverse?.status !== "OK" || reverse.superTokensUserId !== mapping.superTokensUserId ||
@@ -668,17 +698,26 @@ async function migrateExistingMappedUser(input: {
         throw new Error("Completed Rownd owner changed");
       }
     }
-    const methods = user.loginMethods.filter((method) => method.tenantIds.includes(tenantId));
+    const gate = discoveryHasDisconnectPolicy(discovery)
+      ? await readPolicyGate(user.id, userContext, { user })
+      : undefined;
+    const methods = user.loginMethods.filter((method) =>
+      method.tenantIds.includes(tenantId) && (!gate || isLoginMethodAllowedByPolicyGate(method, tenantId, gate)),
+    );
     const method = methods.find((candidate) => candidate.recipeId !== "thirdparty" ||
       !["instant", "guest"].includes(candidate.thirdParty?.id ?? "")) ?? methods[0];
-    if (!method) throw new Error("Completed Rownd owner does not belong to tenant");
+    if (!method) {
+      if (gate?.policy) throw new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", gate.owner.id);
+      throw new Error("Completed Rownd owner does not belong to tenant");
+    }
     return {
       internalUserId, userId: user.id, recipeUserId: method.recipeUserId,
       provenAuthentication: method.recipeId !== "thirdparty" || !["instant", "guest"].includes(method.thirdParty?.id ?? ""),
+      gate,
     };
   };
 
-  const owner = await checkOwner(true);
+  const owner = await checkOwner();
   telemetry.superTokensUserId = owner.userId;
   telemetry.recipeUserId = owner.recipeUserId.getAsString();
   telemetry.stage = "session_creation";
@@ -700,9 +739,11 @@ async function migrateExistingMappedUser(input: {
       throw new Error("Created session does not match the completed Rownd owner");
     }
     const current = await checkOwner();
+    const liveUser = await SuperTokens.getUser(current.internalUserId, userContext);
+    const liveMethod = liveUser?.loginMethods.find((method) =>
+      method.recipeUserId.getAsString() === owner.recipeUserId.getAsString() && method.tenantIds.includes(tenantId));
     if (current.internalUserId !== owner.internalUserId || current.userId !== owner.userId ||
-        !(await SuperTokens.getUser(current.internalUserId, userContext))?.loginMethods.some((method) =>
-          method.recipeUserId.getAsString() === owner.recipeUserId.getAsString() && method.tenantIds.includes(tenantId))) {
+        !liveMethod || (current.gate && !isLoginMethodAllowedByPolicyGate(liveMethod, tenantId, current.gate))) {
       throw new Error("Completed Rownd owner changed before session publication");
     }
   } catch (error) {

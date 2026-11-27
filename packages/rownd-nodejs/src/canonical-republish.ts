@@ -179,7 +179,9 @@ export function planCanonicalRepublish(inspection: LinkedUserMetadataInspection,
   try {
     for (const { userId, metadata } of inspection.linkedMetadata) {
       if (userId !== inspection.user?.id && Object.values(signInMethodPolicyFields(metadata)).some((value) =>
-        isJsonRecord(value) && value.userId === userId)) refuse("linked-sign-in-method-policy");
+        isJsonRecord(value) && typeof value.userId === "string" && value.userId !== inspection.primaryUserId)) {
+        refuse("linked-sign-in-method-policy");
+      }
     }
     const policy = mergeSignInMethodPolicy(inspection.primaryUserId, inspection.primaryMetadata, destination);
     for (const [key, value] of Object.entries(policy)) {
