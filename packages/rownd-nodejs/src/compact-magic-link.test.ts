@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { compactMagicLinkParams } from "./compact-magic-link";
 import { getPluginConfig, resolvePluginConfigSnapshot } from "./config";
+import { RowndConfigResolutionError } from "./errors";
 import { init } from "./plugin";
 import { createMagicLinkWithConfirmationBypass } from "./supertokens-repository";
 import type { RowndPluginConfig } from "./types";
@@ -162,4 +163,100 @@ describe("compact magic links", () => {
     compactMagicLinkParams(params);
     expect(params.toString()).toBe(`f=${alias}`);
   });
+
+  it.each([
+    ["d=m&displayContext=browser", ""],
+    ["ra=1&rowndReauthenticate=false", ""],
+    ["bd=1&bypassDeviceConfirmation=false", ""],
+    ["preAuthSessionId=pid&d=m&displayContext=browser&ra=1&rowndReauthenticate=false&bd=1&bypassDeviceConfirmation=false", "preAuthSessionId=pid"],
+  ])("deletes stale conflicting short aliases when long params have default/dropped values (%s)", (query, expected) => {
+    const params = new URLSearchParams(query);
+    compactMagicLinkParams(params);
+    expect(params.toString()).toBe(expected);
+  });
+
+  it("rejects non-boolean compactMagicLinks in init() and resolveConfig()", async () => {
+    expect(() =>
+      init({
+        rowndAppKey: "test-key",
+        rowndAppSecret: "test-secret",
+        disableRowndUserMigration: true,
+        compactMagicLinks: "true" as unknown as boolean,
+      }),
+    ).toThrow("compactMagicLinks must be a boolean in plugin config");
+
+    makePlugin({
+      resolveConfig: async () => ({
+        compactMagicLinks: "true" as unknown as boolean,
+      }),
+    });
+    await expect(
+      resolvePluginConfigSnapshot(getPluginConfig()!, {
+        tenantId: "public",
+        userContext: {},
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof RowndConfigResolutionError &&
+        err.cause instanceof Error &&
+        err.cause.message === "compactMagicLinks must be a boolean in plugin config",
+    );
+  });
+
+  it("compacts magic links with custom mobile deep-link scheme", async () => {
+    const plugin = makePlugin({
+      clientDomains: { mobile: "myapp://" },
+      compactMagicLinks: true,
+    });
+    const sendEmail = vi.fn();
+    const delivery = plugin.overrideMap.passwordless.config({}).emailDelivery.override({ sendEmail });
+    const input = {
+      urlWithLinkCode: `${website}/auth/verify?preAuthSessionId=pid&tenantId=public#code`,
+      userInputCode: "123456",
+      userContext: {
+        rowndClientDomain: "mobile",
+        rowndDisplayContext: "mobile_app",
+        rowndRedirectToPath: "/home",
+      },
+    };
+    await delivery.sendEmail(input);
+
+    expect(sendEmail).toHaveBeenCalledWith({
+      ...input,
+      urlWithLinkCode: "myapp://account/login?preAuthSessionId=pid&d=m&r=%2Fhome&f=cl#code",
+    });
+  });
+
+  it.each([
+    ["mobile_app", "d=m"],
+    ["customer_web_view", "d=w"],
+  ] as const)(
+    "compacts confirmation-bypass links with displayContext=%s",
+    async (displayContext, expectedDisplayParam) => {
+      makePlugin({
+        clientDomains,
+        compactMagicLinks: true,
+        crossDeviceConfirmationBypass: { allowedRedirectPaths: ["/profile"] },
+      });
+      vi.spyOn(Passwordless, "createCode").mockResolvedValue({
+        status: "OK",
+        preAuthSessionId: "pid",
+        linkCode: "code",
+        deviceId: "device",
+        userInputCode: "123456",
+        codeLifetime: 1000,
+        codeId: "code-id",
+      });
+      const link = await createMagicLinkWithConfirmationBypass({
+        phoneNumber: "+12025550123",
+        clientDomain: "mobile",
+        displayContext,
+        redirectToPath: "/profile",
+      });
+
+      expect(link).toBe(
+        `${mobile}/account/login?preAuthSessionId=pid&${expectedDisplayParam}&c=mobile&r=%2Fprofile&bd=1#code`,
+      );
+    },
+  );
 });

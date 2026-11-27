@@ -929,7 +929,7 @@ export interface RowndPluginNormalisedConfig {
   disableRowndUserMigration: boolean;
   enableDebugLogs?: boolean;
   clientDomains?: RowndClientDomains;
-  compactMagicLinks?: boolean;
+  compactMagicLinks: boolean;
   crossDeviceConfirmationBypass?: {
     allowedRedirectPaths: string[];
   };
