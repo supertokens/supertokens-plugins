@@ -50,6 +50,7 @@ import {
   type RowndMetadata,
 } from "./rownd-compatibility";
 import { setRowndTokenValidator } from "./rownd-repository";
+import { signInIdentityHash } from "./disconnected-sign-in-identities";
 import { buildRowndSessionClaims, getUserById, recordRowndAppVariantForUser, updateUserData, updateUserMetadata } from "./supertokens-repository";
 import type { RowndPluginConfig, RowndUser } from "./types";
 
@@ -649,7 +650,12 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
       : await request(`/signinup${suffix}`, {
         rid: recipe, body: { thirdPartyId: OFFLINE_PROVIDER_ID, oAuthTokens: { thirdPartyUserId: providerId, email } },
       });
-    const calls = coreCalls.slice(start);
+    const measured = coreCalls.slice(start);
+    const indexId = `rownd_dsi:${signInIdentityHash({ tenantId: "public", providerId: OFFLINE_PROVIDER_ID, providerUserId: providerId })}`;
+    const indexReads = measured.filter(({ url, params }) =>
+      new URL(url).pathname === "/recipe/user/metadata" && params?.userId === indexId);
+    expect(indexReads).toHaveLength(passwordless ? 0 : 1);
+    const calls = measured.filter((call) => !indexReads.includes(call));
     expect({ status: response.status, body: await response.json() }).toMatchObject({
       status: 200, body: { status: "OK", createdNewRecipeUser: false, user: { id: sdkId } },
     });
@@ -1050,10 +1056,21 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
     });
     const session = await sessionFrom(response);
     expect(session.getUserId()).toBe(existing.user.id);
-    expect((await SuperTokens.getUser(existing.user.id))?.loginMethods).toHaveLength(2);
+    const linkCalls = coreCalls.slice(linkStart);
+    const linkedUser = await SuperTokens.getUser(existing.user.id);
+    expect(linkedUser?.loginMethods).toHaveLength(2);
+    const linkedProviderRecipeId = linkedUser?.loginMethods
+      .find((method) => method.recipeId === "thirdparty")
+      ?.recipeUserId.getAsString();
+    expect(linkedProviderRecipeId).toBeTruthy();
     // Brand-new thirdparty donor has empty metadata, so linkAccounts adds zero metadata writes.
-    expect(countCoreCalls(coreCalls.slice(linkStart))).not.toHaveProperty("PUT /recipe/user/metadata");
-    expect(countCoreCalls(coreCalls.slice(linkStart))).not.toHaveProperty("GET /recipe/userid/map");
+    // The only mapping lookup during link is assertStandaloneLinkCandidateHasNoPolicy checking
+    // the standalone donor candidate; the primary owner has zero mapping lookups.
+    expect(countCoreCalls(linkCalls)).not.toHaveProperty("PUT /recipe/user/metadata");
+    const linkMappingUserIds = linkCalls
+      .filter(({ method, url }) => method.toUpperCase() === "GET" && new URL(url).pathname === "/recipe/userid/map")
+      .map(({ url, params }) => params?.userId ?? new URL(url).searchParams.get("userId"));
+    expect(linkMappingUserIds).toEqual([linkedProviderRecipeId]);
 
     // Subsequent protected profile read stays on the 3-call canonical budget (0 mappings).
     const readStart = coreCalls.length;

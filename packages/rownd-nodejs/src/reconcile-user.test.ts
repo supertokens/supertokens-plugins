@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { reconcileUser, validateReconcileSelector, type ReconcileUserInput } from "./reconcile-user";
+import { normalizeUserSnapshot, reconcileUser, validateReconcileSelector, type ReconcileUserInput } from "./reconcile-user";
 import { fetchAdministrativeMigrationSource, getAuthenticatedMigrationEmail, getMigrationContactEmail, assertAuthenticatedMigrationSource } from "./migration-email";
 import { setRowndClient } from "./rownd-repository";
 import { mapRowndUserToSuperTokens } from "./rownd-compatibility";
@@ -123,5 +123,61 @@ describe("admin source authorization", () => {
     await expect(assertAdministrativeDuplicateWinner(source, "public", "duplicate")).resolves.toBeUndefined();
     profiles.get("duplicate")!.meta = { last_active: "2021-01-01T00:00:00Z" };
     await expect(assertAdministrativeDuplicateWinner(source, "public", "duplicate")).rejects.toThrow(/activity election changed/i);
+  });
+
+  it("normalizes user snapshot ordering without hiding real login-method changes", () => {
+    const emailMethod = {
+      recipeId: "passwordless",
+      recipeUserId: "recipe-email",
+      email: "user@example.com",
+      verified: true,
+      timeJoined: 1000,
+      tenantIds: ["tenant-b", "public"],
+    };
+    const providerMethod = {
+      recipeId: "thirdparty",
+      recipeUserId: "recipe-apple",
+      email: "st-apple-123@stfakeemail.supertokens.com",
+      thirdParty: { id: "apple", userId: "apple-sub" },
+      verified: false,
+      timeJoined: 1000,
+      tenantIds: ["public", "tenant-b"],
+    };
+    const before = normalizeUserSnapshot({
+      id: "rownd-1",
+      isPrimaryUser: true,
+      timeJoined: 1000,
+      tenantIds: ["tenant-b", "public"],
+      emails: ["user@example.com", "st-apple-123@stfakeemail.supertokens.com"],
+      phoneNumbers: [],
+      thirdParty: [{ id: "apple", userId: "apple-sub" }],
+      loginMethods: [emailMethod, providerMethod],
+    });
+    const reordered = normalizeUserSnapshot({
+      id: "rownd-1",
+      isPrimaryUser: true,
+      timeJoined: 1000,
+      tenantIds: ["public", "tenant-b"],
+      emails: ["st-apple-123@stfakeemail.supertokens.com", "user@example.com"],
+      phoneNumbers: [],
+      thirdParty: [{ id: "apple", userId: "apple-sub" }],
+      loginMethods: [
+        { ...providerMethod, tenantIds: ["tenant-b", "public"] },
+        { ...emailMethod, tenantIds: ["public", "tenant-b"] },
+      ],
+    });
+    const verifiedChanged = normalizeUserSnapshot({
+      id: "rownd-1",
+      isPrimaryUser: true,
+      timeJoined: 1000,
+      tenantIds: ["public", "tenant-b"],
+      emails: ["user@example.com", "st-apple-123@stfakeemail.supertokens.com"],
+      phoneNumbers: [],
+      thirdParty: [{ id: "apple", userId: "apple-sub" }],
+      loginMethods: [{ ...emailMethod, verified: false }, providerMethod],
+    });
+    expect(reordered).toEqual(before);
+    expect(verifiedChanged).not.toEqual(before);
+    expect(normalizeUserSnapshot(null)).toBeNull();
   });
 });

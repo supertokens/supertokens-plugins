@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { reconciliationSuperTokens as SuperTokens, reconciliationAccountLinking as AccountLinking, reconciliationEmailVerification as EmailVerification, reconciliationUserMetadata as UserMetadata, reconciliationPasswordless as Passwordless, reconciliationThirdParty as ThirdParty, reconciliationMultitenancy as MultiTenancy } from "./reconciliation-sdk";
 import { classifyMethodOwner, resolveMethodInspection, selectMigrationMethods, planMethods, methodPlanAllows, type MethodRecipe, type MethodSnapshot, type MethodPlan } from "./migration-method-plan";
 import { recordAdministrativeMethodCreation } from "./migration-method-receipts";
@@ -7,6 +8,7 @@ import { backfillAdministrativeMetadata } from "./migration-admin-metadata";
 import { getAdministrativeRepairMetadata, prepareAdministrativeCanonicalEmail } from "./migration-admin-email";
 import { RowndMigrationPolicyError } from "./errors";
 import { sessionAuthenticationOrigin, assertEmailChangeSessionClaims } from "./session-authentication";
+import { assertNoDisconnectedSignInMethods, assertNoDisconnectedSignInMethodsAtInternalOwner, assertSignInIdentityNotIndexed, DisconnectedSignInMethodError, isDisconnectedSignInMethodMetadataKey } from "./disconnected-sign-in-identities";
 import { assertMigrationPostconditions, assertMigrationOwnerGraph, reconcileAdministrativeEmailVerification } from "./migration-postconditions";
 import { assertCurrentRowndProviders, checkpointProviderIntroduction, finishProviderIntroductions, prepareRowndProviderRetirement, recoverProviderRevocations, type ProviderIntroduction } from "./migration-provider";
 import { finishAdministrativeProviderIntroductions, inspectAdministrativeProviderIntroductions } from "./migration-admin-provider";
@@ -48,7 +50,7 @@ import {
   PENDING_EMAIL_VERIFICATION_QUERY_PARAM,
   PUBLIC_TENANT_ID,
 } from "./constants";
-import { RowndEmailChangeError, RowndPluginError } from "./errors";
+import { RowndEmailChangeError, RowndEmailChangeSessionsRevokedError, RowndPluginError } from "./errors";
 import { logDebugMessage } from "./logger";
 import { resolveEmailForAuthentication } from "./canonical-email";
 import {
@@ -77,6 +79,7 @@ import {
   getCombinedUserMetadata,
   getRawUserMetadata,
   getPrimaryUserMetadata,
+  inspectPrimaryUserMetadata,
   mergeMissingProfileMetadata,
   inspectLinkedUserMetadata,
   inspectUserPresentationMetadata,
@@ -159,12 +162,35 @@ export type CreateMagicLinkWithConfirmationBypassInput = {
 export async function importUser(
   stUser: SuperTokensUserImport,
   config: NonNullable<SuperTokensPublicConfig["supertokens"]>,
+  userContext: Record<string, any> = {},
 ): Promise<{
   id: string;
   loginMethods: Array<{
     recipeUserId: string;
   }>;
 }> {
+  // This direct Core endpoint bypasses the SDK's account-linking overrides.
+  if (Object.keys(stUser.userMetadata ?? {}).some(isDisconnectedSignInMethodMetadataKey)) {
+    throw new RowndMigrationPolicyError("Reserved sign-in method policy cannot be imported");
+  }
+  if (stUser.externalUserId) await assertNoDisconnectedSignInMethods(stUser.externalUserId, userContext);
+  const original = stUser.userMetadata?.original_rownd_user;
+  const sourceId = isRecord(original) && isRecord(original.data) ? original.data.user_id : undefined;
+  if (typeof sourceId === "string" && sourceId !== stUser.externalUserId) await assertNoDisconnectedSignInMethods(sourceId, userContext);
+  const owners = new Set<string>();
+  for (const method of stUser.loginMethods) {
+    for (const tenantId of method.tenantIds ?? [PUBLIC_TENANT_ID]) {
+      if (method.recipeId === "thirdparty") {
+        await assertSignInIdentityNotIndexed({ tenantId, providerId: method.thirdPartyId, providerUserId: method.thirdPartyUserId }, userContext);
+      }
+      for (const accountInfo of getImportMethodAccountInfos(method)) {
+        clearSuperTokensCoreCallCache(userContext);
+        invalidateReconciliationReads();
+        for (const owner of await SuperTokens.listUsersByAccountInfo(tenantId, accountInfo, false, userContext)) owners.add(owner.id);
+      }
+    }
+  }
+  for (const ownerId of owners) await assertNoDisconnectedSignInMethods(ownerId, userContext);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
@@ -200,6 +226,15 @@ export async function importUser(
     );
   }
 
+  // A disconnect may have committed while Core handled the import. Deny the
+  // result without rolling back an account graph that may have changed again.
+  invalidateReconciliationReads("mapping");
+  invalidateReconciliationReads("metadata");
+  clearSuperTokensCoreCallCache(userContext);
+  for (const id of new Set([stUser.externalUserId, typeof sourceId === "string" ? sourceId : undefined,
+    importResponse.user.id, ...owners])) {
+    if (id) await assertNoDisconnectedSignInMethods(id, userContext);
+  }
   return importResponse.user;
 }
 
@@ -431,6 +466,9 @@ export async function createMissingLoginMethod(
     rowndDisableAutomaticAccountLinking: true,
   });
   if (importMethod.recipeId === "thirdparty") {
+    await assertSignInIdentityNotIndexed({
+      tenantId, providerId: importMethod.thirdPartyId, providerUserId: importMethod.thirdPartyUserId,
+    }, operationContext);
     const result = await ThirdParty.manuallyCreateOrUpdateUser(
       tenantId,
       importMethod.thirdPartyId,
@@ -718,6 +756,7 @@ export async function reconcileRowndUserWithExistingLoginMethods(
   userContext: JsonRecord,
   options?: { repairUser?: SuperTokensUser; expectedInternalUserId?: string; onTargetSelected?: (id: string) => void; methodPlan?: MethodPlan },
 ) {
+  const administrative = isAdministrativeMigration(stUser, tenantId);
   let lastError: unknown;
   const targetBinding: { internalUserId?: string; retryMapping?: boolean; introduced: ProviderIntroduction[] } = { internalUserId: options?.expectedInternalUserId, introduced: [] };
   if (stUser.externalUserId) {
@@ -728,6 +767,7 @@ export async function reconcileRowndUserWithExistingLoginMethods(
       }
       targetBinding.internalUserId = mapping.superTokensUserId;
       options?.onTargetSelected?.(mapping.superTokensUserId);
+      if (!administrative) await assertNoDisconnectedSignInMethodsAtInternalOwner(mapping.superTokensUserId, userContext, undefined, { fresh: true });
       await assertAuthenticatedMigrationSource(stUser, tenantId);
       await recoverProviderRevocations(mapping.superTokensUserId, stUser.externalUserId, tenantId, userContext);
       if (isAdministrativeMigration(stUser, tenantId)) {
@@ -758,12 +798,15 @@ export async function reconcileRowndUserWithExistingLoginMethods(
         if (isAdministrativeMigration(stUser, tenantId)) await assertAuthenticatedMigrationSource(stUser, tenantId);
         if (isAdministrativeMigration(stUser, tenantId)) await finishAdministrativeProviderIntroductions(stUser, tenantId, targetBinding.internalUserId, userContext);
         else await finishProviderIntroductions(targetBinding.internalUserId, stUser.externalUserId!, userContext, false, targetBinding.introduced);
+        if (!administrative) await assertNoDisconnectedSignInMethodsAtInternalOwner(targetBinding.internalUserId, userContext, undefined, { fresh: true });
       }
       return result;
     } catch (error) {
+      if (error instanceof DisconnectedSignInMethodError) throw error;
       try {
         if (isAdministrativeMigration(stUser, tenantId)) await assertAuthenticatedMigrationSource(stUser, tenantId);
-        if (targetBinding.internalUserId && !isAdministrativeMigration(stUser, tenantId)) {
+        if (targetBinding.internalUserId && targetBinding.introduced.length > 0 && !isAdministrativeMigration(stUser, tenantId)) {
+          await assertNoDisconnectedSignInMethodsAtInternalOwner(targetBinding.internalUserId, userContext, undefined, { fresh: true });
           await finishProviderIntroductions(targetBinding.internalUserId, stUser.externalUserId!, userContext, true, targetBinding.introduced);
         }
       } catch (recoveryError) {
@@ -1000,6 +1043,10 @@ async function reconcileRowndUserOnce(
     preferred: preferredUser ? await SuperTokens.getUser(targetSuperTokensUserId, userContext) : undefined,
     inspections: await inspectMigrationMethods(stUser, importMethods, tenantId, userContext), currentEmailRepair: currentEmailReconciliation !== undefined }));
   if (freshMethods.status === "BLOCKED" || !methodPlanAllows(methodPlan, freshMethods)) throw new RowndMigrationPolicyError("Method reconciliation assumptions changed before execution");
+  if (!isAdministrativeMigration(stUser, tenantId)) {
+    await assertNoDisconnectedSignInMethodsAtInternalOwner(targetSuperTokensUserId, userContext, undefined, { fresh: true });
+    for (const owner of foreignOwners) await assertNoDisconnectedSignInMethodsAtInternalOwner(owner.superTokensUserId, userContext);
+  }
   const completionInvalidated = repairUser !== undefined && repairMetadata?.rownd_migration_complete === true &&
     (freshMethods.actions.length > 0 || migrationEmailPlan !== undefined || currentEmailReconciliation !== undefined || finishProviderRetirement !== undefined || administrativeCanonicalEmail?.changesCanonical === true);
   if (completionInvalidated) {
@@ -1456,9 +1503,8 @@ export async function buildRowndSessionAndAnonymousClaims(
   options?: { userSnapshot?: SuperTokensUser },
 ) {
   const pluginConfig = getConfigForUserContext(userContext);
-  const inspection = await inspectUserPresentationMetadata(
-    userId, userContext, pluginConfig?.metadataMode === "canonical" ? options?.userSnapshot : undefined,
-  );
+  const canonical = pluginConfig?.metadataMode === "canonical";
+  const inspection = await inspectUserPresentationMetadata(userId, userContext, canonical ? options?.userSnapshot : undefined);
   const user = inspection.user;
   const rowndSessionClaims = buildRowndSessionClaimPayload({
     userId,
@@ -1473,6 +1519,7 @@ export async function buildRowndSessionAndAnonymousClaims(
     rowndSessionClaims.auth_level,
   );
   return {
+    inspection,
     rowndSessionClaims,
     rowndIsAnonymousClaim: RowndIsAnonymousClaim.addToPayload_internal(
       {},
@@ -2304,7 +2351,22 @@ export async function completePendingEmailVerification(input: {
     input.userContext,
   );
   const userId = user?.id ?? input.recipeUserId.getAsString();
+  const logFailure = (
+    step: string,
+    sessionsRevoked: boolean,
+    error?: unknown,
+    outcome?: string,
+  ) =>
+    logEmailChangeCompletionFailure({
+      step,
+      userId,
+      pendingVerificationId: input.pendingVerificationId,
+      sessionsRevoked,
+      error,
+      outcome,
+    });
   if (input.pendingUserId && userId !== input.pendingUserId) {
+    logFailure("pending-owner-mismatch", false);
     if (input.pendingVerificationId) {
       await removePendingEmailVerification(
         input.pendingUserId,
@@ -2338,6 +2400,7 @@ export async function completePendingEmailVerification(input: {
 
   if (!pendingVerification) {
     if (input.pendingVerificationId) {
+      logFailure("pending-verification-missing", false);
       try {
         await EmailVerification.unverifyEmail(
           input.recipeUserId,
@@ -2365,6 +2428,7 @@ export async function completePendingEmailVerification(input: {
     pendingVerification.purpose !== "UPDATE_PASSWORDLESS" &&
     pendingVerification.purpose !== "ADD_PASSWORDLESS"
   ) {
+    logFailure("unsupported-purpose", false);
     return rejectInactivePendingEmailVerification(
       userId,
       pendingVerification,
@@ -2375,11 +2439,20 @@ export async function completePendingEmailVerification(input: {
   }
 
   const initiatingSessionHandle = pendingVerification.initiatingSessionHandle;
+  if (pendingVerification.status === "COMMITTING") {
+    logFailure("pending-verification-committing", false);
+    throw new RowndEmailChangeError(
+      "CONFLICT",
+      409,
+      "email change cleanup incomplete; account reconciliation is required",
+    );
+  }
   if (
     (pendingVerification.status ?? "PENDING") !== "PENDING" ||
     !initiatingSessionHandle ||
     initiatingSessionHandle !== input.sessionHandle
   ) {
+    logFailure("initiating-session-mismatch", false);
     return rejectInactivePendingEmailVerification(
       userId,
       pendingVerification,
@@ -2390,7 +2463,16 @@ export async function completePendingEmailVerification(input: {
   }
 
   let rollbackCredentialChange: (() => Promise<void>) | undefined;
-  let destructiveCleanupStarted = false;
+  let replacementPlanMayBePublished = false;
+  let completionPhase:
+    | "PENDING"
+    | "REVOKING_INITIATOR"
+    | "REVOKE_LOST"
+    | "PREPARING"
+    | "COMPLETED" = "PENDING";
+  let skipPendingCleanup = false;
+  let initiatingRecipeUserId: SuperTokensLoginMethod["recipeUserId"] | undefined;
+  let step = "check-target-email-available";
   try {
     await assertEmailAvailableForUser(
       normalizedEmail,
@@ -2398,6 +2480,7 @@ export async function completePendingEmailVerification(input: {
       input.userContext,
     );
 
+    step = "load-initiating-session";
     const initiatingSession = await Session.getSessionInformation(
       initiatingSessionHandle,
       input.userContext,
@@ -2407,6 +2490,7 @@ export async function completePendingEmailVerification(input: {
       !(await sdkUserIdMatchesInternalTarget(userId, initiatingSession.userId, userContext)) ||
       initiatingSession.tenantId !== tenantId
     ) {
+      step = "initiating-session-inactive";
       return rejectInactivePendingEmailVerification(
         userId,
         pendingVerification,
@@ -2415,7 +2499,9 @@ export async function completePendingEmailVerification(input: {
         input.userContext,
       );
     }
+    step = "initiating-session-claims";
     await assertEmailChangeSessionClaims(initiatingSessionHandle, userContext);
+    step = "load-initiating-method";
     const currentUser = await SuperTokens.getUser(userId, input.userContext);
     // Session information contains literal Core IDs; the SDK user graph exposes
     // mapped recipe IDs. Compare the same namespace without accepting another owner.
@@ -2432,6 +2518,7 @@ export async function completePendingEmailVerification(input: {
         method.tenantIds.includes(tenantId),
     );
     if (!currentUser || !initiatingLoginMethod) {
+      step = "initiating-method-missing";
       return rejectInactivePendingEmailVerification(
         userId,
         pendingVerification,
@@ -2459,6 +2546,7 @@ export async function completePendingEmailVerification(input: {
       (pendingVerification.purpose === "ADD_PASSWORDLESS" &&
         !canAddPasswordless)
     ) {
+      step = "target-method-ineligible";
       return rejectInactivePendingEmailVerification(
         userId,
         pendingVerification,
@@ -2468,49 +2556,75 @@ export async function completePendingEmailVerification(input: {
       );
     }
 
+    completionPhase = "REVOKING_INITIATOR";
+    step = "revoke-initiating-session";
     if (
       !(await Session.revokeSession(initiatingSessionHandle, input.userContext))
     ) {
-      return rejectInactivePendingEmailVerification(
-        userId,
-        pendingVerification,
-        input.recipeUserId,
-        normalizedEmail,
-        input.userContext,
+      // Another completion (or a sign-out) won the revoke, so this request
+      // never held the completion lock and must not mint a session or disturb
+      // pending verification state owned by a concurrent winner.
+      completionPhase = "REVOKE_LOST";
+      skipPendingCleanup = true;
+      step = "initiating-session-already-revoked";
+      throw new RowndEmailChangeError(
+        "CONFLICT",
+        409,
+        "email change session is no longer active; start the email change again",
       );
     }
+    completionPhase = "PREPARING";
     user = currentUser;
-    const initiatingRecipeUserId = initiatingLoginMethod.recipeUserId;
+    initiatingRecipeUserId = initiatingLoginMethod.recipeUserId;
+    step = "revoke-all-sessions";
     await Session.revokeAllSessionsForUser(
       userId,
       true,
       undefined,
       input.userContext,
     );
+    step = "reload-pending-verification";
+    clearSuperTokensCoreCallCache(userContext);
     const committingMetadata = await getPrimaryUserMetadata(
       userId,
       input.userContext,
     );
-    const committingVerification = getPendingVerifications(
+    const tenantPendingVerifications = getPendingVerifications(
       committingMetadata,
-    ).find(
+    ).filter(
       (verification) =>
-        verification.id === pendingVerification.id &&
+        verification.field === "email" &&
         (verification.tenantId ?? PUBLIC_TENANT_ID) === tenantId,
+    );
+    const committingVerification = tenantPendingVerifications.find(
+      (verification) => verification.id === pendingVerification.id,
     );
     if (
       committingVerification?.id !== pendingVerification.id ||
       (committingVerification.status ?? "PENDING") !== "PENDING"
     ) {
-      return rejectInactivePendingEmailVerification(
-        userId,
-        pendingVerification,
-        input.recipeUserId,
-        normalizedEmail,
-        input.userContext,
+      step = "pending-verification-changed";
+      skipPendingCleanup = true;
+      if (
+        tenantPendingVerifications.some(
+          (verification) => verification.status === "COMMITTING",
+        )
+      ) {
+        initiatingRecipeUserId = undefined;
+        throw new RowndEmailChangeError(
+          "CONFLICT",
+          409,
+          "email change cleanup incomplete; account reconciliation is required",
+        );
+      }
+      throw new RowndEmailChangeError(
+        "CONFLICT",
+        409,
+        "email change session is no longer active; start the email change again",
       );
     }
 
+    step = "passwordless-sign-in-up";
     const operationContext = createDerivedUserContext(userContext, {
       rowndDisableAutomaticAccountLinking: true,
     });
@@ -2522,12 +2636,14 @@ export async function completePendingEmailVerification(input: {
     if (passwordlessUser.status !== "OK") {
       throw emailOwnershipConflict();
     }
+    step = "verify-passwordless-target";
     await assertVerifiedPasswordlessTarget({
       recipeUserId: passwordlessUser.recipeUserId.getAsString(),
       email: normalizedEmail,
       tenantId,
       userContext: input.userContext,
     });
+    step = "check-target-ownership";
     const targetMethodBeforeSignInUp = currentUser.loginMethods.find(
       (method) =>
         method.recipeUserId.getAsString() ===
@@ -2553,11 +2669,13 @@ export async function completePendingEmailVerification(input: {
           input.userContext,
         );
       };
+      step = "check-created-target-email-available";
       await assertEmailAvailableForUser(
         normalizedEmail,
         [userId, passwordlessUser.user.id],
         input.userContext,
       );
+      step = "ensure-primary-user";
       const primaryUserId = await ensureStablePrimaryUser(
         currentUser,
         initiatingRecipeUserId,
@@ -2570,6 +2688,7 @@ export async function completePendingEmailVerification(input: {
           "the account changed before email verification completed",
         );
       }
+      step = "link-accounts";
       const linkResult = await AccountLinking.linkAccounts(
         passwordlessUser.recipeUserId,
         primaryUserId,
@@ -2595,11 +2714,13 @@ export async function completePendingEmailVerification(input: {
         }
       };
     }
+    step = "check-linked-target-email-available";
     await assertEmailAvailableForUser(
       normalizedEmail,
       userId,
       input.userContext,
     );
+    step = "verify-linked-target";
     const canonicalEmailRecipeUserId =
       passwordlessUser.recipeUserId.getAsString();
     const linkedUser = await SuperTokens.getUser(userId, input.userContext);
@@ -2637,17 +2758,32 @@ export async function completePendingEmailVerification(input: {
         ).values(),
       ],
     };
-    await publishEmailReplacementPlan(
-      userId,
-      committingPlan,
-      input.userContext,
+    step = "publish-replacement-plan";
+    clearSuperTokensCoreCallCache(userContext);
+    const beforePublication = await inspectPrimaryUserMetadata(userId, userContext);
+    const replacementPatch = prepareEmailReplacementPlan(
+      beforePublication.metadata, userId, committingPlan, userContext,
     );
-    destructiveCleanupStarted = true;
+    // Core may apply the write even if the SDK never receives its response.
+    replacementPlanMayBePublished = true;
+    try {
+      await updatePrimaryUserMetadata(userId, replacementPatch, userContext);
+    } catch (publicationError) {
+      try {
+        const current = await inspectPrimaryUserMetadata(userId, createUncachedUserContext(userContext));
+        replacementPlanMayBePublished = !isDeepStrictEqual(current, beforePublication);
+      } catch (readError) {
+        logFailure("check-replacement-plan-publication", true, readError, "publication-unknown");
+      }
+      throw publicationError;
+    }
+    step = "reconcile-committing-verification";
     await reconcileCommittingEmailVerification({
       userId,
       pendingVerification: committingPlan,
       userContext: input.userContext,
     });
+    completionPhase = "COMPLETED";
     return {
       userId,
       recipeUserId: passwordlessUser.recipeUserId,
@@ -2655,22 +2791,24 @@ export async function completePendingEmailVerification(input: {
       replaceSession: true,
     };
   } catch (error) {
-    if (destructiveCleanupStarted) {
-      await Promise.allSettled([
-        Session.revokeAllSessionsForUser(
-          userId,
-          true,
-          undefined,
-          input.userContext,
+    if (replacementPlanMayBePublished) {
+      try {
+        await Session.revokeAllSessionsForUser(userId, true, undefined, input.userContext);
+      } catch (revokeError) {
+        logFailure("revoke-sessions-after-incomplete-cleanup", true, revokeError);
+      }
+      logFailure(step, true, error, "cleanup-incomplete");
+      // Retired methods may already be gone, possibly including the initiating
+      // one, so no identity is known to be safe to re-issue a session for.
+      throw new RowndEmailChangeSessionsRevokedError(
+        new RowndEmailChangeError(
+          "CONFLICT",
+          409,
+          "email change cleanup incomplete; account reconciliation is required",
         ),
-      ]);
-      logDebugMessage(
-        `Email change cleanup incomplete for user ${userId}; reconciliation required. Error: ${getErrorMessage(error)}`,
-      );
-      throw new RowndEmailChangeError(
-        "CONFLICT",
-        409,
-        "email change cleanup incomplete; account reconciliation is required",
+        userId,
+        step,
+        undefined,
       );
     }
     let rollbackError: unknown;
@@ -2681,26 +2819,63 @@ export async function completePendingEmailVerification(input: {
         rollbackError = caughtRollbackError;
       }
     }
+    // A thrown revoke has an unknown outcome, unlike a confirmed loss.
+    const needsSessionCleanup =
+      completionPhase === "REVOKING_INITIATOR" ||
+      completionPhase === "PREPARING";
+    if (needsSessionCleanup) {
+      try {
+        await Session.revokeAllSessionsForUser(
+          userId,
+          true,
+          undefined,
+          input.userContext,
+        );
+      } catch (revokeError) {
+        logFailure("revoke-sessions-after-failure", true, revokeError);
+      }
+    }
     if (rollbackError !== undefined) {
-      logDebugMessage(
-        `Email change rollback failed for user ${userId}; reconciliation required. Error: ${getErrorMessage(rollbackError)}`,
-      );
-      throw new RowndEmailChangeError(
-        "CONFLICT",
-        409,
-        "email change rollback failed; account reconciliation is required",
+      logFailure(step, needsSessionCleanup, rollbackError, "rollback-failed");
+      throw new RowndEmailChangeSessionsRevokedError(
+        new RowndEmailChangeError(
+          "CONFLICT",
+          409,
+          "email change rollback failed; account reconciliation is required",
+        ),
+        userId,
+        step,
+        undefined,
       );
     }
-    await Promise.allSettled([
-      cleanupPendingEmailVerification(
-        userId,
-        pendingVerification,
-        input.recipeUserId,
-        normalizedEmail,
-        input.userContext,
-      ),
-    ]);
-    throw error;
+    let pendingCleanupStatus = "skipped";
+    if (!skipPendingCleanup) {
+      const [pendingCleanup] = await Promise.allSettled([
+        cleanupPendingEmailVerification(
+          userId,
+          pendingVerification,
+          input.recipeUserId,
+          normalizedEmail,
+          input.userContext,
+        ),
+      ]);
+      pendingCleanupStatus = pendingCleanup.status;
+    }
+    logFailure(
+      step,
+      needsSessionCleanup,
+      error,
+      `${rollbackCredentialChange ? "rolled-back" : "nothing-to-roll-back"},pending-cleanup-${pendingCleanupStatus}`,
+    );
+    if (!needsSessionCleanup) throw error;
+    throw new RowndEmailChangeSessionsRevokedError(
+      error,
+      userId,
+      step,
+      completionPhase === "PREPARING"
+        ? initiatingRecipeUserId?.getAsString()
+        : undefined,
+    );
   }
 }
 
@@ -3013,11 +3188,25 @@ async function removePendingEmailVerification(
   tenantId: string,
   userContext?: Record<string, any>,
 ) {
-  const metadata = await getPrimaryUserMetadata(userId, userContext);
+  const metadata = await getPrimaryUserMetadata(
+    userId,
+    createUncachedUserContext(userContext ?? {}),
+  );
+  const existing = getPendingVerifications(metadata);
+  if (
+    existing.some(
+      (verification) =>
+        verification.id === pendingVerificationId &&
+        (verification.tenantId ?? PUBLIC_TENANT_ID) === tenantId &&
+        verification.status === "COMMITTING",
+    )
+  ) {
+    return;
+  }
   await updatePrimaryUserMetadata(
     userId,
     {
-      rownd_pending_verification: getPendingVerifications(metadata).filter(
+      rownd_pending_verification: existing.filter(
         (verification) =>
           verification.id !== pendingVerificationId ||
           (verification.tenantId ?? PUBLIC_TENANT_ID) !== tenantId,
@@ -3027,17 +3216,14 @@ async function removePendingEmailVerification(
   );
 }
 
-async function publishEmailReplacementPlan(
+function prepareEmailReplacementPlan(
+  metadata: RowndMetadata,
   userId: string,
   plan: RowndPendingVerification,
   userContext?: Record<string, any>,
 ) {
   const canonical =
     getConfigForUserContext(userContext)?.metadataMode === "canonical";
-  if (canonical) {
-    clearSuperTokensCoreCallCache(userContext ?? {});
-  }
-  const metadata = await getPrimaryUserMetadata(userId, userContext);
   let found = false;
   const pendingVerifications = getPendingVerifications(metadata).map(
     (verification) => {
@@ -3072,11 +3258,7 @@ async function publishEmailReplacementPlan(
       plan.targetCanonicalRecipeUserId,
       tenantId,
     );
-  await updatePrimaryUserMetadata(
-    userId,
-    { ...emailMetadata, rownd_pending_verification: pendingVerifications },
-    userContext,
-  );
+  return { ...emailMetadata, rownd_pending_verification: pendingVerifications };
 }
 
 async function updateEmailReplacementPlan(
@@ -3731,6 +3913,28 @@ function emailReconciliationRequired() {
     "CONFLICT",
     409,
     "email change cleanup incomplete; account reconciliation is required",
+  );
+}
+
+// Error messages are not logged: Core and SDK errors can echo emails back.
+function logEmailChangeCompletionFailure(details: {
+  step: string;
+  userId: string;
+  pendingVerificationId?: string;
+  sessionsRevoked: boolean;
+  error?: unknown;
+  outcome?: string;
+}) {
+  const errorType =
+    details.error instanceof RowndEmailChangeError
+      ? `RowndEmailChangeError:${details.error.code}`
+      : details.error instanceof Error
+        ? details.error.name
+        : details.error === undefined
+          ? "none"
+          : typeof details.error;
+  logDebugMessage(
+    `email_change_completion_failed step=${details.step} userId=${details.userId} pendingVerificationId=${details.pendingVerificationId ?? "none"} sessionsRevoked=${details.sessionsRevoked} outcome=${details.outcome ?? "rejected"} errorType=${errorType}`,
   );
 }
 

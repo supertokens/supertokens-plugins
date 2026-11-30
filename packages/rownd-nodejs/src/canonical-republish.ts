@@ -33,6 +33,7 @@ import { assembleUserProfile } from "./supertokens-repository";
 import type { MigrationTelemetry } from "./telemetry/migrationTelemetry";
 import type { RowndPluginNormalisedConfig, RowndUser } from "./types";
 import { clearSuperTokensCoreCallCache, getStringList, isJsonRecord, type JsonRecord } from "./utils";
+import { signInMethodPolicyFields, mergeSignInMethodPolicy, DisconnectedSignInMethodError } from "./disconnected-sign-in-identities";
 
 export type CanonicalRepublishResult =
   | { status: "UNCHANGED" }
@@ -206,8 +207,8 @@ function validateOwner(inspection: LinkedUserMetadataInspection, destination: Ro
 
 /**
  * Computes the patch that makes the SDK-visible record's presentation equal the
- * compatibility presentation. The patch only touches presentation keys: stale
- * keys are deleted with null, operational members of the record are preserved.
+ * compatibility presentation. Stale presentation keys are deleted with null.
+ * Disconnect policy is copied separately; other operational keys are preserved.
  */
 export function planCanonicalRepublish(
   inspection: LinkedUserMetadataInspection,
@@ -227,6 +228,22 @@ export function planCanonicalRepublish(
     }
   }
   const patch: JsonRecord = {};
+  try {
+    for (const { userId, metadata } of inspection.linkedMetadata) {
+      if (userId !== inspection.user?.id && Object.values(signInMethodPolicyFields(metadata)).some((value) =>
+        isJsonRecord(value) && typeof value.userId === "string" && value.userId !== inspection.primaryUserId)) {
+        refuse("linked-sign-in-method-policy");
+      }
+    }
+    const policy = mergeSignInMethodPolicy(inspection.primaryUserId, inspection.primaryMetadata, destination);
+    for (const [key, value] of Object.entries(policy)) {
+      if (value === null || (isJsonRecord(value) && "providerUserId" in value)) refuse("unrepresentable-sign-in-method-policy");
+      patch[key] = structuredClone(value) as JsonRecord[string];
+    }
+  } catch (error) {
+    if (!(error instanceof DisconnectedSignInMethodError)) throw error;
+    refuse("conflicting-sign-in-method-policy");
+  }
   for (const [key, value] of Object.entries(presentation)) {
     // Core deletes a key written as null, so a literal null survives only if already stored.
     if (value === null) {
