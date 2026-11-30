@@ -12,7 +12,7 @@ import { GUEST_AUTH_METHOD_ID, INSTANT_AUTH_METHOD_ID } from "./constants";
 import { readOwnerPlanCheckpoint } from "./migration-owner-plan";
 import { RowndMigrationPolicyError } from "./errors";
 import { logSignInMethodPolicy } from "./sign-in-method-policy-log";
-import { inspectUserPresentationMetadata, type PolicyPresence } from "./rownd-compatibility";
+import { inspectUserPresentationMetadata, type PolicyPresence, type RowndMetadata } from "./rownd-compatibility";
 
 type RecipeUserId = ReturnType<typeof SuperTokens.convertToRecipeUserId>;
 type User = NonNullable<Awaited<ReturnType<typeof SuperTokens.getUser>>>;
@@ -701,15 +701,19 @@ export async function checkSignInMethodAuthentication(
 
 export async function assertSignInMethodLinkAllowed(
   primaryUserId: string, recipeUserId: RecipeUserId, userContext?: Context,
-): Promise<{ confirm: (user: User) => Promise<void> } | undefined> {
+): Promise<{ confirm?: (user: User) => Promise<void>; donorMetadata?: RowndMetadata } | undefined> {
   const recipeId = recipeUserId.getAsString();
   const candidateUser = await SuperTokens.getUser(recipeId, userContext);
   if (!candidateUser) return;
-  if (!candidateUser.isPrimaryUser) await assertStandaloneLinkCandidateHasNoPolicy(candidateUser.id, userContext);
+  const donorMetadata = !candidateUser.isPrimaryUser
+    ? await assertStandaloneLinkCandidateHasNoPolicy(candidateUser.id, userContext)
+    : undefined;
   const methods = candidateUser.loginMethods.filter((method) => method.recipeId === "thirdparty" &&
     realProvider(method.thirdParty?.id));
   const couldCarryPolicy = candidateUser.isPrimaryUser;
-  if (!methods.length && !couldCarryPolicy) return;
+  if (!methods.length && !couldCarryPolicy) {
+    return donorMetadata !== undefined ? { donorMetadata } : undefined;
+  }
   const presence = await inspectUserPresentationMetadata(primaryUserId, userContext);
   const owner = await readPolicyGate(primaryUserId, userContext, { presence });
   const sameOwner = candidateUser.id === owner.owner.user?.id;
@@ -727,33 +731,40 @@ export async function assertSignInMethodLinkAllowed(
       if (!sameOwner) await assertRecipeIdentityNotIndexed(method, tenantId, userContext);
     }
   }
-  if (!policy && !methods.length) return;
+  if (!policy && !methods.length) {
+    return donorMetadata !== undefined ? { donorMetadata } : undefined;
+  }
   const sdkId = presence.user?.id;
   const checkedMethods = sameOwner
     ? methods.filter((method) => method.recipeUserId.getAsString() === recipeId) : methods;
-  return { confirm: async (user) => {
-    if (user.id !== sdkId) throw new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED");
-    const rows = [...new Set([presence.primaryUserId, user.id])];
-    const metadata = await Promise.all(rows.map((id) => UserMetadata.getUserMetadata(id, userContext)));
-    const fields = mergeSignInMethodPolicy(owner.owner.id, metadata[0]?.metadata ?? {}, metadata[1]?.metadata ?? {});
-    if (!hasSignInMethodPolicy(fields)) return;
-    const confirmedOwner = owner.policy ? owner.owner : await ownerFor(user.id, userContext);
-    const updated = parsePolicy(confirmedOwner.id, fields, "auth");
-    for (const method of checkedMethods) {
-      for (const tenant of method.tenantIds) assertMethodAllowed(method, tenant, updated.identities, owner.owner.id);
-    }
-  } };
+  return {
+    donorMetadata,
+    confirm: async (user) => {
+      if (user.id !== sdkId) throw new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED");
+      const rows = [...new Set([presence.primaryUserId, user.id])];
+      const metadata = await Promise.all(rows.map((id) => UserMetadata.getUserMetadata(id, userContext)));
+      const fields = mergeSignInMethodPolicy(owner.owner.id, metadata[0]?.metadata ?? {}, metadata[1]?.metadata ?? {});
+      if (!hasSignInMethodPolicy(fields)) return;
+      const confirmedOwner = owner.policy ? owner.owner : await ownerFor(user.id, userContext);
+      const updated = parsePolicy(confirmedOwner.id, fields, "auth");
+      for (const method of checkedMethods) {
+        for (const tenant of method.tenantIds) assertMethodAllowed(method, tenant, updated.identities, owner.owner.id);
+      }
+    },
+  };
 }
 
-export async function assertStandaloneLinkCandidateHasNoPolicy(recipeId: string, context?: Context) {
+export async function assertStandaloneLinkCandidateHasNoPolicy(recipeId: string, context?: Context): Promise<RowndMetadata> {
   const check = async (id: string) => {
     const { metadata } = await UserMetadata.getUserMetadata(id, context);
     if (hasSignInMethodPolicy(metadata)) throw new DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED");
+    return (metadata || {}) as RowndMetadata;
   };
   // A detached mapped anchor can still carry policy written by internal-only builds.
-  const [, mapping] = await Promise.all([check(recipeId),
+  const [donorMetadata, mapping] = await Promise.all([check(recipeId),
     SuperTokens.getUserIdMapping({ userId: recipeId, userIdType: "EXTERNAL", userContext: context })]);
   if (mapping.status === "OK" && mapping.superTokensUserId !== recipeId) await check(mapping.superTokensUserId);
+  return donorMetadata;
 }
 
 export async function assertSignInMethodTenantAssociationAllowed(

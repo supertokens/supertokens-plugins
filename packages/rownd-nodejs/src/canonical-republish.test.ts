@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SuperTokens from "supertokens-node";
 import UserMetadata from "supertokens-node/recipe/usermetadata";
 import { resolveCanonicalEmailForTenant } from "./canonical-email";
-import { projectPresentation, republishAfterMigration, republishCanonicalPresentation } from "./canonical-republish";
+import {
+  CanonicalRepublishRefusal,
+  mergeDonorMetadataIntoCanonicalOwner,
+  projectPresentation,
+  republishAfterMigration,
+  republishCanonicalPresentation,
+} from "./canonical-republish";
 import { getPluginConfig, setPluginConfig } from "./config";
 import { orphanCheckpointKey } from "./migration-orphan-checkpoint";
 import { OWNER_PLAN_KEY } from "./migration-owner-plan";
@@ -293,6 +299,89 @@ describe("dual-write canonical republish", () => {
       failPut = undefined;
       vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (id) => ({ status: "OK", metadata: structuredClone(store.get(id) ?? {}) }));
       expect(await republishAfterMigration({ userId: externalId, userContext: {} })).toMatchObject({ status: "PUBLISHED" });
+    });
+
+    it("fails closed in canonical mode on refusal or write error", async () => {
+      install(layouts["reconciliation onto an existing user"]!, (r) => {
+        r[internalId]![OWNER_PLAN_KEY] = { retiredAliases: [] };
+      });
+      configure("canonical");
+      await expect(republishAfterMigration({ userId: externalId, userContext: {} }))
+        .rejects.toThrow(CanonicalRepublishRefusal);
+
+      install(layouts["reconciliation onto an existing user"]!);
+      configure("canonical");
+      failPut = new Error("Core write failed");
+      await expect(republishAfterMigration({ userId: externalId, userContext: {} }))
+        .rejects.toThrow("Core write failed");
+    });
+
+    it("preserves canonical authority markers and app variants when republishing in canonical mode", async () => {
+      install(layouts["reconciliation onto an existing user"]!, (r) => {
+        r[internalId]![`${ROWND_PROFILE_AUTHORITY_PREFIX}first_name`] = true;
+        r[internalId]![ROWND_APP_VARIANTS_KEY] = { public: ["blue"] };
+        r[externalId]![ROWND_APP_VARIANTS_KEY] = { public: ["green"] };
+      });
+      configure("canonical");
+      const result = await republishAfterMigration({ userId: externalId, userContext: {} });
+      expect(result).toMatchObject({ status: "PUBLISHED" });
+      expect(store.get(externalId)).toMatchObject({
+        first_name: "Live first",
+        [`${ROWND_PROFILE_AUTHORITY_PREFIX}first_name`]: true,
+        [ROWND_APP_VARIANTS_KEY]: { public: ["blue", "green"] },
+      });
+    });
+
+    it("merges donor metadata into canonical owner without overwriting primary authority or reading mappings", async () => {
+      install(layouts["bulk import of a new user"]!);
+      store.set(externalId, {
+        first_name: "PrimaryEdit",
+        [`${ROWND_PROFILE_AUTHORITY_PREFIX}first_name`]: true,
+        [`${ROWND_PROFILE_AUTHORITY_PREFIX}deleted`]: true,
+        [ROWND_APP_VARIANTS_KEY]: { public: ["blue"] },
+        custom: { keep: true },
+      });
+      configure("canonical");
+      vi.mocked(SuperTokens.getUserIdMapping).mockClear();
+      vi.mocked(UserMetadata.getUserMetadata).mockClear();
+
+      // Empty or operational-only donor metadata performs zero Core calls.
+      expect(await mergeDonorMetadataIntoCanonicalOwner({
+        primaryUserId: externalId,
+        donorMetadata: { rownd_pending_verification: [] },
+        userContext: {},
+      })).toEqual({ status: "UNCHANGED" });
+      expect(UserMetadata.getUserMetadata).not.toHaveBeenCalled();
+      expect(puts).toEqual([]);
+
+      // Presentation fields merge missing values while respecting primary authority.
+      const result = await mergeDonorMetadataIntoCanonicalOwner({
+        primaryUserId: externalId,
+        donorMetadata: {
+          first_name: "DonorName",
+          deleted: "Resurrected",
+          last_name: "DonorLast",
+          custom: { keep: false, added: "from-donor" },
+          [ROWND_APP_VARIANTS_KEY]: { public: ["blue", "green"] },
+          [`${ROWND_PROFILE_AUTHORITY_PREFIX}last_name`]: true,
+          rownd_migration_complete: true,
+        },
+        userContext: {},
+      });
+      expect(result).toEqual({
+        status: "PUBLISHED",
+        keys: ["custom", "last_name", ROWND_APP_VARIANTS_KEY],
+      });
+      expect(SuperTokens.getUserIdMapping).not.toHaveBeenCalled();
+      expect(store.get(externalId)).toMatchObject({
+        first_name: "PrimaryEdit",
+        last_name: "DonorLast",
+        custom: { keep: true, added: "from-donor" },
+        [ROWND_APP_VARIANTS_KEY]: { public: ["blue", "green"] },
+      });
+      expect(store.get(externalId)).not.toHaveProperty("deleted");
+      expect(store.get(externalId)).not.toHaveProperty(`${ROWND_PROFILE_AUTHORITY_PREFIX}last_name`);
+      expect(store.get(externalId)).not.toHaveProperty("rownd_migration_complete");
     });
   });
 });

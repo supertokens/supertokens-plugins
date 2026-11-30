@@ -378,8 +378,9 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
     let user: Awaited<ReturnType<typeof SuperTokens.getUser>>;
     let recipeUserId:
       Parameters<typeof Session.createNewSession>[3] | undefined;
-    // Set once the request may write owner state; dual-write converges it afterwards.
+    // Set once the request may write owner state; dual-write/canonical converges it afterwards.
     let republish: (() => Promise<unknown>) | undefined;
+    let republished = false;
 
     try {
       res.setHeader("x-rownd-migration-request-id", telemetry.requestId, false);
@@ -432,10 +433,19 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
           await migrateExistingMappedUser({
             rowndUserId, tenantId, appVariantId, req, res,
             config: resolved.config, userContext: resolved.userContext, telemetry,
+            beforeSessionCreate: resolved.config.metadataMode === "canonical"
+              ? async () => {
+                republished = true;
+                await republish!();
+              }
+              : undefined,
           });
           telemetry.sessionCreated = true;
           telemetry.canonicalRowndUserId = rowndUserId;
-          await republish();
+          if (!republished) {
+            republished = true;
+            await republish();
+          }
           telemetry.emit("terminal", "session_created");
           return { status: "OK" as const };
         }
@@ -529,6 +539,15 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
       }
 
       telemetry.superTokensUserId = superTokensUserId;
+      if (resolved.config.metadataMode === "canonical") {
+        const alreadyPublishedInCanonicalMode =
+          plan.status === "NOOP" &&
+          discovery.metadataById.get(ownerId)?.original_rownd_user !== undefined;
+        republished = true;
+        if (!alreadyPublishedInCanonicalMode) {
+          await republish();
+        }
+      }
       telemetry.stage = "app_variant_metadata";
       if (superTokensUserId) {
         await recordRowndAppVariantForUser(
@@ -620,15 +639,20 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
         throw error;
       }
       for (const write of responseWrites) write();
+      if (!republished) {
+        republished = true;
+        await republish();
+      }
 
       telemetry.sessionCreated = true;
       telemetry.canonicalRowndUserId = consolidatedAlias?.canonicalRowndId ?? rowndUserId;
-      await republish();
       telemetry.emit("terminal", "session_created");
 
       return { status: "OK" as const };
     } catch (error) {
-      await republish?.();
+      if (!republished && republish) {
+        await republish().catch(() => {});
+      }
       if (error instanceof DisconnectedSignInMethodError) {
         telemetry.emit("terminal", "disconnect_policy_denied", "error", error);
         return { status: "ERROR" as const, error_code: error.code, message: error.message };
@@ -673,6 +697,7 @@ async function migrateExistingMappedUser(input: {
   config: RowndPluginNormalisedConfig;
   userContext: SuperTokensUserContext;
   telemetry: MigrationTelemetry;
+  beforeSessionCreate?: () => Promise<void>;
 }) {
   const { rowndUserId, tenantId, appVariantId, req, res, config, userContext, telemetry } = input;
   const checkOwner = async () => {
@@ -720,6 +745,7 @@ async function migrateExistingMappedUser(input: {
   const owner = await checkOwner();
   telemetry.superTokensUserId = owner.userId;
   telemetry.recipeUserId = owner.recipeUserId.getAsString();
+  await input.beforeSessionCreate?.();
   telemetry.stage = "session_creation";
   const responseWrites: Array<() => void> = [];
   const sessionResponse: SuperTokensResponse = Object.create(res);

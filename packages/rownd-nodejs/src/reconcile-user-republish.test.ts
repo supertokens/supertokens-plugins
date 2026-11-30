@@ -45,6 +45,17 @@ describe("administrative reconciliation in dual-write mode", () => {
     if (republished) expect(fixture.republish).toHaveBeenCalledWith(expect.objectContaining({ userId: "rownd-owner" }));
   });
 
+  it.each(["dual-write", "canonical"] as const)(
+    "republishes a changed owner in %s mode",
+    async (mode) => {
+      configure(mode);
+      fixture.result = result({});
+      expect(await reconcileUser({ rownd_user_id: "rownd-owner" })).toBe(fixture.result);
+      expect(fixture.republish).toHaveBeenCalledTimes(1);
+      expect(fixture.republish).toHaveBeenCalledWith(expect.objectContaining({ userId: "rownd-owner" }));
+    },
+  );
+
   it("never republishes a dry run", async () => {
     configure("dual-write");
     fixture.result = result({});

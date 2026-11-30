@@ -71,6 +71,7 @@ import {
   applyRowndOAuthResourceParams,
   buildRowndOAuthPayload,
   buildRowndOAuthUserInfo,
+  getRawUserMetadata,
   normalizeRowndOAuthScopes,
   doesRowndAccountInfoExist,
   findHistoricalEmailOwner,
@@ -79,8 +80,13 @@ import {
   type HistoricalPasswordlessScope,
   type PasswordlessAuthSnapshot,
   type PolicyPresence,
+  type RowndMetadata,
   shouldLinkRowndAccounts,
 } from "./rownd-compatibility";
+import {
+  mergeDonorMetadataIntoCanonicalOwner,
+  republishAfterMigration,
+} from "./canonical-republish";
 import { setRowndClient, setRowndTokenValidator } from "./rownd-repository";
 import { createRowndTokenValidator } from "./rownd-token-validator";
 import {
@@ -1431,15 +1437,52 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
               ...originalImplementation,
               deleteUser: (input) => deleteUserAndSignInMethodPolicy(input, (request) => originalImplementation.deleteUser(request)),
               linkAccounts: async (input) => {
+                const consolidateLinkedDonor = async (
+                  result: Awaited<ReturnType<typeof originalImplementation.linkAccounts>>,
+                  prefetchedDonorMetadata?: RowndMetadata,
+                ) => {
+                  const mode = pluginConfig.metadataMode;
+                  if (
+                    (mode === "canonical" || mode === "dual-write") &&
+                    result.status === "OK" &&
+                    !result.accountsAlreadyLinked
+                  ) {
+                    const donorId = input.recipeUserId.getAsString();
+                    if (donorId !== result.user.id) {
+                      const donorMetadata = prefetchedDonorMetadata ?? await getRawUserMetadata(donorId, input.userContext);
+                      if (Object.keys(donorMetadata).length > 0) {
+                        const effectiveConfig = getConfigForUserContext(input.userContext) ?? pluginConfig;
+                        if (mode === "canonical") {
+                          await mergeDonorMetadataIntoCanonicalOwner({
+                            primaryUserId: result.user.id,
+                            donorMetadata,
+                            userContext: input.userContext,
+                            config: effectiveConfig,
+                          });
+                        } else {
+                          await republishAfterMigration({
+                            userId: result.user.id,
+                            userContext: input.userContext,
+                            config: effectiveConfig,
+                          });
+                        }
+                      }
+                    }
+                  }
+                  return result;
+                };
                 try {
                   const passwordless = Reflect.get(input.userContext, PASSWORDLESS_LINK_CANDIDATE) as PasswordlessIssuance | undefined;
                   if (passwordless) {
+                    let prefetchedDonorMetadata: RowndMetadata | undefined = passwordless.candidates ? {} : undefined;
                     // The consume recipe links its Passwordless candidate; Core won't reparent an existing primary.
                     for (const [id, presence] of passwordless.candidates ?? []) {
                       if (presence.user?.loginMethods.some((method) =>
-                        method.recipeUserId.getAsString() === input.recipeUserId.getAsString()) &&
-                        (await readPolicyGate(id, input.userContext, { presence })).policy && id !== input.primaryUserId) {
-                        throw new DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED");
+                        method.recipeUserId.getAsString() === input.recipeUserId.getAsString())) {
+                        prefetchedDonorMetadata = presence.combinedMetadata;
+                        if ((await readPolicyGate(id, input.userContext, { presence })).policy && id !== input.primaryUserId) {
+                          throw new DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED");
+                        }
                       }
                     }
                     const session = passwordless.linkingSession;
@@ -1456,20 +1499,20 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                         }
                       }
                     }
-                    return originalImplementation.linkAccounts(input);
+                    return consolidateLinkedDonor(await originalImplementation.linkAccounts(input), prefetchedDonorMetadata);
                   }
                   const auto = thirdPartyAuthenticationOperation(input.userContext)?.automaticLink;
                   if (auto?.ownerId === input.primaryUserId && auto.recipeId === input.recipeUserId.getAsString()) {
                     // The SDK supplied the exact candidate and owner to the automatic-link hook.
-                    await assertStandaloneLinkCandidateHasNoPolicy(auto.recipeId, input.userContext);
-                    return originalImplementation.linkAccounts(input);
+                    const donorMetadata = await assertStandaloneLinkCandidateHasNoPolicy(auto.recipeId, input.userContext);
+                    return consolidateLinkedDonor(await originalImplementation.linkAccounts(input), donorMetadata);
                   }
                   const recheck = await assertSignInMethodLinkAllowed(input.primaryUserId, input.recipeUserId, input.userContext);
                   const result = await originalImplementation.linkAccounts(input);
-                  if (recheck && result.status === "OK") {
+                  if (recheck?.confirm && result.status === "OK") {
                     await recheck.confirm(result.user);
                   }
-                  return result;
+                  return consolidateLinkedDonor(result, recheck?.donorMetadata);
                 } catch (error) {
                   if (error instanceof DisconnectedSignInMethodError) logPolicyDenial(error, "link_accounts", input.primaryUserId);
                   throw error;
@@ -1483,10 +1526,6 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
               return {
                 ...config,
                 shouldDoAutomaticAccountLinking: accountLinkingDecision = async (...input) => {
-                  if (pluginConfig.metadataMode === "canonical") {
-                    return { shouldAutomaticallyLink: false };
-                  }
-
                   if (input[4]?.rowndDisableAutomaticAccountLinking === true) {
                     return {
                       shouldAutomaticallyLink: false,
@@ -1825,11 +1864,6 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
     (config: RowndPluginConfig) => {
       if (config.metadataMode !== undefined && !["compatibility", "dual-write", "canonical"].includes(config.metadataMode)) {
         throw new Error("metadataMode must be compatibility, dual-write or canonical in plugin config");
-      }
-      // Migration writes alias records canonical mode never reads. Dual-write republishes
-      // each migrated owner's presentation instead (see canonical-republish.ts).
-      if (config.metadataMode === "canonical" && config.disableRowndUserMigration !== true) {
-        throw new Error(`${config.metadataMode} metadata mode requires Rownd user migration to be disabled`);
       }
       const telemetryProvider = (
         config.telemetry as { provider?: unknown } | undefined

@@ -473,7 +473,8 @@ export function normalizeUserSnapshot(rawUser: unknown): unknown {
 export async function reconcileUser(input: ReconcileUserInput): Promise<ReconcileUserResult> {
   const run = () => withFreshRowndReads(() => reconcileUserWithFreshSources(input));
   const result = await withReconciliationReads(() => input?.dryRun ? withReadOnlyReconciliationReads(run) : run(), input?.onProgress);
-  if (isDualWriteMetadataMode() && input?.dryRun !== true && result.rownd_user_id !== undefined &&
+  const mode = getPluginConfig()?.metadataMode;
+  if ((isDualWriteMetadataMode() || mode === "canonical") && input?.dryRun !== true && result.rownd_user_id !== undefined &&
       (result.changed !== false || result.partialProgress === true)) {
     await republishReconciledOwner(result.rownd_user_id, input);
   }
@@ -485,7 +486,8 @@ async function republishReconciledOwner(rowndUserId: string, input: ReconcileUse
   let resolved: Awaited<ReturnType<typeof resolvePluginConfigSnapshot>>;
   try {
     resolved = await resolvePluginConfigSnapshot(getPluginConfig()!, { tenantId: input.tenantId ?? "public", userContext: input.userContext ?? {} });
-  } catch {
+  } catch (error) {
+    if (getPluginConfig()?.metadataMode === "canonical") throw error;
     console.warn("RowndMigrationPlugin: dual-write canonical republish failed (config); owner is left for the final canonical check.");
     return;
   }

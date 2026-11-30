@@ -124,8 +124,8 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
       expect.soft(await measure(async () => {
         const response = await google(randomUUID(), autoLinkEmail);
         expect(response.body).toMatchObject({ status: "OK", createdNewRecipeUser: true });
-        expect(response.body.user.id === autoLinkOwner.user.id).toBe(!canonical);
-      })).toEqual(canonical ? [9, 3, 2] : [26, 4, 2]);
+        expect(response.body.user.id).toBe(autoLinkOwner.user.id);
+      })).toEqual(canonical ? [15, 4, 2] : [26, 4, 2]);
 
       for (const explicitLink of [false, true]) {
         const activeSession = await Session.createNewSessionWithoutRequestResponse("public", f.passwordless.recipeUserId);
@@ -149,8 +149,8 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
         const upgrade = await emailSignIn(exists ? f.email : `${randomUUID()}@example.com`, guest.headers.get("st-access-token")!);
         expect.soft(await measure(async () => {
           const response = await upgrade();
-          expect(response.body.status).toBe(exists && !canonical ? "SIGN_IN_UP_NOT_ALLOWED" : "OK");
-        })).toEqual(exists ? [canonical ? 17 : 9, 3, 0] : canonical ? [11, 3, 0] : [12, 4, 0]);
+          expect(response.body.status).toBe(exists ? "SIGN_IN_UP_NOT_ALLOWED" : "OK");
+        })).toEqual(exists ? [9, 3, 0] : canonical ? [9, 4, 0] : [12, 4, 0]);
       }
 
       const rowndId = `rownd-${randomUUID()}`;
