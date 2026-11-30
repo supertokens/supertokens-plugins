@@ -7,7 +7,8 @@ import { assertMigrationPostconditions, assertMigrationOwnerGraph, reconcileAdmi
 import { findExistingImportMethodUsers, getUserMetadata, importUser, isBulkImportDuplicateIdentityError, matchesImportLoginMethod, reconcileRowndUserWithExistingLoginMethods } from "./supertokens-repository";
 import { assertMigrationMapping, assertMigrationSourceActive, assertSelectorNamespace, getMigrationTarget } from "./migration-mapping";
 import { clearSuperTokensCoreCallCache, isRecord, type JsonRecord } from "./utils";
-import { getRawUserMetadata, mapRowndUserToSuperTokens } from "./rownd-compatibility";
+import { getRawUserMetadata, isDualWriteMetadataMode, mapRowndUserToSuperTokens } from "./rownd-compatibility";
+import { republishAfterMigration } from "./canonical-republish";
 import { RowndMigrationPolicyError } from "./errors";
 import { inspectVerifiedPhoneSurvivor, inspectCheckpointVerifiedPhoneSurvivor } from "./migration-phone-election";
 import { inspectInstantPrimaryProof } from "./migration-instant-election";
@@ -24,7 +25,7 @@ import type { MethodPlan } from "./migration-method-plan";
 import { resolveRowndProviderSubject } from "./provider-identity";
 import { recoverOrphanMapping } from "./migration-orphan-mapping";
 import { archivePlaceholderProvenance, completePlaceholderProvenanceOverride, inspectPlaceholderProvenanceOverride, isInternalIdPlaceholder } from "./migration-placeholder-provenance";
-import { assertNoDisconnectedSignInMethods, DisconnectedSignInMethodError } from "./disconnected-sign-in-identities";
+import { assertNoDisconnectedSignInMethodsAtInternalOwner, assertNoPolicyInMetadata, DisconnectedSignInMethodError } from "./disconnected-sign-in-identities";
 
 export type ReconcileUserInput = (
   | { rownd_user_id: string; email?: never; supertokens_user_id?: never }
@@ -83,7 +84,6 @@ async function discover(users: User[], userContext: JsonRecord, provenRecovery?:
   const requiredMembers = new Map<string, ActivityCandidate>();
   const unprovenAliases = new Set<string>();
   for (const [id, user] of owners) {
-    await assertNoDisconnectedSignInMethods(id, userContext);
     const sources = new Set<string>();
     const aliases = new Set<string>();
     const ids = new Set([id, user.id, ...user.loginMethods.map((method) => method.recipeUserId.getAsString())]);
@@ -96,6 +96,7 @@ async function discover(users: User[], userContext: JsonRecord, provenRecovery?:
       }
       // Discovery must not merge away conflicting secondary provenance.
       const metadata = await getRawUserMetadata(alias, userContext);
+      assertNoPolicyInMetadata(alias, metadata);
       const rowndId = metadata.original_rownd_user?.data.user_id;
       if (rowndId) sources.add(rowndId);
     }
@@ -434,10 +435,63 @@ async function publishPinnedMapping(id: string, source: Source, tenantId: string
   await assertMigrationMapping(id, source.externalUserId!, userContext);
 }
 
+export function normalizeUserSnapshot(rawUser: unknown): unknown {
+  if (!isRecord(rawUser)) return rawUser;
+  const user: Record<string, unknown> = { ...rawUser };
+  const compareStrings = (a: unknown, b: unknown) => String(a).localeCompare(String(b));
+  for (const key of ["tenantIds", "emails", "phoneNumbers"] as const) {
+    if (Array.isArray(user[key])) user[key] = [...user[key]].sort(compareStrings);
+  }
+  if (Array.isArray(user.thirdParty)) {
+    user.thirdParty = [...user.thirdParty].sort((a, b) =>
+      JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  }
+  if (isRecord(user.webauthn) && Array.isArray(user.webauthn.credentialIds)) {
+    user.webauthn = {
+      ...user.webauthn,
+      credentialIds: [...user.webauthn.credentialIds].sort(compareStrings),
+    };
+  }
+  if (Array.isArray(user.loginMethods)) {
+    user.loginMethods = user.loginMethods
+      .map((entry) => {
+        if (!isRecord(entry)) return entry;
+        return Array.isArray(entry.tenantIds)
+          ? { ...entry, tenantIds: [...entry.tenantIds].sort(compareStrings) }
+          : entry;
+      })
+      .sort((a, b) => {
+        const aId = isRecord(a) ? String(a.recipeUserId ?? "") : "";
+        const bId = isRecord(b) ? String(b.recipeUserId ?? "") : "";
+        return aId.localeCompare(bId) || JSON.stringify(a).localeCompare(JSON.stringify(b));
+      });
+  }
+  return user;
+}
+
 /** Reconcile one live Rownd identity using the initialized server configuration. */
-export function reconcileUser(input: ReconcileUserInput): Promise<ReconcileUserResult> {
+export async function reconcileUser(input: ReconcileUserInput): Promise<ReconcileUserResult> {
   const run = () => withFreshRowndReads(() => reconcileUserWithFreshSources(input));
-  return withReconciliationReads(() => input?.dryRun ? withReadOnlyReconciliationReads(run) : run(), input?.onProgress);
+  const result = await withReconciliationReads(() => input?.dryRun ? withReadOnlyReconciliationReads(run) : run(), input?.onProgress);
+  const mode = getPluginConfig()?.metadataMode;
+  if ((isDualWriteMetadataMode() || mode === "canonical") && input?.dryRun !== true && result.rownd_user_id !== undefined &&
+      (result.changed !== false || result.partialProgress === true)) {
+    await republishReconciledOwner(result.rownd_user_id, input);
+  }
+  return result;
+}
+
+// Runs after the reconciliation read scope so the republish observes Core, not its snapshots.
+async function republishReconciledOwner(rowndUserId: string, input: ReconcileUserInput) {
+  let resolved: Awaited<ReturnType<typeof resolvePluginConfigSnapshot>>;
+  try {
+    resolved = await resolvePluginConfigSnapshot(getPluginConfig()!, { tenantId: input.tenantId ?? "public", userContext: input.userContext ?? {} });
+  } catch (error) {
+    if (getPluginConfig()?.metadataMode === "canonical") throw error;
+    console.warn("RowndMigrationPlugin: dual-write canonical republish failed (config); owner is left for the final canonical check.");
+    return;
+  }
+  await republishAfterMigration({ userId: rowndUserId, userContext: resolved.userContext, config: resolved.config });
 }
 
 async function discoverEmailSources(email: string, userContext: JsonRecord): Promise<ActivityCandidate[]> {
@@ -473,9 +527,6 @@ async function reconcileUserWithFreshSources(input: ReconcileUserInput, orphanHa
     const tenantId = input.tenantId ?? "public";
     const { userContext } = await resolvePluginConfigSnapshot(config, { tenantId, userContext: input.userContext ?? {} });
     clearSuperTokensCoreCallCache(userContext);
-    if (input.rownd_user_id) await assertNoDisconnectedSignInMethods(input.rownd_user_id, userContext);
-    if (input.supertokens_user_id) await assertNoDisconnectedSignInMethods(input.supertokens_user_id, userContext);
-    if (orphanHandoff) await assertNoDisconnectedSignInMethods(orphanHandoff.target, userContext);
     if (input.rownd_user_id && !orphanHandoff) {
       const recovered = await recoverOrphanMapping({ sourceId: input.rownd_user_id, tenantId, userContext, dryRun: input.dryRun,
         onMutation: () => { mutationStarted = true; result.changed = null; },
@@ -536,12 +587,15 @@ async function reconcileUserWithFreshSources(input: ReconcileUserInput, orphanHa
     }
     if (!input.dryRun) {
       const mapping = await SuperTokens.getUserIdMapping({ userId: rowndId, userIdType: "EXTERNAL", userContext });
-      if (mapping.status === "OK") await recoverProviderRevocations(mapping.superTokensUserId, rowndId, tenantId, userContext, () => {
-        mutationStarted = true;
-        result.changed = true;
-        if (!revocationProgress) result.actions.push("provider_revocations_recovered");
-        revocationProgress = true;
-      });
+      if (mapping.status === "OK") {
+        await assertNoDisconnectedSignInMethodsAtInternalOwner(mapping.superTokensUserId, userContext);
+        await recoverProviderRevocations(mapping.superTokensUserId, rowndId, tenantId, userContext, () => {
+          mutationStarted = true;
+          result.changed = true;
+          if (!revocationProgress) result.actions.push("provider_revocations_recovered");
+          revocationProgress = true;
+        });
+      }
     }
     if (discoveredEmail !== undefined && getMigrationContactEmail(source, tenantId) !== discoveredEmail) throw new RowndMigrationPolicyError("Rownd email discovery source changed");
     let sourceOwner = await SuperTokens.getUser(rowndId, userContext);
@@ -556,7 +610,6 @@ async function reconcileUserWithFreshSources(input: ReconcileUserInput, orphanHa
     }
     if (sourcePlan) sourceOwner = await SuperTokens.getUser(sourcePlan.target, userContext);
     sourceOwner ??= await findRecoveryOwner(source, tenantId, userContext, true);
-    if (sourceOwner) await assertNoDisconnectedSignInMethods(sourceOwner.id, userContext);
     const initialSourceOwner = sourceOwner ? await internalOwner(sourceOwner, userContext) : undefined;
     const initialSourceMapping = await SuperTokens.getUserIdMapping({ userId: rowndId, userIdType: "EXTERNAL", userContext });
     const inspection = await inspectSourceElection(source, sourceOwner, tenantId, userContext, resolvedElection?.candidates, discoveredEmail, input.overridePlaceholderProvenance);
@@ -594,9 +647,9 @@ async function reconcileUserWithFreshSources(input: ReconcileUserInput, orphanHa
         throw new RowndMigrationPolicyError("The survivor canonical mapping changed during election");
       }
       if (selectedOwner) {
-        await assertNoDisconnectedSignInMethods(selectedOwner, userContext);
         await inspectMappingPublication(selectedOwner, source, tenantId, userContext);
         const metadata = await getRawUserMetadata(selectedOwner, userContext);
+        assertNoPolicyInMetadata(selectedOwner, metadata);
         const mapping = await SuperTokens.getUserIdMapping({ userId: rowndId, userIdType: "EXTERNAL", userContext });
         const primaryProvider = selected?.loginMethods.find((method) => method.recipeUserId.getAsString() === selectedOwner)?.thirdParty;
         if (mapping.status !== "OK" && primaryProvider && metadata.original_rownd_user?.data.user_id === rowndId &&
@@ -621,7 +674,6 @@ async function reconcileUserWithFreshSources(input: ReconcileUserInput, orphanHa
     }
     selected ??= await findRecoveryOwner(source, tenantId, userContext);
     const beforeId = selectedOwner ?? (selected ? await internalOwner(selected, userContext) : undefined);
-    if (beforeId) await assertNoDisconnectedSignInMethods(beforeId, userContext);
     const publication = beforeId ? await inspectMappingPublication(beforeId, source, tenantId, userContext) : undefined;
     if (!beforeId) await assertFreshAliasVerification(source, tenantId, userContext);
     const canonicalTarget = getMigrationTarget(await assertMigrationSourceActive(rowndId, userContext));
@@ -638,12 +690,13 @@ async function reconcileUserWithFreshSources(input: ReconcileUserInput, orphanHa
     };
     result.supertokens_user_id = beforeId;
     const snapshot = async (id: string | undefined) => id ? {
-      user: JSON.parse(JSON.stringify(await SuperTokens.getUser(id, userContext) ?? null)) as unknown,
+      user: normalizeUserSnapshot(JSON.parse(JSON.stringify(await SuperTokens.getUser(id, userContext) ?? null)) as unknown),
       metadata: await getUserMetadata(id, userContext),
       publicMetadata: await getRawUserMetadata(rowndId, userContext),
       mapping: await SuperTokens.getUserIdMapping({ userId: id, userIdType: "ANY", userContext }),
     } : undefined;
     const before = await snapshot(beforeId);
+    if (beforeId) assertNoPolicyInMetadata(beforeId, await getRawUserMetadata(beforeId, userContext));
     const restoreMapping = !consolidation?.managesMapping && beforeId !== undefined && beforeId !== rowndId && before?.mapping.status !== "OK";
     if (input.rownd_user_id && selected && !restoreMapping) {
       await assertUnambiguousSource(selected, rowndId, userContext, consolidation?.managesMapping && beforeId

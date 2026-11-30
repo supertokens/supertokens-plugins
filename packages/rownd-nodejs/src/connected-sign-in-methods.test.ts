@@ -4,7 +4,7 @@ import Session from "supertokens-node/recipe/session";
 import Multitenancy from "supertokens-node/recipe/multitenancy";
 import { listConnectedSignInMethods, disconnectConnectedSignInMethod } from "./connected-sign-in-methods";
 import { getPrimaryUserMetadata } from "./rownd-compatibility";
-import { completeDisconnectedSignInMethod, getDisconnectedSignInMethods, recordDisconnectedSignInMethod } from "./disconnected-sign-in-identities";
+import { completeDisconnectedSignInMethod, getDisconnectedSignInMethods, recordDisconnectedSignInMethod, signInIdentityHash } from "./disconnected-sign-in-identities";
 import { assertRetainedPasswordlessAuthentication, assertRetainedPasswordlessAuthenticationFresh } from "./session-authentication";
 import { RowndSignInMethodError } from "./errors";
 
@@ -17,12 +17,17 @@ vi.mock("supertokens-node/lib/build/recipe/passwordless/recipe", () => ({ defaul
 } }));
 vi.mock("./config", () => ({ isEmailSignInEnabled: () => true }));
 vi.mock("./rownd-compatibility", () => ({ getPrimaryUserMetadata: vi.fn() }));
-vi.mock("./disconnected-sign-in-identities", () => ({ completeDisconnectedSignInMethod: vi.fn(), getDisconnectedSignInMethods: vi.fn(), recordDisconnectedSignInMethod: vi.fn() }));
+vi.mock("./disconnected-sign-in-identities", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./disconnected-sign-in-identities")>(),
+  completeDisconnectedSignInMethod: vi.fn(), getDisconnectedSignInMethods: vi.fn(), recordDisconnectedSignInMethod: vi.fn(),
+}));
 vi.mock("./session-authentication", () => ({ assertRetainedPasswordlessAuthentication: vi.fn(),
   assertRetainedPasswordlessAuthenticationFresh: vi.fn(),
+  SIGN_IN_METHOD_AUTHENTICATION_MAX_AGE_MS: 600_000,
   immutableRecipeUserId: async (id: string) => id === "rownd" ? "owner" : id }));
 
 const recipe = (id: string) => ({ getAsString: () => id });
+const googleHash = signInIdentityHash({ tenantId: "public", providerId: "google", providerUserId: "subject" });
 let user: any;
 let metadata: any;
 let records: any[];
@@ -48,11 +53,11 @@ beforeEach(() => {
     email: "new@example.com", sessionHandle: "handle", authenticatedAt: Date.now(), sessionExpiresAt: Date.now() + 3600_000 }));
   vi.mocked(recordDisconnectedSignInMethod).mockImplementation(async (record, _context, beforeCommit) => {
     await beforeCommit?.();
-    const existing = records.find((entry) => entry.tenantId === record.tenantId && entry.providerId === record.providerId && entry.providerUserId === record.providerUserId);
+    const existing = records.find((entry) => "identityHash" in record && entry.identityHash === record.identityHash);
     if (!existing) records.push({ ...record, version: 1 });
   });
   vi.mocked(completeDisconnectedSignInMethod).mockImplementation(async (record) => {
-    const existing = records.find((entry) => entry.tenantId === record.tenantId && entry.providerId === record.providerId && entry.providerUserId === record.providerUserId);
+    const existing = records.find((entry) => "identityHash" in record && entry.identityHash === record.identityHash);
     if (!existing) throw new Error("Missing disconnect checkpoint");
     existing.completed = true;
   });
@@ -120,11 +125,50 @@ describe("connected sign-in method management", () => {
   });
 
   it("requires retained-factor proof before checkpointing", async () => {
+    const request = await body();
     vi.mocked(assertRetainedPasswordlessAuthentication).mockRejectedValueOnce(new RowndSignInMethodError(
       "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED", 403, "Sign in again", { method: "email", identifier: "new@example.com" }));
-    await expect(disconnectConnectedSignInMethod({ ...input, body: await body() })).rejects.toMatchObject({ httpStatus: 403,
+    await expect(disconnectConnectedSignInMethod({ ...input, body: request })).rejects.toMatchObject({ httpStatus: 403,
       errorCode: "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED" });
     expect(recordDisconnectedSignInMethod).not.toHaveBeenCalled();
+  });
+
+  it("shows when fresh retained-email authentication expires and pre-signals missing proof", async () => {
+    const proof = await assertRetainedPasswordlessAuthentication({} as any);
+    const now = vi.spyOn(Date, "now").mockReturnValue(proof.authenticatedAt + 10_000);
+    try {
+      expect(await listConnectedSignInMethods(input)).toMatchObject({
+        reauthentication_valid_until: proof.authenticatedAt + 600_000,
+        reauthentication_valid_for_ms: 590_000,
+      });
+      now.mockReturnValue(proof.authenticatedAt + 600_000);
+      const expired = await listConnectedSignInMethods(input);
+      expect(expired).not.toHaveProperty("reauthentication_valid_until");
+      expect(expired).not.toHaveProperty("reauthentication_valid_for_ms");
+      expect(expired.methods.find(({ kind }) => kind === "sso"))
+        .toMatchObject({ can_disconnect: false, disconnect_block_reason: "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED" });
+    } finally {
+      now.mockRestore();
+    }
+    vi.mocked(assertRetainedPasswordlessAuthentication).mockRejectedValueOnce(new RowndSignInMethodError(
+      "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED", 403, "Sign in again"));
+    const stale = await listConnectedSignInMethods(input);
+    expect(stale).not.toHaveProperty("reauthentication_valid_until");
+    expect(stale.methods.find(({ kind }) => kind === "sso")).toMatchObject({
+      can_disconnect: false, disconnect_block_reason: "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED",
+    });
+  });
+
+  it("lists both identifiers from the same passwordless recipe with distinct stable IDs", async () => {
+    user.loginMethods[1].phoneNumber = "+15550100100";
+    const first = await listConnectedSignInMethods(input);
+    const second = await listConnectedSignInMethods(input);
+    const email = first.methods.find(({ kind }) => kind === "email");
+    const phone = first.methods.find(({ kind }) => kind === "phone");
+    expect(email).toMatchObject({ identifier: "new@example.com", can_disconnect: false });
+    expect(phone).toMatchObject({ identifier: "+15550100100", can_disconnect: false });
+    expect(email?.id).not.toBe(phone?.id);
+    expect(second.methods).toEqual(first.methods);
   });
 
   it("refuses a retained factor disabled by the tenant's first-factor policy", async () => {
@@ -137,7 +181,7 @@ describe("connected sign-in method management", () => {
   it("checkpoints first, removes only the SSO recipe, then revokes every account session", async () => {
     expect(await disconnectConnectedSignInMethod({ ...input, body: await body() })).toEqual({ status: "OK", signed_out: true });
     expect(recordDisconnectedSignInMethod).toHaveBeenCalledWith({ userId: "owner", tenantId: "public", recipeUserId: "owner",
-      providerId: "google", providerUserId: "subject" }, {}, expect.any(Function));
+      providerId: "google", identityHash: googleHash }, {}, expect.any(Function));
     expect(vi.mocked(recordDisconnectedSignInMethod).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(Session.revokeAllSessionsForUser).mock.invocationCallOrder[0]!);
     expect(vi.mocked(Session.revokeAllSessionsForUser).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(SuperTokens.deleteUser).mock.invocationCallOrder[0]!);
     expect(Multitenancy.disassociateUserFromTenant).not.toHaveBeenCalled();
@@ -163,11 +207,13 @@ describe("connected sign-in method management", () => {
   });
 
   it.each(["revoked", "expired"])("refuses a session %s during graph reads before checkpoint commitment", async () => {
+    const request = await body();
+    vi.mocked(assertRetainedPasswordlessAuthentication).mockClear();
     const proof = Object.freeze({ userId: "owner", tenantId: "public", recipeUserId: "email", email: "new@example.com", sessionHandle: "handle",
       authenticatedAt: Date.now(), sessionExpiresAt: Date.now() + 3600_000 });
     vi.mocked(assertRetainedPasswordlessAuthentication).mockResolvedValueOnce(proof).mockRejectedValueOnce(
       new RowndSignInMethodError("SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED", 403, "The initiating session is no longer valid."));
-    await expect(disconnectConnectedSignInMethod({ ...input, body: await body() })).rejects.toMatchObject({ errorCode: "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED" });
+    await expect(disconnectConnectedSignInMethod({ ...input, body: request })).rejects.toMatchObject({ errorCode: "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED" });
     expect(recordDisconnectedSignInMethod).toHaveBeenCalled();
     expect(assertRetainedPasswordlessAuthentication).toHaveBeenCalledTimes(2);
     expect(records).toEqual([]);
@@ -197,7 +243,7 @@ describe("connected sign-in method management", () => {
 
   it("resumes revocation when recipe deletion already committed", async () => {
     const request = await body();
-    records.push({ version: 1, userId: "owner", tenantId: "public", recipeUserId: "owner", providerId: "google", providerUserId: "subject" });
+    records.push({ version: 1, userId: "owner", tenantId: "public", recipeUserId: "owner", providerId: "google", identityHash: googleHash });
     user.loginMethods.shift();
     await expect(disconnectConnectedSignInMethod({ ...input, body: request })).resolves.toMatchObject({ signed_out: true });
     expect(SuperTokens.deleteUser).not.toHaveBeenCalled();
@@ -207,7 +253,14 @@ describe("connected sign-in method management", () => {
   it.each(["final revocation", "completion checkpoint"])("exposes deleted-recipe recovery after failed %s, then hides only the completed row", async (failure) => {
     const request = await body();
     if (failure === "final revocation") {
-      vi.mocked(Session.revokeAllSessionsForUser).mockResolvedValueOnce([]).mockRejectedValueOnce(new Error("interrupted"));
+      let failOnce = true;
+      vi.mocked(Session.revokeAllSessionsForUser).mockImplementation(async () => {
+        if (failOnce && !user.loginMethods.some((method: any) => method.recipeId === "thirdparty")) {
+          failOnce = false;
+          throw new Error("interrupted");
+        }
+        return [];
+      });
     } else {
       vi.mocked(completeDisconnectedSignInMethod).mockRejectedValueOnce(new Error("interrupted"));
     }
@@ -228,19 +281,20 @@ describe("connected sign-in method management", () => {
   it("does not expose pending recovery from another tenant or without an enabled retained factor", async () => {
     const request = await body();
     user.loginMethods.shift();
-    records.push({ version: 1, userId: "owner", tenantId: "public", recipeUserId: "owner", providerId: "google", providerUserId: "subject" });
-    records.push({ version: 1, userId: "owner", tenantId: "other", recipeUserId: "other", providerId: "apple", providerUserId: "other" });
+    records.push({ version: 1, userId: "owner", tenantId: "public", recipeUserId: "owner", providerId: "google", identityHash: googleHash });
+    records.push({ version: 1, userId: "owner", tenantId: "other", recipeUserId: "other", providerId: "apple",
+      identityHash: signInIdentityHash({ tenantId: "other", providerId: "apple", providerUserId: "other" }) });
     user.loginMethods[0].verified = false;
     const listed = await listConnectedSignInMethods(input);
     expect(listed.methods.filter((method) => method.kind === "sso")).toEqual([{
-      id: request.method_id, kind: "sso", provider: "google", verified: false, can_disconnect: false,
+      id: request.method_id, kind: "sso", provider: "google", verified: true, pending_disconnect: true, can_disconnect: false,
       disconnect_block_reason: "SIGN_IN_METHOD_RETAINED_EMAIL_REQUIRED",
     }]);
   });
 
   it("does not reopen monotonic completion when Core shows a live suppressed recipe", async () => {
     const request = await body();
-    records.push({ version: 1, userId: "owner", tenantId: "public", recipeUserId: "owner", providerId: "google", providerUserId: "subject", completed: true });
+    records.push({ version: 1, userId: "owner", tenantId: "public", recipeUserId: "owner", providerId: "google", identityHash: googleHash, completed: true });
     expect((await listConnectedSignInMethods(input)).methods.find((method) => method.id === request.method_id)).toMatchObject({
       can_disconnect: false, disconnect_block_reason: "SIGN_IN_METHOD_ALREADY_DISCONNECTED",
     });

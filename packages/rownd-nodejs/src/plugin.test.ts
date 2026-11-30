@@ -505,8 +505,20 @@ describe("rownd-nodejs plugin", () => {
           },
         },
       });
-      const userContext = {
-        _default: { coreCallCache: { metadata: "stale" } },
+      const sharedCache = {
+        metadata: {
+          original_rownd_user: {
+            data: { user_id: "user-id" },
+            attributes: { concurrent_update: "stale" },
+          },
+        },
+      };
+      const userContext = { _default: { coreCallCache: sharedCache } };
+      const freshMetadata = {
+        original_rownd_user: {
+          data: { user_id: "user-id" },
+          attributes: { concurrent_update: "retained" },
+        },
       };
       vi.spyOn(SuperTokens, "getUser").mockResolvedValue({
         id: "user-id",
@@ -517,27 +529,12 @@ describe("rownd-nodejs plugin", () => {
       });
       const getMetadata = vi
         .spyOn(UserMetadata, "getUserMetadata")
-        .mockResolvedValueOnce({
-          status: "OK",
-          metadata: {
-            original_rownd_user: {
-              data: { user_id: "user-id" },
-              attributes: {},
-            },
-          },
-        } as any)
-        .mockImplementationOnce(async (_userId, context) => {
-          expect(context).toBe(userContext);
-          expect((context as any)._default.coreCallCache).toEqual({});
+        .mockImplementation(async (_userId, context) => {
+          expect(userContext._default.coreCallCache).toBe(sharedCache);
           return {
             status: "OK",
-            metadata: {
-              original_rownd_user: {
-                data: { user_id: "user-id" },
-                attributes: { concurrent_update: "retained" },
-              },
-            },
-          } as any;
+            metadata: context?._default?.coreCallCache?.metadata ?? freshMetadata,
+          };
         });
       const updateMetadata = vi
         .spyOn(UserMetadata, "updateUserMetadata")
@@ -550,14 +547,24 @@ describe("rownd-nodejs plugin", () => {
       );
 
       expect(getMetadata).toHaveBeenCalledTimes(2);
-      expect(updateMetadata.mock.calls[0]?.[1]).toMatchObject({
+      expect(getMetadata).toHaveBeenNthCalledWith(1, "user-id", userContext);
+      const [readId, readContext] = getMetadata.mock.calls[1]!;
+      expect(readId).toBe("user-id");
+      expect(readContext).toBeDefined();
+      expect(readContext).not.toBe(userContext);
+      expect(readContext?._default?.coreCallCache).toBeUndefined();
+      expect(userContext._default.coreCallCache).toEqual({});
+      expect(updateMetadata).toHaveBeenCalledOnce();
+      expect(updateMetadata).toHaveBeenCalledWith("user-id", {
         original_rownd_user: {
+          data: { user_id: "user-id" },
+          verified_data: {},
           attributes: {
             concurrent_update: "retained",
             "rownd:app_variants": ["variant_123"],
           },
         },
-      });
+      }, userContext);
     });
 
     it("compares an existing third-party owner in internal ID space", async () => {
@@ -565,6 +572,7 @@ describe("rownd-nodejs plugin", () => {
       const userContext = {
         _default: { coreCallCache: { mapping: "UNKNOWN_MAPPING_ERROR" } },
       };
+      vi.spyOn(UserMetadata, "getUserMetadata").mockResolvedValue({ status: "OK", metadata: {} });
       vi.spyOn(ThirdParty, "manuallyCreateOrUpdateUser").mockResolvedValue({
         status: "OK",
         user: { id: "rownd-external-id" },
@@ -1815,9 +1823,11 @@ describe("rownd-nodejs plugin", () => {
         input.userIdType === "EXTERNAL"
           ? { status: "OK", externalUserId: "rownd-id", superTokensUserId: "internal-id" } as any
           : { status: "OK", externalUserId: "rownd-id", superTokensUserId: "internal-id" } as any);
-      const getUser = vi.spyOn(SuperTokens, "getUser").mockResolvedValue({
-        id: "rownd-id", loginMethods: [{ recipeId: "passwordless", recipeUserId, tenantIds: ["tenant-a"] }],
-      } as any);
+      let credentialTenant = "tenant-a";
+      vi.spyOn(SuperTokens, "getUser").mockImplementation(async (id) =>
+        id === "rownd-id" || id === "internal-id" ? {
+          id: "rownd-id", loginMethods: [{ recipeId: "passwordless", recipeUserId, tenantIds: [credentialTenant] }],
+        } as any : undefined);
       vi.spyOn(UserMetadata, "getUserMetadata").mockImplementation(async (id: string) => ({
         status: "OK", metadata: id === "internal-id"
           ? (ownerComplete === undefined ? {} : { rownd_migration_complete: ownerComplete })
@@ -1825,7 +1835,7 @@ describe("rownd-nodejs plugin", () => {
       } as any));
       const createSession = vi.spyOn(Session, "createNewSession").mockResolvedValue({
         getUserId: () => "rownd-id", getRecipeUserId: () => recipeUserId,
-        getTenantId: () => "tenant-a", getHandle: () => "handle",
+        getTenantId: () => "tenant-a", getHandle: () => "handle", revokeSession: vi.fn(),
       } as any);
       const deps = {
         pluginConfig: getPluginConfig()!,
@@ -1839,10 +1849,9 @@ describe("rownd-nodejs plugin", () => {
       expect(result, JSON.stringify(deps.telemetryClient.recordEvent.mock.calls)).toEqual({ status: "OK" });
       expect(createSession).toHaveBeenCalledTimes(1);
       expect(fetchProfile).not.toHaveBeenCalled();
-      getUser.mockResolvedValueOnce({ id: "rownd-id", loginMethods: [
-        { recipeId: "passwordless", recipeUserId, tenantIds: ["tenant-b"] },
-      ] } as any);
+      credentialTenant = "tenant-b";
       expect((await handleMigrate(deps)(req, res, undefined, {})).status).toBe("ERROR");
+      credentialTenant = "tenant-a";
       expect(createSession).toHaveBeenCalledTimes(1);
       expect(fetchProfile).not.toHaveBeenCalled();
       mapping.mockResolvedValue({ status: "UNKNOWN_MAPPING_ERROR" } as any);
@@ -1852,7 +1861,7 @@ describe("rownd-nodejs plugin", () => {
       const revokeSession = vi.spyOn(Session, "revokeSession").mockResolvedValue({ status: "OK" } as any);
       createSession.mockResolvedValueOnce({
         getUserId: () => "different-user", getRecipeUserId: () => recipeUserId,
-        getTenantId: () => "tenant-a", getHandle: () => "unbound-handle",
+        getTenantId: () => "tenant-a", getHandle: () => "unbound-handle", revokeSession: vi.fn(),
       } as any);
       expect((await handleMigrate(deps)(req, res, undefined, {})).status).toBe("ERROR");
       expect(revokeSession).toHaveBeenCalledWith("unbound-handle", expect.anything());
@@ -2894,7 +2903,7 @@ describe("rownd-nodejs plugin", () => {
         "mergeIntoAccessTokenPayload",
       );
       const userContext = {};
-      const originalConsumeCodePOST = vi.fn().mockImplementation((input) => {
+      const originalConsumeCodePOST = vi.fn().mockImplementation(async (input) => {
         expect(input.userContext).not.toBe(userContext);
         expect(input.userContext.rowndAppVariantId).toBe("variant_123");
         return { status: "OK", user: linkedUser, session };
@@ -2910,6 +2919,7 @@ describe("rownd-nodejs plugin", () => {
         tenantId: "public",
         options: {
           req: makeVariantRequest("variant_123"),
+          res: new CollectingResponse(),
           recipeImplementation: {
             listCodesByPreAuthSessionId: vi.fn().mockResolvedValue(undefined),
           },
@@ -3509,6 +3519,7 @@ describe("rownd-nodejs plugin", () => {
           preAuthSessionId: targetCode.preAuthSessionId,
           options: {
             req: makeRequest({}),
+            res: new CollectingResponse(),
             recipeImplementation: {
               listCodesByPreAuthSessionId:
                 Passwordless.listCodesByPreAuthSessionId,
@@ -3594,6 +3605,7 @@ describe("rownd-nodejs plugin", () => {
           preAuthSessionId: "missing-intent",
           options: {
             req: makeRequest({}),
+            res: new CollectingResponse(),
             recipeImplementation: {
               listCodesByPreAuthSessionId: vi.fn().mockResolvedValue(undefined),
             },
@@ -4172,21 +4184,30 @@ describe("rownd-nodejs plugin", () => {
         "mergeIntoAccessTokenPayload",
       );
       const userContext = {};
-      const originalSignInUpPOST = vi.fn().mockImplementation((input) => {
+      const override = (init(pluginConfig) as any).overrideMap.thirdparty;
+      const signInUpFunctions = override.functions({
+        signInUp: async () => ({ ...signInUpResult, user: linkedUser }),
+      });
+      const originalSignInUpPOST = vi.fn().mockImplementation(async (input) => {
         expect(input.userContext).not.toBe(userContext);
         expect(input.userContext.rowndAppVariantId).toBe("variant_123");
+        const result = await signInUpFunctions.signInUp({
+          tenantId: "public", thirdPartyId: "google", thirdPartyUserId: signInUpResult.user.thirdParty[0]!.userId,
+          userContext: input.userContext,
+        });
+        expect(result.status).toBe("OK");
         return { status: "OK", user: linkedUser, session };
       });
 
-      const thirdPartyApis = (
-        init(pluginConfig) as any
-      ).overrideMap.thirdparty.apis({
+      const thirdPartyApis = override.apis({
         signInUpPOST: originalSignInUpPOST,
       });
 
       await thirdPartyApis.signInUpPOST({
         provider: { id: "google" },
-        options: { req: makeVariantRequest("variant_123") },
+        tenantId: "public",
+        session,
+        options: { req: makeVariantRequest("variant_123"), res: new CollectingResponse() },
         userContext,
       });
 
@@ -4235,7 +4256,10 @@ describe("rownd-nodejs plugin", () => {
       const sessionFunctions = (
         init(pluginConfig) as any
       ).overrideMap.session.functions({
-        createNewSession: vi.fn().mockImplementation(async (input) => input),
+        createNewSession: vi.fn().mockImplementation(async (input) => ({
+          ...input, getUserId: () => input.userId, getRecipeUserId: () => input.recipeUserId,
+          getTenantId: () => input.tenantId, revokeSession: vi.fn(),
+        })),
       });
 
       const session = await sessionFunctions.createNewSession({
@@ -9093,10 +9117,10 @@ describe("rownd-nodejs plugin", () => {
           meta: {
             created: expect.any(String),
             first_sign_in: expect.any(String),
-            last_sign_in: expect.any(String),
-            last_active: expect.any(String),
+            last_sign_in: null,
+            last_active: null,
             first_sign_in_method: "email",
-            last_sign_in_method: "email",
+            last_sign_in_method: null,
           },
           verified_data: {
             email: "compat-user-1@example.com",
@@ -9625,10 +9649,10 @@ describe("rownd-nodejs plugin", () => {
           meta: {
             created: expect.any(String),
             first_sign_in: expect.any(String),
-            last_sign_in: expect.any(String),
-            last_active: expect.any(String),
+            last_sign_in: null,
+            last_active: null,
             first_sign_in_method: "email",
-            last_sign_in_method: "email",
+            last_sign_in_method: null,
           },
           verified_data: {
             email: "non-migrated@example.com",
@@ -9670,7 +9694,7 @@ describe("rownd-nodejs plugin", () => {
         expect(latestSessionInfo).toBeDefined();
 
         const res = await fetch(
-          `http://localhost:${testPORT}/auth/plugin/rownd/user`,
+          `http://localhost:${testPORT}/auth/plugin/rownd/user?include_activity=true`,
           {
             headers: getAuthedHeaders(latestSession.getAccessToken()),
           },
@@ -9747,7 +9771,7 @@ describe("rownd-nodejs plugin", () => {
           );
 
         const res = await fetch(
-          `http://localhost:${testPORT}/auth/plugin/rownd/user`,
+          `http://localhost:${testPORT}/auth/plugin/rownd/user?include_activity=true`,
           {
             headers: getAuthedHeaders(latestSession.getAccessToken()),
           },
@@ -12720,6 +12744,325 @@ describe("rownd-nodejs plugin", () => {
         );
       });
 
+      describe("when completion fails after the initiating session is revoked", () => {
+        async function startEmailChange(prefix: string) {
+          const emailVerificationLinks: string[] = [];
+          const requestErrors: unknown[] = [];
+          const { server: s, port } = await setup(
+            coreConnectionURI,
+            undefined,
+            { enableEmailVerification: true, emailVerificationLinks, requestErrors },
+          );
+          server = s;
+          testPORT = port;
+          const currentEmail = `${prefix}-current@example.com`;
+          const targetEmail = `${prefix}-target@example.com`;
+          const account = await createPasswordlessSessionForUser(currentEmail);
+          expect(
+            await requestEmailChange(account.accessToken, targetEmail),
+          ).toMatchObject({ status: 200 });
+          expect(emailVerificationLinks).toHaveLength(1);
+          const link = new URL(emailVerificationLinks[0]);
+          const verify = async (expectedStatus = 200) => {
+            const response = await verifyEmailToken(
+              link.searchParams.get("token")!,
+              account.accessToken,
+              link.searchParams.get("rowndPendingVerificationId")!,
+            );
+            expect(response.status, String(requestErrors[0] ?? "")).toBe(expectedStatus);
+            if (expectedStatus === 200) {
+              expect(requestErrors).toEqual([]);
+              expect(response.headers.get("content-type")).toMatch(/^application\/json\b/i);
+            }
+            return response;
+          };
+          return { account, currentEmail, targetEmail, verify };
+        }
+
+        async function expectOriginalIdentityRestored(
+          response: Response,
+          scenario: Awaited<ReturnType<typeof startEmailChange>>,
+          message: string,
+        ) {
+          const { account, currentEmail, targetEmail } = scenario;
+          expect(response.status).toBe(200);
+          await expect(response.json()).resolves.toEqual({
+            status: "GENERAL_ERROR",
+            message,
+          });
+          await expect(
+            Session.getSessionInformation(account.sessionHandle),
+          ).resolves.toBeUndefined();
+
+          const restoredAccessToken = response.headers.get("st-access-token");
+          expect(restoredAccessToken).toBeTruthy();
+          const restored = await Session.getSessionWithoutRequestResponse(
+            restoredAccessToken!,
+          );
+          expect(restored.getUserId()).toBe(account.userId);
+          expect(restored.getRecipeUserId().getAsString()).toBe(
+            account.recipeUserId.getAsString(),
+          );
+          const profile = await fetch(
+            `http://localhost:${testPORT}/auth/plugin/rownd/user`,
+            { headers: getAuthedHeaders(restoredAccessToken!) },
+          );
+          expect(profile.status).toBe(200);
+
+          const user = await SuperTokens.getUser(account.userId);
+          expect(
+            user?.loginMethods
+              .filter((method) => method.recipeId === "passwordless")
+              .map((method) => method.email),
+          ).toEqual([currentEmail]);
+          await expect(
+            SuperTokens.listUsersByAccountInfo("public", { email: targetEmail }),
+          ).resolves.toEqual([]);
+          const metadata = await UserMetadata.getUserMetadata(account.userId);
+          expect((metadata.metadata as any).rownd_pending_verification).toEqual(
+            [],
+          );
+          expect(
+            (metadata.metadata as any).original_rownd_user.data.email,
+          ).toBe(currentEmail);
+        }
+
+        it("restores the original session when the target sign-up is rejected", async () => {
+          const scenario = await startEmailChange("recover-signinup");
+          const originalSignInUp = Passwordless.signInUp;
+          vi.spyOn(Passwordless, "signInUp").mockImplementation(
+            async (input) =>
+              "email" in input && input.email === scenario.targetEmail
+                ? ({ status: "SIGN_IN_UP_NOT_ALLOWED" } as never)
+                : originalSignInUp(input),
+          );
+
+          await expectOriginalIdentityRestored(
+            await scenario.verify(),
+            scenario,
+            "email cannot be used for this account",
+          );
+        });
+
+        it("restores the original session when linking the new email fails", async () => {
+          const scenario = await startEmailChange("recover-link");
+          vi.spyOn(AccountLinking, "linkAccounts").mockResolvedValue({
+            status: "INPUT_USER_IS_NOT_A_PRIMARY_USER",
+          });
+
+          await expectOriginalIdentityRestored(
+            await scenario.verify(),
+            scenario,
+            "email cannot be used for this account",
+          );
+        });
+
+        it("restores the original session when publishing the replacement plan throws", async () => {
+          const scenario = await startEmailChange("recover-metadata");
+          const originalUpdateUserMetadata = UserMetadata.updateUserMetadata;
+          vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(
+            async (...input) => {
+              const pending = (input[1] as any).rownd_pending_verification;
+              if (
+                Array.isArray(pending) &&
+                pending.some((entry) => entry.status === "COMMITTING")
+              ) {
+                throw new Error("metadata write failed");
+              }
+              return originalUpdateUserMetadata(...input);
+            },
+          );
+
+          await expectOriginalIdentityRestored(
+            await scenario.verify(),
+            scenario,
+            "email change could not be completed; try again",
+          );
+        });
+
+        async function expectClientSessionCleared(
+          response: Response,
+          userId: string,
+          message: string,
+        ) {
+          expect(response.status).toBe(200);
+          await expect(response.json()).resolves.toEqual({
+            status: "GENERAL_ERROR",
+            message,
+          });
+          expect(response.headers.get("front-token")).toBe("remove");
+          expect(response.headers.get("st-access-token")).toBeFalsy();
+          await expect(
+            Session.getAllSessionHandlesForUser(userId),
+          ).resolves.toEqual([]);
+        }
+
+        it("keeps the replacement plan and target when Core writes the plan but loses the response", async () => {
+          const scenario = await startEmailChange("recover-published");
+          const originalUpdateUserMetadata = UserMetadata.updateUserMetadata;
+          const update = vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(
+            async (...input) => {
+              const result = await originalUpdateUserMetadata(...input);
+              const pending = input[1].rownd_pending_verification;
+              if (
+                Array.isArray(pending) &&
+                pending.some((entry) => entry?.status === "COMMITTING")
+              ) {
+                throw new Error("metadata write response lost");
+              }
+              return result;
+            },
+          );
+
+          await expectClientSessionCleared(
+            await scenario.verify(),
+            scenario.account.userId,
+            "email change cleanup incomplete; account reconciliation is required",
+          );
+          update.mockRestore();
+          const user = await SuperTokens.getUser(scenario.account.userId);
+          const target = user?.loginMethods.find((method) => method.email === scenario.targetEmail);
+          expect(target).toBeDefined();
+          expect(user?.loginMethods.some((method) => method.email === scenario.currentEmail)).toBe(true);
+          const { metadata } = await UserMetadata.getUserMetadata(scenario.account.userId);
+          const targetId = target?.recipeUserId.getAsString();
+          expect(metadata.rownd_email_recipe_user_ids).toMatchObject({ public: targetId });
+          expect(metadata.rownd_pending_verification).toEqual([
+            expect.objectContaining({ status: "COMMITTING", targetCanonicalRecipeUserId: targetId }),
+          ]);
+        });
+
+        it("clears the client session when passwordless sign-in would reject the original method", async () => {
+          const scenario = await startEmailChange("recover-unauthorized");
+          vi.spyOn(AccountLinking, "linkAccounts").mockImplementation(
+            async () => {
+              // An explicit canonical marker for another method makes the
+              // original email a retired alias that sign-in rejects.
+              await UserMetadata.updateUserMetadata(scenario.account.userId, {
+                rownd_email_recipe_user_ids: { public: "retired-elsewhere" },
+              });
+              return { status: "INPUT_USER_IS_NOT_A_PRIMARY_USER" };
+            },
+          );
+
+          await expectClientSessionCleared(
+            await scenario.verify(),
+            scenario.account.userId,
+            "email cannot be used for this account",
+          );
+        });
+
+        it("clears the client session when destructive cleanup is incomplete, even if revoking again fails", async () => {
+          const scenario = await startEmailChange("recover-destructive");
+          vi.spyOn(
+            MultiTenancy,
+            "disassociateUserFromTenant",
+          ).mockRejectedValueOnce(new Error("tenant cleanup failed"));
+          const originalRevokeAll = Session.revokeAllSessionsForUser;
+          let revokeAllCalls = 0;
+          vi.spyOn(Session, "revokeAllSessionsForUser").mockImplementation(
+            (...args) => {
+              revokeAllCalls += 1;
+              // The first call fences sessions before the swap; fail the
+              // follow-up revoke issued while handling the cleanup failure.
+              if (revokeAllCalls > 1) throw new Error("core unavailable");
+              return originalRevokeAll(...args);
+            },
+          );
+
+          await expectClientSessionCleared(
+            await scenario.verify(),
+            scenario.account.userId,
+            "email change cleanup incomplete; account reconciliation is required",
+          );
+          expect(revokeAllCalls).toBeGreaterThan(1);
+        });
+
+        it("clears the client session when the replacement session cannot be created", async () => {
+          const scenario = await startEmailChange("recover-replacement");
+          let replacementAttempted = false;
+          vi.spyOn(Session, "createNewSession").mockImplementation(async () => {
+            replacementAttempted = true;
+            throw new Error("session storage unavailable");
+          });
+          const originalRevokeAll = Session.revokeAllSessionsForUser;
+          const revokeAll = vi
+            .spyOn(Session, "revokeAllSessionsForUser")
+            .mockImplementation((...args) => {
+              if (replacementAttempted) throw new Error("core unavailable");
+              return originalRevokeAll(...args);
+            });
+
+          await expectClientSessionCleared(
+            await scenario.verify(),
+            scenario.account.userId,
+            "email change completed; sign in again with the verified email",
+          );
+          expect(revokeAll).toHaveBeenCalledTimes(3);
+          const user = await SuperTokens.getUser(scenario.account.userId);
+          expect(
+            user?.loginMethods
+              .filter((method) => method.recipeId === "passwordless")
+              .map((method) => method.email),
+          ).toEqual([scenario.targetEmail]);
+        });
+
+        it("keeps the session and surfaces errors thrown before the revoke", async () => {
+          const scenario = await startEmailChange("recover-before-revoke");
+          const revokeSession = vi.spyOn(Session, "revokeSession");
+          const originalValidateClaims = Session.validateClaimsForSessionHandle;
+          // The first check resolves the pending token; the second runs
+          // inside completion, before the initiating session is revoked.
+          vi.spyOn(Session, "validateClaimsForSessionHandle")
+            .mockImplementationOnce(originalValidateClaims)
+            .mockRejectedValueOnce(new Error("core unavailable"));
+
+          const response = await scenario.verify(500);
+
+          expect(response.status).toBe(500);
+          expect(revokeSession).not.toHaveBeenCalled();
+          await expect(
+            Session.getSessionInformation(scenario.account.sessionHandle),
+          ).resolves.toBeDefined();
+        });
+
+        it("revokes sibling sessions and clears the client without recovering a session when revoking the initiating session throws", async () => {
+          const scenario = await startEmailChange("recover-revoke-throw");
+          const siblingSession =
+            await Session.createNewSessionWithoutRequestResponse(
+              "public",
+              scenario.account.recipeUserId,
+              {},
+              {},
+              true,
+            );
+          const originalRevoke = Session.revokeSession;
+          const revokeSession = vi
+            .spyOn(Session, "revokeSession")
+            .mockImplementationOnce(async (handle, context) => {
+              expect(handle).toBe(scenario.account.sessionHandle);
+              expect(await originalRevoke(handle, context)).toBe(true);
+              throw new Error("core response dropped after revoke");
+            });
+          const revokeAll = vi.spyOn(Session, "revokeAllSessionsForUser");
+          const createNewSession = vi.spyOn(Session, "createNewSession");
+
+          const response = await scenario.verify(200);
+
+          expect(revokeSession).toHaveBeenCalledOnce();
+          expect(revokeAll).toHaveBeenCalled();
+          expect(createNewSession).not.toHaveBeenCalled();
+          await expectClientSessionCleared(
+            response,
+            scenario.account.userId,
+            "email change could not be completed; try again",
+          );
+          await expect(
+            Session.getSessionInformation(siblingSession.getHandle()),
+          ).resolves.toBeUndefined();
+        });
+      });
+
       it("allows ordinary Core verification when the pending marker is removed without changing the login method", async () => {
         const emailVerificationLinks: string[] = [];
         const { server: s, port } = await setup(coreConnectionURI, undefined, {
@@ -12943,9 +13286,11 @@ describe("rownd-nodejs plugin", () => {
 
       it("allows one concurrent duplicate verification to complete", async () => {
         const emailVerificationLinks: string[] = [];
+        const requestErrors: unknown[] = [];
         const { server: s, port } = await setup(coreConnectionURI, undefined, {
           enableEmailVerification: true,
           emailVerificationLinks,
+          requestErrors,
         });
         server = s;
         testPORT = port;
@@ -12997,8 +13342,17 @@ describe("rownd-nodejs plugin", () => {
             pendingVerificationId,
           ),
         ]);
+        for (const response of responses) {
+          expect(response.status, String(requestErrors[0] ?? "")).toBe(200);
+          expect(response.headers.get("content-type")).toMatch(/^application\/json\b/i);
+        }
+        expect(requestErrors).toEqual([]);
         const bodies = await Promise.all(
-          responses.map((response) => response.json()),
+          responses.map((response) => {
+            expect(response.status, requestErrors.map(String).join("\n")).toBe(200);
+            expect(response.headers.get("content-type")).toContain("application/json");
+            return response.json();
+          }),
         );
         expect(bodies).toEqual(
           expect.arrayContaining([
@@ -13736,7 +14090,13 @@ describe("rownd-nodejs plugin", () => {
         );
         createNewSession.mockRestore();
 
-        expect(verifyRes.status).toBe(500);
+        expect(verifyRes.status).toBe(200);
+        await expect(verifyRes.json()).resolves.toEqual({
+          status: "GENERAL_ERROR",
+          message:
+            "email change completed; sign in again with the verified email",
+        });
+        expect(verifyRes.headers.get("front-token")).toBe("remove");
         const user = await SuperTokens.getUser(thirdPartyUser.userId);
         expect(user?.loginMethods).toEqual(
           expect.arrayContaining([
@@ -13773,6 +14133,234 @@ describe("rownd-nodejs plugin", () => {
             targetEmail,
           ),
         ).resolves.toBe(true);
+      });
+
+      it("does not revoke other sessions or clear the client after losing the initiating revoke", async () => {
+        const emailVerificationLinks: string[] = [];
+        const { server: s, port } = await setup(coreConnectionURI, undefined, {
+          enableEmailVerification: true,
+          emailVerificationLinks,
+        });
+        server = s;
+        testPORT = port;
+        const initiating = await createPasswordlessSessionForUser(
+          "revoke-loser-current@example.com",
+        );
+        const updateRes = await requestEmailChange(
+          initiating.accessToken,
+          "revoke-loser-target@example.com",
+        );
+        expect(updateRes.status).toBe(200);
+        const otherSession = await Session.createNewSessionWithoutRequestResponse(
+          "public",
+          initiating.recipeUserId,
+          {},
+          {},
+          true,
+        );
+        const verificationUrl = new URL(emailVerificationLinks[0]);
+        const originalRevoke = Session.revokeSession;
+        const revoke = vi.spyOn(Session, "revokeSession").mockImplementation(
+          async (handle, context) => {
+            expect(handle).toBe(initiating.sessionHandle);
+            expect(await originalRevoke(handle, context)).toBe(true);
+            return false;
+          },
+        );
+        const revokeAll = vi.spyOn(Session, "revokeAllSessionsForUser");
+
+        const verifyRes = await verifyEmailToken(
+          verificationUrl.searchParams.get("token")!,
+          initiating.accessToken,
+          verificationUrl.searchParams.get("rowndPendingVerificationId")!,
+        );
+
+        expect(revoke).toHaveBeenCalledOnce();
+        expect(revokeAll).not.toHaveBeenCalled();
+        expect(verifyRes.status).toBe(200);
+        expect(verifyRes.headers.get("content-type")).toMatch(/^application\/json\b/);
+        await expect(verifyRes.json()).resolves.toEqual({
+          status: "GENERAL_ERROR",
+          message:
+            "email change session is no longer active; start the email change again",
+        });
+        expect(verifyRes.headers.get("front-token")).not.toBe("remove");
+        await expect(
+          Session.getSessionInformation(otherSession.getHandle()),
+        ).resolves.toBeDefined();
+      });
+
+      it.each(["PENDING", "COMMITTING"] as const)(
+        "does not unverify email or delete pending verification after losing the initiating revoke (status=%s)",
+        async (winnerStatus) => {
+          const emailVerificationLinks: string[] = [];
+          const { server: s, port } = await setup(coreConnectionURI, undefined, {
+            enableEmailVerification: true,
+            emailVerificationLinks,
+          });
+          server = s;
+          testPORT = port;
+          const initiating = await createPasswordlessSessionForUser(
+            `revoke-loser-preserve-${winnerStatus.toLowerCase()}-current@example.com`,
+          );
+          const targetEmail = `revoke-loser-preserve-${winnerStatus.toLowerCase()}-target@example.com`;
+          const updateRes = await requestEmailChange(
+            initiating.accessToken,
+            targetEmail,
+          );
+          expect(updateRes.status).toBe(200);
+          const otherSession =
+            await Session.createNewSessionWithoutRequestResponse(
+              "public",
+              initiating.recipeUserId,
+              {},
+              {},
+              true,
+            );
+          const verificationUrl = new URL(emailVerificationLinks[0]);
+          const pendingId = verificationUrl.searchParams.get(
+            "rowndPendingVerificationId",
+          )!;
+          const originalRevoke = Session.revokeSession;
+          vi.spyOn(Session, "revokeSession").mockImplementation(
+            async (handle, context) => {
+              expect(handle).toBe(initiating.sessionHandle);
+              expect(await originalRevoke(handle, context)).toBe(true);
+              if (winnerStatus === "COMMITTING") {
+                const { metadata } = await UserMetadata.getUserMetadata(
+                  initiating.userId,
+                );
+                const pending = (metadata.rownd_pending_verification as any[]).map(
+                  (entry) =>
+                    entry.id === pendingId
+                      ? {
+                        ...entry,
+                        status: "COMMITTING",
+                        targetCanonicalRecipeUserId: "winner-target-id",
+                        retiredMethods: [],
+                      }
+                      : entry,
+                );
+                await UserMetadata.updateUserMetadata(initiating.userId, {
+                  rownd_pending_verification: pending,
+                });
+              }
+              return false;
+            },
+          );
+          const revokeAll = vi.spyOn(Session, "revokeAllSessionsForUser");
+          const unverifyEmail = vi.spyOn(EmailVerification, "unverifyEmail");
+
+          const verifyRes = await verifyEmailToken(
+            verificationUrl.searchParams.get("token")!,
+            initiating.accessToken,
+            pendingId,
+          );
+
+          expect(revokeAll).not.toHaveBeenCalled();
+          expect(unverifyEmail).not.toHaveBeenCalled();
+          expect(verifyRes.status).toBe(200);
+          await expect(verifyRes.json()).resolves.toEqual({
+            status: "GENERAL_ERROR",
+            message:
+              "email change session is no longer active; start the email change again",
+          });
+          expect(verifyRes.headers.get("front-token")).not.toBe("remove");
+          await expect(
+            Session.getSessionInformation(otherSession.getHandle()),
+          ).resolves.toBeDefined();
+          const { metadata } = await UserMetadata.getUserMetadata(
+            initiating.userId,
+          );
+          expect(metadata.rownd_pending_verification).toEqual([
+            expect.objectContaining({
+              id: pendingId,
+              status: winnerStatus,
+              value: targetEmail,
+            }),
+          ]);
+        },
+      );
+
+      it("preserves a COMMITTING pending verification without unverifying when pending state changes after revoke", async () => {
+        const emailVerificationLinks: string[] = [];
+        const { server: s, port } = await setup(coreConnectionURI, undefined, {
+          enableEmailVerification: true,
+          emailVerificationLinks,
+        });
+        server = s;
+        testPORT = port;
+        const initiating = await createPasswordlessSessionForUser(
+          "pending-changed-committing-current@example.com",
+        );
+        const targetEmail = "pending-changed-committing-target@example.com";
+        const updateRes = await requestEmailChange(
+          initiating.accessToken,
+          targetEmail,
+        );
+        expect(updateRes.status).toBe(200);
+        const verificationUrl = new URL(emailVerificationLinks[0]);
+        const pendingId = verificationUrl.searchParams.get(
+          "rowndPendingVerificationId",
+        )!;
+        const originalRevokeAll = Session.revokeAllSessionsForUser;
+        let promoted = false;
+        vi.spyOn(Session, "revokeAllSessionsForUser").mockImplementation(
+          async (...args) => {
+            const result = await originalRevokeAll(...args);
+            if (!promoted) {
+              promoted = true;
+              const { metadata } = await UserMetadata.getUserMetadata(
+                initiating.userId,
+              );
+              const pending = (metadata.rownd_pending_verification as any[]).map(
+                (entry) =>
+                  entry.id === pendingId
+                    ? {
+                      ...entry,
+                      status: "COMMITTING",
+                      targetCanonicalRecipeUserId: "winner-target-id",
+                      retiredMethods: [],
+                    }
+                    : entry,
+              );
+              await UserMetadata.updateUserMetadata(initiating.userId, {
+                rownd_pending_verification: pending,
+              });
+            }
+            return result;
+          },
+        );
+        const unverifyEmail = vi.spyOn(EmailVerification, "unverifyEmail");
+        const createNewSession = vi.spyOn(Session, "createNewSession");
+
+        const verifyRes = await verifyEmailToken(
+          verificationUrl.searchParams.get("token")!,
+          initiating.accessToken,
+          pendingId,
+        );
+
+        expect(promoted).toBe(true);
+        expect(unverifyEmail).not.toHaveBeenCalled();
+        expect(createNewSession).not.toHaveBeenCalled();
+        expect(verifyRes.status).toBe(200);
+        await expect(verifyRes.json()).resolves.toEqual({
+          status: "GENERAL_ERROR",
+          message:
+            "email change cleanup incomplete; account reconciliation is required",
+        });
+        expect(verifyRes.headers.get("front-token")).toBe("remove");
+        expect(verifyRes.headers.get("st-access-token")).toBeFalsy();
+        const { metadata } = await UserMetadata.getUserMetadata(
+          initiating.userId,
+        );
+        expect(metadata.rownd_pending_verification).toEqual([
+          expect.objectContaining({
+            id: pendingId,
+            status: "COMMITTING",
+            targetCanonicalRecipeUserId: "winner-target-id",
+          }),
+        ]);
       });
 
       it("does not unverify another account when its token is submitted with a pending marker", async () => {
@@ -13991,11 +14579,13 @@ describe("rownd-nodejs plugin", () => {
       });
 
       it.each([
-        { providerId: "google", maxSessionAgeSeconds: null },
-        { providerId: "google", maxSessionAgeSeconds: 600 },
-        { providerId: "apple", maxSessionAgeSeconds: null },
-        { providerId: "apple", maxSessionAgeSeconds: 600 },
-      ])("preserves canonical email for a mapped $providerId/passwordless owner under $maxSessionAgeSeconds policy through provider relogin and Core restart", async ({ providerId, maxSessionAgeSeconds }) => {
+        { providerId: "google", maxSessionAgeSeconds: null, primaryRecipe: "thirdparty", initiatingRecipe: "passwordless" },
+        { providerId: "google", maxSessionAgeSeconds: 600, primaryRecipe: "thirdparty", initiatingRecipe: "passwordless" },
+        { providerId: "apple", maxSessionAgeSeconds: null, primaryRecipe: "thirdparty", initiatingRecipe: "passwordless" },
+        { providerId: "apple", maxSessionAgeSeconds: 600, primaryRecipe: "thirdparty", initiatingRecipe: "passwordless" },
+        { providerId: "google", maxSessionAgeSeconds: 600, primaryRecipe: "passwordless", initiatingRecipe: "passwordless" },
+        { providerId: "google", maxSessionAgeSeconds: 600, primaryRecipe: "thirdparty", initiatingRecipe: "thirdparty" },
+      ])("preserves canonical email for a mapped $providerId/passwordless owner with $primaryRecipe primary and $initiatingRecipe initiating recipe under $maxSessionAgeSeconds policy through provider relogin and Core restart", async ({ providerId, maxSessionAgeSeconds, primaryRecipe, initiatingRecipe }) => {
         const emailVerificationLinks: string[] = [];
         const passwordlessLinks: string[] = [];
         const providerUserId = randomUUID();
@@ -14020,8 +14610,8 @@ describe("rownd-nodejs plugin", () => {
           externalUserId: rowndId,
           userMetadata: { first_name: "Old name", original_rownd_user: { data: { user_id: rowndId, first_name: "Old name", email: oldEmail } } },
           loginMethods: [
-            { recipeId: "thirdparty", thirdPartyId: providerId, thirdPartyUserId: providerUserId, email: oldEmail, isVerified: true, isPrimary: true },
-            { recipeId: "passwordless", email: oldEmail, isVerified: true },
+            { recipeId: "thirdparty", thirdPartyId: providerId, thirdPartyUserId: providerUserId, email: oldEmail, isVerified: true, isPrimary: primaryRecipe === "thirdparty" },
+            { recipeId: "passwordless", email: oldEmail, isVerified: true, isPrimary: primaryRecipe === "passwordless" },
           ],
         }, { connectionURI: importCoreConnectionURI });
         const mapping = await SuperTokens.getUserIdMapping({ userId: rowndId, userIdType: "EXTERNAL" });
@@ -14032,15 +14622,32 @@ describe("rownd-nodejs plugin", () => {
         expect(imported.loginMethods).toContainEqual(expect.objectContaining({
           recipeUserId: originalProviderMethod.recipeUserId.getAsString(),
         }));
-        expect(await (await requestPasswordlessCode(oldEmail, "sign_in")).json()).toMatchObject({ status: "OK" });
-        const initialLogin = await consumePasswordlessLink(passwordlessLinks[0], "sign_in");
+        const signInWithProvider = () => fetch(`http://localhost:${testPORT}/auth/signinup`, {
+          method: "POST",
+          headers: { rid: "thirdparty", "content-type": "application/json", "fdi-version": "3.1", "st-auth-mode": "header" },
+          body: JSON.stringify({ thirdPartyId: providerId, redirectURIInfo: {
+            redirectURIOnProviderDashboard: `http://localhost/auth/callback/${providerId}`,
+            redirectURIQueryParams: { code: providerCode },
+          } }),
+        });
+        if (initiatingRecipe === "passwordless") {
+          expect(await (await requestPasswordlessCode(oldEmail, "sign_in")).json()).toMatchObject({ status: "OK" });
+        }
+        const initialLogin = initiatingRecipe === "thirdparty"
+          ? await signInWithProvider()
+          : await consumePasswordlessLink(passwordlessLinks[0], "sign_in");
+        expect(initialLogin.status).toBe(200);
         expect(await initialLogin.json()).toMatchObject({ status: "OK", createdNewRecipeUser: false, user: { id: rowndId } });
         const session = await Session.getSessionWithoutRequestResponse(initialLogin.headers.get("st-access-token")!);
         expect(session.getUserId()).toBe(rowndId);
+        if (initiatingRecipe === "thirdparty") {
+          expect(session.getRecipeUserId().getAsString()).toBe(originalProviderMethod.recipeUserId.getAsString());
+        }
         const accessToken = session.getAccessToken();
         expect(await (await requestPasswordlessCode(oldEmail, "sign_in")).json()).toMatchObject({ status: "OK" });
-        expect(passwordlessLinks).toHaveLength(2);
-        const stalePasswordlessLink = passwordlessLinks[1];
+        const initialPasswordlessLinkCount = initiatingRecipe === "thirdparty" ? 1 : 2;
+        expect(passwordlessLinks).toHaveLength(initialPasswordlessLinkCount);
+        const stalePasswordlessLink = passwordlessLinks[initialPasswordlessLinkCount - 1];
         const update = await fetch(`http://localhost:${testPORT}/auth/plugin/rownd/user`, {
           method: "PUT", headers: { ...getAuthedHeaders(accessToken), "Content-Type": "application/json" },
           body: JSON.stringify({ data: { email: newEmail }, context: { rowndExpectedUserId: rowndId, rowndExpectedTenantId: "public" } }),
@@ -14059,6 +14666,13 @@ describe("rownd-nodejs plugin", () => {
         expect(await verified.json()).toEqual({ status: "OK" });
         expect(await Session.getSessionInformation(session.getHandle())).toBeUndefined();
         const replacementToken = verified.headers.get("st-access-token")!;
+        const replacementSession = await Session.getSessionWithoutRequestResponse(replacementToken);
+        const replacementMethod = (await SuperTokens.getUser(rowndId))!.loginMethods.find(
+          (method) => method.recipeUserId.getAsString() === replacementSession.getRecipeUserId().getAsString(),
+        );
+        expect(replacementMethod).toMatchObject({ recipeId: "passwordless", email: newEmail, verified: true });
+        expect(replacementSession.getHandle()).not.toBe(session.getHandle());
+        expect(replacementSession.getUserId()).toBe(rowndId);
         const read = await fetch(`http://localhost:${testPORT}/auth/plugin/rownd/user`, { headers: getAuthedHeaders(replacementToken) });
         expect(await read.json()).toMatchObject({ data: { user_id: rowndId, email: newEmail } });
         const edit = await fetch(`http://localhost:${testPORT}/auth/plugin/rownd/user`, {
@@ -14105,14 +14719,7 @@ describe("rownd-nodejs plugin", () => {
           expect((await getUserById(rowndId)).data.email).toBe(newEmail);
         };
         const providerSignIn = async () => {
-          const response = await fetch(`http://localhost:${testPORT}/auth/signinup`, {
-            method: "POST",
-            headers: { rid: "thirdparty", "content-type": "application/json", "fdi-version": "3.1", "st-auth-mode": "header" },
-            body: JSON.stringify({ thirdPartyId: providerId, redirectURIInfo: {
-              redirectURIOnProviderDashboard: `http://localhost/auth/callback/${providerId}`,
-              redirectURIQueryParams: { code: providerCode },
-            } }),
-          });
+          const response = await signInWithProvider();
           const responseText = await response.text();
           expect(response.status, responseText).toBe(200);
           expect(JSON.parse(responseText)).toMatchObject({ status: "OK", createdNewRecipeUser: false, user: { id: rowndId } });
@@ -14123,6 +14730,13 @@ describe("rownd-nodejs plugin", () => {
         };
 
         await assertCanonicalProfile(replacementToken);
+        const replacementRefreshToken = verified.headers.get("st-refresh-token");
+        expect(replacementRefreshToken).toBeTruthy();
+        const refreshedSession = await Session.refreshSessionWithoutRequestResponse(replacementRefreshToken!, true);
+        expect(refreshedSession.getHandle()).toBe(replacementSession.getHandle());
+        expect(refreshedSession.getRecipeUserId().getAsString()).toBe(replacementSession.getRecipeUserId().getAsString());
+        expect(await Session.getSessionInformation(refreshedSession.getHandle())).toBeDefined();
+        await assertCanonicalProfile(refreshedSession.getAccessToken());
         const staleLogin = await consumePasswordlessLink(stalePasswordlessLink, "sign_in");
         expect(await staleLogin.json()).toEqual({ status: "RESTART_FLOW_ERROR" });
         expect(staleLogin.headers.get("st-access-token")).toBeNull();
@@ -14149,15 +14763,15 @@ describe("rownd-nodejs plugin", () => {
         server = restarted.server;
         testPORT = restarted.port;
         const restartedToken = await providerSignIn();
-        expect(exchangeAuthCodeForOAuthTokens).toHaveBeenCalledTimes(2);
+        expect(exchangeAuthCodeForOAuthTokens).toHaveBeenCalledTimes(initiatingRecipe === "thirdparty" ? 3 : 2);
         expect(exchangeAuthCodeForOAuthTokens).toHaveBeenLastCalledWith(expect.objectContaining({
           redirectURIInfo: expect.objectContaining({ redirectURIQueryParams: { code: providerCode } }),
         }));
         await signOut(restartedToken);
         await assertOldPasswordlessDenied();
         expect(await (await requestPasswordlessCode(newEmail, "sign_in")).json()).toMatchObject({ status: "OK" });
-        expect(passwordlessLinks).toHaveLength(3);
-        const passwordlessLogin = await consumePasswordlessLink(passwordlessLinks[2], "sign_in");
+        expect(passwordlessLinks).toHaveLength(initialPasswordlessLinkCount + 1);
+        const passwordlessLogin = await consumePasswordlessLink(passwordlessLinks[initialPasswordlessLinkCount], "sign_in");
         expect(await passwordlessLogin.json()).toMatchObject({ status: "OK", createdNewRecipeUser: false, user: { id: rowndId } });
         await assertCanonicalProfile(passwordlessLogin.headers.get("st-access-token")!);
       }, 60000);
@@ -16005,3 +16619,4 @@ describe("linked user metadata", () => {
     expect(result.rowndMetadataSourceUserId).toBe("primary");
   });
 });
+import { CollectingResponse } from "supertokens-node/framework/custom";

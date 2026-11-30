@@ -4,51 +4,48 @@ This plugin facilitates the migration of users and sessions from Rownd to SuperT
 
 ## Connected sign-in methods (opt-in)
 
-Deploy the supporting plugin to **every backend instance before enabling**
-`connectedSignInMethods: { enabled: true }`. The default is disabled. A mixed-version
-fleet is unsafe: older instances do not enforce persisted disconnect policy.
-`resolveConfig` can override this setting per tenant. Disabling management later
-hides the capability and makes its endpoints return 404; **existing disconnect
-policy remains enforced**, independently of this setting or app variant.
+### Rollout and rollback
 
-**After any disconnect policy is recorded, rollback or downgrade to a plugin
-without durable-policy support is unsafe.** Old code ignores these checkpoints
-and may restore legacy identities. Do not mix supporting and older instances after
-activation. The safe operational rollback is to disable management on a supporting
-plugin while leaving its enforcement active—not to roll back the binary. Full-fleet
-support is an operator prerequisite: new code cannot enforce a version floor in an
-old binary.
+The current npm release is `2.1.0`. The pending minor changeset releases this
+feature in `2.2.0`.
 
-Capability disappearance or a management endpoint returning 404 only hides the
-Hub UI. It does not attest to an older backend's enforcement or protect the user's
-disconnected identities from restoration.
+1. Deploy the feature release to **every backend instance** with management disabled (the default).
+2. Deploy the compatible Hub. It uses the capability below and does not call endpoints on older plugins.
+3. Enable `connectedSignInMethods: { enabled: true }`, optionally per tenant through `resolveConfig`.
 
-When enabled and the Session, UserMetadata, Passwordless, AccountLinking and
-Multitenancy recipes are initialized, `GET /plugin/rownd/app-config` adds this
-top-level field. The same readiness check gates both management endpoints:
+After the first disconnect, **do not roll back to a binary that ignores owner
+policy or the disconnected-identity index**. Old instances can recreate and
+auto-link the removed recipe. To roll back the UI, set the flag to `false` on
+the supporting fleet. This removes the capability and returns 404 on the
+management routes; enforcement remains on. Binary rollback after a disconnect is
+unsupported. There is no enforcement-only backport. If a binary rollback is
+unavoidable, keep affected authentication traffic paused until a build that
+enforces both records is deployed. Use `rownd_disconnect_completed`
+and `rownd_disconnect_step_failed` (tenant, provider, hashed owner ID) to scope an
+incident: Core UserMetadata cannot enumerate all affected owners. Do not clear
+policy or index records during rollback.
+
+### API and enforcement
+
+When enabled and Session, UserMetadata, Passwordless, AccountLinking and
+Multitenancy are initialized, `GET /plugin/rownd/app-config` adds:
 
 ```json
 {"plugin_capabilities":{"connected_sign_in_methods":{"version":1}}}
 ```
 
-This is implementation-owned metadata, not `app.capabilities`. Older Hubs ignore
-it; newer Hubs must not call management endpoints when it is absent or unsupported.
-
-Authenticated endpoints (relative to `apiBasePath`):
+Authenticated, database-backed endpoints (relative to `apiBasePath`):
 
 - `GET /plugin/rownd/user/sign-in-methods`: returns `status`, `user_id`, `tenant_id`,
-  `methods` and `reauthentication`. Each method has opaque `id`, `kind`
-  (`email`, `phone`, `sso`), optional `provider`/`identifier`, `verified`,
-  `can_disconnect`, and optional `disconnect_block_reason`.
+  `methods` and `reauthentication` (`{ method: "email", identifier }` or `null`).
+  Methods have opaque `id`, `kind` (`email`, `phone`, `sso`), optional
+  `provider`/`identifier`, `verified`, `can_disconnect`, and optional
+  `disconnect_block_reason`. An email+phone Passwordless recipe yields two
+  rows with distinct IDs. Recovery rows have `pending_disconnect: true`.
 - `POST /plugin/rownd/user/sign-in-methods/disconnect`: accepts `method_id`,
-  `expected_user_id` and `expected_tenant_id`. Preconditions never select the
-  authenticated account. Success is `{"status":"OK","signed_out":true}` only
-  after credential removal and revocation of **all account sessions across tenants**.
-
-V1 removes only real single-tenant SSO identities. Email and phone cannot be
-disconnected; guest/instant identities are not listed as usable factors. A retained,
-verified canonical passwordless email must be enabled. Pending email changes,
-ambiguous canonical methods and multi-tenant SSO identities block removal.
+  `expected_user_id` and `expected_tenant_id`. The IDs are preconditions, not
+  account selectors. Success is `{"status":"OK","signed_out":true}` after
+  recipe removal and revocation of **all account sessions across tenants**.
 
 The list also includes `phone_enrollment: { version: 1 }` when the signed-in
 email account can add a phone in this tenant and app variant. This requires
@@ -66,77 +63,148 @@ for SMS codes. The Hub only offers it in its web account chooser.
   Already-associated numbers cannot be enrolled. Editing profile contact data
   neither proves a number nor changes the phone sign-in credential.
 
-Disconnect requires a server-side session-data receipt created by successful
-canonical-email passwordless code consumption within 600 seconds. The current
-session recipe must match that actual consumed method. Recent session creation,
-migration, refresh, historical profile verification and SSO authentication cannot
-create this proof. Older sessions, and code consumption that retains an existing
-SSO-bound session, require explicit sign-out followed by canonical-email sign-in.
-The response's `reauthentication` is `{ "method": "email", "identifier": "..." }`
-when a retained email is available, otherwise `null` on list responses.
-The initiating receipt and live database session are checked again immediately
-before durable intent is committed. After intentional account-session revocation,
-the validated receipt's original freshness and expiry still bound credential cleanup.
-SSO authentication separately rechecks the actual consumed provider identity after
-SDK post-authentication; credential response writes remain buffered until those
-checks finish, including when the SDK reuses a retained-email session.
+Only single-tenant SSO identities with an enabled, verified canonical Passwordless
+email can be removed. Email and phone cannot be disconnected. Pending email changes and ambiguous canonical methods block
+removal. The server requires a receipt from canonical-email code consumption less
+than 10 minutes ago, bound to the initiating session. Otherwise, eligible rows
+show `SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED`; sign out and sign in with the
+retained email. When fresh, the list returns `reauthentication_valid_until` (epoch
+milliseconds) and `reauthentication_valid_for_ms` (remaining milliseconds at
+response time). Use the latter for a client timer so device clock skew does not
+block disconnect. The server still validates proof at POST time.
+Refresh, SSO, migration and consumption that retains an SSO-bound session do not
+create this receipt.
 
-Errors are `{status:"ERROR",code,error_code,message,reauthentication?}`. A missing
-or disabled feature returns 404. `SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED` returns
-403. Missing/foreign methods and account/tenant changes return 409, never a
-method-specific 404. Other 409 reasons include `SIGN_IN_METHOD_READ_ONLY`,
-`SIGN_IN_METHOD_MULTIPLE_TENANTS`, `SIGN_IN_METHOD_EMAIL_CHANGE_PENDING`,
-`SIGN_IN_METHOD_RETAINED_EMAIL_REQUIRED` and `SIGN_IN_METHOD_OPERATION_INCOMPLETE`.
+Management errors include `{ status: "ERROR", code, error_code, message, reauthentication? }`:
+404 for unavailable management, 403 for missing proof, and 409 for ownership,
+eligibility, policy or incomplete cleanup. A disconnected subject signing in
+with SSO in its original tenant, including a signed-in user trying to add it,
+gets HTTP 200 with exactly
+`{ status: "SIGN_IN_UP_NOT_ALLOWED", reason: "SIGN_IN_METHOD_DISCONNECTED" }`.
+A sign-in racing the removal can leave a standalone recipe user, but the
+denied attempt does not issue a session. See the cleanup procedure below.
 
-Intent is permanent and recorded by provider plus subject before destructive
-writes. Failures never roll it back. After fresh email sign-in, retry the same
-method ID and expected owner/tenant to finish interrupted cleanup, even when the
-recipe was already deleted. Unfinished cleanup appears as a retryable SSO row
-after canonical-email reauthentication. A durable completion marker removes that
-recovery row only after removal, account-session revocation and final checks;
-it never removes suppression. Completed absent methods return
-`SIGN_IN_METHOD_ALREADY_DISCONNECTED` (409) without signing out new sessions.
-Completion is monotonic. If Core later shows a live credential for a completed
-identity, it remains suppressed and blocked from a new V1 cleanup operation;
-an operator must investigate that unsupported restoration.
-Explicit reconnection is not supported. V1 blocks
-legacy Rownd session migration and administrative reconciliation for owners with
-disconnect policy; use native retained-email authentication instead.
+The plugin stores intent and the per-tenant identity index before destructive work.
+Neither is rolled back. After interrupted cleanup, sign in with the retained email
+and retry the pending row. This also rebuilds the index if Core committed intent
+but the index write failed. Completion hides the row but does not lift suppression.
+The primary ID, Rownd mapping, canonical email, profile, tenant roles and backend
+TOTP are preserved. **A disconnect is permanent for that identity on the account.**
+The user cannot re-add it, and support cannot undo it on a live account. Once the
+whole account is deleted, the identity can sign up again as a new account.
+Accounts with disconnect policy cannot be re-imported from Rownd or reconciled
+in ways that restore disconnected SSO providers. Already-migrated accounts can
+still migrate valid, non-expired Rownd JWT sessions via `/plugin/rownd/migrate`
+or `/plugin/migrate-session` onto a surviving, non-disconnected login method
+without restoring any disconnected provider; incomplete or corrupted policy
+states return HTTP 400 with `status: "ERROR"` and a policy `error_code`.
 
-Primary ID, external Rownd mapping, canonical email and app-scoped profile metadata
-are preserved. Secondary recipes are disassociated before recipe-only deletion.
-For the primary anchor, recipe-only deletion avoids disassociation's deletion of
-the surviving account's tenant roles and TOTP; the canonical passwordless method
-is checked immediately before and after removal.
-Session revocation is enforced by the plugin's database-backed checks. Applications
-that independently accept stateless JWTs may continue accepting issued tokens until
-expiry; there is no promise of immediate JWT invalidation outside those checks.
+Custom session issuance must use a **live recipe user ID**. When a disconnected
+SSO recipe was the primary anchor, the account's internal primary ID and mapped
+Rownd ID still identify the account but not a live credential. Passing that
+anchor to session creation returns `UNAUTHORISED` with message
+`SIGN_IN_METHOD_DISCONNECTED` (warn level). Use the retained Passwordless
+recipe's ID; the plugin does not silently change which factor a session represents.
 
-Release gate: execute the MFA/TOTP-free real-Core security and recovery suite in
-`connected-sign-in-methods.integration.test.ts`. Rownd SDKs do not support MFA;
-`connected-sign-in-methods-security-preservation.integration.test.ts` is optional
-backend TOTP-preservation coverage, not a supported-Rownd release prerequisite.
-Use `CONNECTED_METHODS_TEST_CORE_STORAGE=memory` for genuine Core in-memory tests;
-the fixture verifies Account Linking through `/ee/featureflag` without license
-activation. Postgres remains the default and requires valid license activation;
-in-memory results do not establish Postgres behavior. An already-running disposable
-fixture may be selected with `CONNECTED_METHODS_TEST_CORE_URI`, restricted to an
-HTTP loopback origin.
+Enforcement stays on at sign-in, session issuance, linking and tenant association
+regardless of the management flag. `getSession` and refresh do not read policy;
+disconnect revokes Core sessions before and after removing the recipe. A
+previously issued access token can still pass stateless verification until expiry.
+For sensitive endpoints, use `checkDatabase: true` to check Core revocation.
+The issuance/publication checks and session revocation aren't one transaction.
+The buffered Passwordless and ThirdParty HTTP APIs recheck policy after issuing
+a session and before returning its credentials. If that check misses a later
+disconnect, the session already exists for disconnect's revocation to find.
+Other `createNewSession` calls (including app code, guest issuance and
+`/migrate`) check policy before creating the session, not after. If one creates
+a session after a concurrent disconnect's final revocation, the session can
+continue to refresh until explicitly revoked or expired. Serialize custom
+issuance with disconnect where that race is unacceptable.
+If disconnect fails after persisting intent but before finishing revocation, an
+already-issued session may still refresh until cleanup is retried. Don't restore
+or move credentials directly in Core: those changes bypass the plugin's checks.
 
-The whole returning one-method SSO flow is budgeted at 64
-public SDK read calls and 32 Core GET attempts, with management both enabled and
-disabled and no mocked policy scans. These are invocation budgets, not wire-level
-request counts. A budget failure is a release blocker; do not bypass policy scans
-or raise the budget to hide repeated reads. Compilation alone does not validate
-either the runtime security invariants or this performance gate.
-Session policy checks remain active on every `getSession` call, including
-stateless (`checkDatabase: false`) calls and management opt-out. This also protects
-optional credential enrollment and application callbacks; it is not a UI-only
-check. Validated-empty policy scans avoid repeated ownership validation, but
-helper-only fake-SDK read counts are not Core or latency benchmarks. Measure the
-complete authentication and ordinary session-request Core reads and latency,
-including claims and SDK work, before release. Residual whole-request overhead
-remains a release gate; do not skip stateless policy checks to hide it.
+Ordinary sign-in uses the existing owner metadata read. Real-provider SSO adds
+one identity-index read on return and a second after a new recipe is created.
+Automatic linking also checks the candidate's metadata for policy left behind
+by a previous unlink.
+When management is enabled, a fresh retained-email session stores proof in
+its creation write. Reusing a session doesn't renew proof; sign out and sign in
+with the retained email to obtain a fresh receipt.
+
+New disconnects publish intent and completion on the SDK-visible `user.id` row
+and, when mapped, the literal internal owner row for compatibility and migration.
+Records remain bound to the immutable internal owner. Compatibility and
+dual-write recognize either copy and reject conflicting copies. Canonical
+sign-in reads only `user.id` on the no-policy path. Dual-write canonical
+republishing carries policy separately from public presentation; the index
+stays on its `rownd_dsi:<hash>` row.
+
+**Required before enabling canonical mode if earlier internal-only disconnect
+records exist.** This also applies when upgrading a test deployment already in
+canonical mode. Pause auth/policy writers, and include policy backfill in the
+offline publication pass for every owner. Use the offline publisher's owner
+inventory or the internal IDs from the rollout (Core cannot enumerate metadata).
+For each affected owner, call
+`publishSignInMethodPolicy({ userId, dryRun: true })`, review the keys and SDK ID,
+then apply with `dryRun: false`. Run the dry run again: no keys should remain.
+This helper copies only policy, not profile metadata, and refuses conflicting
+copies. Compatibility/dual-write can run without backfill; don't switch to
+canonical until every legacy mapped record is accounted for.
+An unindexed internal-only record is invisible to canonical sign-in until this
+step completes.
+
+SDK `linkAccounts` does extra policy reads because it receives IDs without the
+SDK's sign-in snapshots. It refuses to move a policy-bearing recipe even if an
+earlier `unlinkAccount` made it a standalone Passwordless user. Unlinking a
+recipe is not a supported way to move or clear disconnect policy.
+
+### Support procedure
+
+1. For an incomplete disconnect, have the user sign in with the retained email and
+   finish the pending row. If it fails again, correlate the logged failure step
+   and code with the SHA-256 hash of the internal owner ID.
+2. For `DISCONNECT_OWNER_CHANGED` or `DISCONNECT_POLICY_INVALID`, run
+   `inspectSignInMethodPolicy({ userId, tenantId })` **server-side**. It reports
+   intents, completions, invalid records, fences, unknown versions, dual ID
+   mappings, and linked/pinned owners. Treat the output as sensitive.
+3. Resolve ownership conflicts before clearing a fence. Pause concurrent policy
+   writers (Core metadata does not support compare-and-swap), preview
+   `repairSignInMethodPolicy({ userId, remove: ["fences", "invalid"], dryRun: true })`,
+   review the exact keys, and repeat with `dryRun: false`. Re-inspect before
+   resuming traffic. For a live account, repair does not change the graph, index,
+   valid intents or completions, or records of unknown versions. It cannot undo a
+   disconnect. Escalate ambiguous ownership, orphaned completions, unknown formats,
+   and live completed identities.
+4. If a racing SSO sign-in left a standalone recipe, pause affected writes and
+   match the `recipeUserId` or identity hash from `inspectSignInMethodPolicy`
+   against trusted Core records. In Core, verify the result is a single, unlinked recipe with no active
+   sessions. Check the application for associated customer data. Delete only
+   the verified orphan recipe, not the mapped
+   owner or its policy/index. Escalate if ownership or provenance is unclear.
+5. The plugin's `DELETE /plugin/rownd/user` and full-account SDK `deleteUser`
+   erase the owner's index entries and leftover metadata. Recipe-only deletion
+   used to disconnect a method does not erase policy. Core-direct deletions
+   bypass cleanup; sign-in treats entries as lapsed only after a fresh owner
+   absence check succeeds. Mapping conflicts and lookup errors fail closed.
+   For erasure after Core-direct deletion or a failed cleanup, use the **original
+   internal owner ID**: preview `repairSignInMethodPolicy({ userId, remove:
+   ["deleted-owner"], dryRun: true })`, review the metadata keys and index IDs,
+   then apply with `dryRun: false`. This removes leftover literal owner metadata
+   and only the index entries belonging to that deleted owner. If the metadata
+   was already removed, pass the `indexId` (`rownd_dsi:<hash>`) from prior
+   inspection to both calls. Pause writers while running repair, and record the
+   IDs before Core-direct deletion: Core has no metadata enumeration. New
+   disconnect policy stores hashes, not raw provider subjects.
+
+Policy denials from SDK linking and association calls are also SuperTokens
+`BAD_INPUT_ERROR`s. Use the SuperTokens error handler for app-defined routes, or
+catch the exported `DisconnectedSignInMethodError` and map its `code` to a 4xx.
+
+Owner keys begin `rownd_disconnected_sign_in_identity_`; `completion_` and
+`owner_transition_conflict_` mark completions and fences. The identity index is
+stored separately on `rownd_dsi:<hash>` rows. For tests, see the real-Core
+integration suites and `session-policy-cost.integration.test.ts`.
 
 ## Installation
 
@@ -240,7 +308,7 @@ refresh the resulting session using the SuperTokens refresh token and session SD
 Use `resolveConfig` when Rownd app configuration differs by SuperTokens tenant.
 The resolver runs once per logical operation. `tenantId` and `request` are
 optional because SDK function calls do not always originate from an HTTP route;
-`userContext` is always provided. It may return `clientDomains`,
+`userContext` is always provided. It may return `clientDomains`, `compactMagicLinks`,
 `crossDeviceConfirmationBypass`, `schema`, `appConfig`, `subBrands`, or
 `emailChange`.
 
@@ -259,7 +327,7 @@ RowndMigrationPlugin.init({
 ```
 
 `rowndAppKey`, `rowndAppSecret`, `rowndAppId`, `rowndJwtAudience`, `jwksUrl`,
-`disableRowndUserMigration`, debug logging,
+`disableRowndUserMigration`, `metadataMode`, debug logging,
 and telemetry remain startup-static. Resolver failures and malformed results
 fail the operation instead of falling back to another tenant. The plugin keeps
 the resolved snapshot tenant-bound and does not place static credentials in the
@@ -273,6 +341,147 @@ operation. Omitted fields fall back to the corresponding top-level static
 value; objects are not deep-merged with that static value. Setting
 `disableRowndUserMigration` in resolver output is unsupported: when it is true
 at startup, migration routes and credentials remain disabled for every tenant.
+
+### Canonical metadata mode
+
+`metadataMode` is startup-static and defaults to `"compatibility"`, which keeps
+the existing mapping discovery and alias merging. Opt in to `"canonical"` only
+after the deployment's complete presentation metadata has been reconciled at the
+**current SDK-visible `user.id`**, including mapped users.
+
+Rownd user and session migration may remain enabled in canonical mode. After
+`/plugin/rownd/migrate` or `/plugin/migrate-session` with Rownd credentials
+modifies an owner, or after `reconcileUser` changes an owner, the plugin
+republishes that owner's presentation to its SDK-visible `user.id` before
+releasing session credentials. In canonical mode, republishing is fail-closed:
+a refusal or write error revokes the newly created session and fails the
+migration instead of leaving the canonical record stale. Already-published
+completed owners skip republish on repeat migration and preserve any
+post-migration canonical profile edits. Credential-free session exchange
+(without `rowndAppSecret`) works without metadata writes.
+
+Canonical presentation reads use that literal address without mapping discovery
+or alias merging. Empty records/absent fields stay empty/absent; errors propagate
+instead of triggering legacy discovery. The mode applies to the whole initialized
+deployment, not to users selected from metadata or a `resolveConfig` result.
+
+In canonical mode only, the plugin reserves two kinds of top-level metadata
+keys:
+
+- `rownd_profile_authority:<field>` markers, written with each profile
+  edit/deletion so independent edits do not replace a shared authority list.
+- `rownd_app_variants`, which stores app variant membership per scope (`public`
+  or a tenant ID) separately from `original_rownd_user`. A scope entry, even an
+  empty list, replaces the original variants for that scope.
+
+Profile, field and metadata updates that use these keys or other internal
+plugin fields (such as `original_rownd_user`) are rejected in canonical mode,
+even if the schema marks them writable. In compatibility mode they remain ordinary public keys.
+
+SuperTokens automatic account linking remains active in canonical mode through
+the plugin's `shouldDoAutomaticAccountLinking` and `accountlinking.functions.linkAccounts`
+overrides. When a newly linked donor recipe user carries presentation metadata,
+the `linkAccounts` override consolidates missing presentation fields (and app
+variants) onto the primary owner's SDK-visible `user.id` without overwriting
+primary authoritative edits or reading user-ID mappings. Brand-new recipe users
+with empty metadata add zero metadata writes, and returning sign-ins keep the
+zero-mapping hot path.
+
+Session verification, tenant/auth-origin checks and operational checkpoint
+handling are unchanged. Before reverting to compatibility, resynchronize legacy
+records if canonical writes have made them stale, including folding authority
+markers into `rownd_profile_authoritative_fields` and `rownd_app_variants` into
+`original_rownd_user` attributes.
+
+### Moving to canonical mode with dual-write
+
+`metadataMode: "dual-write"` is a transition mode. Reads are exactly the
+compatibility reads. Every plugin write that can change the compatibility
+presentation is also applied to the SDK-visible `user.id` record when that
+record differs from the one written. That covers profile, field and metadata
+PUTs, app-variant recording on sign-in and guest login, and email change,
+verification and pending-email writes. When the compatibility write targets
+the SDK record, no second PUT is needed for those keys. An unmapped owner can
+still need a mirror PUT when its Rownd app variants are written to a linked
+recipe record. Mapped owners can need a mirror PUT even when only the profile
+authority list is stale.
+
+The mirrored record uses the same shape as the offline publication: profile
+values, `rownd_profile_authoritative_fields`, email selectors and the
+presentation parts of `original_rownd_user` (`data`, `state`, `auth_level`,
+`verified_data`, `groups`, `attributes`). App variants stay in
+`original_rownd_user.attributes`. Pending verification, migration state and the
+canonical-only `rownd_profile_authority:*` / `rownd_app_variants` keys are never
+mirrored. Successful, non-concurrent plugin writes keep published presentations
+in sync.
+
+Rownd user and session migration can stay enabled in dual-write. Migration,
+repair and consolidation write many records that are not mirrored one by one.
+Instead, after each `/plugin/rownd/migrate` or `/plugin/migrate-session` request
+that uses Rownd API credentials, and after each `reconcileUser` call that may
+have changed the owner, the plugin republishes that owner. It re-reads the
+owner's compatibility view and computes its canonical presentation. Then it
+writes the smallest patch that makes the SDK-visible record present the same
+profile, claims and email selection. This happens whether the request succeeded
+or failed after writing. Stale presentation keys are deleted. Operational and
+migration state, pending verification, and the canonical-only
+`rownd_profile_authority:*` / `rownd_app_variants` keys are never written.
+Credential-free session exchange (no `rowndAppSecret`) writes no metadata and
+does not republish. For a converged mapped owner with one login method, the
+republish costs five extra Core reads and no write.
+
+The republish applies the same admission rules as the offline publication. It
+skips any owner the offline copy would refuse, and logs a warning naming only
+the reason. Refused states include retirement-dependent consolidation (retired
+aliases, superseded or orphan-mapping markers), unfinished migration
+checkpoints, pending verification, conflicting migration targets, ambiguous
+originals or email selection, reserved-key collisions, and top-level nulls that
+Core cannot store. A skipped or failed republish never fails the migration:
+its Core changes are already committed, and dual-write reads stay on the
+compatibility view. The next migration request for that owner retries the
+republish. Sign-in and email-change writes that later clear a refused state,
+such as pending verification, do not trigger a republish. Owners that were skipped, failed or migrated before dual-write must
+be handled in the final verify and republish step. The runtime republish does
+not prove the full ownership graph the offline copy checks, so that step stays
+mandatory.
+
+Dual-write also rejects profile, field and meta writes to internal or
+canonical-reserved fields, and rejects null values for identity keys such as
+`google_id`. Otherwise compatibility could fall back to a linked value after
+deletion while canonical could not. Account linking consolidates donor metadata
+on `linkAccounts` in both dual-write and canonical modes.
+
+Recommended procedure:
+
+1. Deploy with `metadataMode: "dual-write"`. Migration may stay enabled.
+2. Publish every owner: write the canonical presentation of its compatibility
+   view (`getCanonicalPresentationMetadata`) to its SDK-visible `user.id`. Remove
+   presentation keys that are absent from that projection. Separately publish
+   any legacy internal-only disconnect policy as described above; it is not a
+   presentation key.
+3. Pause and drain writers, including migration. Verify every owner's compatibility and canonical
+   presentations match (profile per tenant, configured session claims, OAuth
+   claims and email selection). Republish any owner that differs.
+4. Switch to `metadataMode: "canonical"` (migration may remain enabled or be disabled via `disableRowndUserMigration: true`).
+
+There is no compare-and-set. Concurrent writes can leave the SDK record stale,
+even if a value flips back to its previous value: a mirror can skip a key
+based on a pre-write read while another writer is changing it. A later write
+can repair drift, including a stale authority list. Run the final verify and
+republish step after draining writers, immediately before switching to canonical.
+
+If a mirror fails after a compatibility write, the request fails, but the
+compatibility write remains committed. Sign-in retries app-variant mirroring
+only when an app-variant ID is configured for that sign-in, even if the variant
+is already recorded. A replay-only failure is logged without failing sign-in.
+Otherwise a failed mirror is repaired only by a later write to the same keys
+or by step 3. Writes outside the plugin and account-linking changes are not mirrored;
+republish affected owners before switching.
+
+You can roll back from dual-write to compatibility at any time. Mirrored
+records hold only values that the compatibility view already presents. After
+switching to canonical, rolling back requires the resynchronization described
+above.
 
 ### Email Changes
 
@@ -398,6 +607,23 @@ methods cannot. Phone-only Passwordless methods are supported, and adding an
 email preserves the phone method. Verification must use the same active session
 that started the change. Completion revokes every account session and returns a
 replacement for that initiating session.
+
+If completion fails after those sessions are revoked but before replaced-email
+cleanup starts, the plugin rolls back the new credential and returns
+`GENERAL_ERROR` together with a new session for the original sign-in method, so
+the client stays signed in without the email change. It does this only when the
+original method still belongs to the same user and tenant and passwordless
+sign-in would still accept it. If rollback fails or cleanup has already started,
+the response clears the client's session instead, and the user must sign in
+again. If the change commits but the replacement session cannot be created, the
+response is `GENERAL_ERROR` with the client's session cleared; sign in with the
+verified new email.
+
+Replacement and restored sessions are new sessions created with empty access
+token payloads and session data, like any sign-in. Claims are rebuilt by your
+session overrides and claim validators rather than copied from the revoked
+session, so custom payload values set after sign-in are lost, and apps using
+multi-factor authentication will prompt for the second factor again.
 
 Completion creates and links the verified target method, then publishes it as
 canonical together with a `COMMITTING` cleanup plan. Once replaced-email cleanup
@@ -526,6 +752,28 @@ RowndMigrationPlugin.init({
 });
 ```
 
+### Compact Magic Links
+
+Set `compactMagicLinks: true` to shorten passwordless email and SMS magic
+links, including links from `createMagicLinkWithConfirmationBypass`. Compact
+links omit `appKey`, `apiDomain`, and `apiBasePath` and use shorter names for
+optional parameters. Email verification links are unchanged. The flag defaults
+to `false` and can be overridden per tenant with `resolveConfig`.
+
+Deploy a Hub version that supports compact links first, populate its host
+registry, then enable the flag per customer.
+
+- Web `clientDomains` targets must run the Rownd SDK (which supplies the app key
+  and API configuration) or be registered Hub hosts. The SuperTokens website
+  domain must also meet this requirement if it can receive links as a fallback.
+- Every native app must set `Rownd.config.baseUrl` to a dedicated customer Hub
+  host (`<customer>.rownd-hub.supertokens.com`) registered in the Hub's host
+  registry. The shared default `https://rownd-hub.supertokens.com` is unsupported:
+  native SDKs reload the link's query and hash on `baseUrl` without injecting
+  bootstrap config. Set `clientDomains.mobile` to that same host, since app
+  links only open the app from hosts serving the customer's `.well-known`
+  association files.
+
 ### Same-device Passwordless Hub Policy
 
 ```typescript
@@ -629,6 +877,22 @@ Unauthenticated migration and guest routes accept an optional `tenantId` query p
 - **Non-public tenant**: `POST /auth/plugin/rownd/guest?tenantId=tenant-a`
 - **Description**: Creates a guest or instant user and session in the requested tenant.
 
+### User profile reads
+
+`GET {apiBasePath}/plugin/rownd/user` returns a session-free profile by default:
+`meta.last_sign_in`, `meta.last_active`, and `meta.last_sign_in_method` are `null`.
+Only `?include_activity=true` opts into active-session enrichment, adding one
+session-list call plus one detail call per session. Missing, false, or unknown
+values (including the former `profile=lightweight-v1` selector) stay session-free.
+Ordinary internal reads and mutation-returned profiles use this same default.
+This changes activity values for existing clients and can change automation
+equality/EXISTS conditions. The metadata update API ignores writes to these three
+derived activity keys, protecting stored values from wholesale profile echo.
+Database-backed authentication and revocation checks remain required.
+
+See [Profile reads](./PROFILE_READS.md) for the current working-tree contract,
+SDK-boundary counter scope, deferred prerequisites, and rollout requirements.
+
 ## Debug Logging
 
 Set `enableDebugLogs: true` in the plugin config to enable debug logging.
@@ -638,6 +902,11 @@ Set `enableDebugLogs: true` in the plugin config to enable debug logging.
 Telemetry is optional. If `telemetry` is omitted from the plugin config, no telemetry is emitted.
 
 The plugin emits exactly one telemetry event per `/migrate` call result.
+
+The in-progress profile-read implementation also emits assembly events through
+the configured telemetry client. Their fields and measurement boundaries are
+documented in [Profile read instrumentation](./PROFILE_READS.md#instrumentation-and-interpretation).
+The event shape below describes migration events.
 
 ### Event shape
 

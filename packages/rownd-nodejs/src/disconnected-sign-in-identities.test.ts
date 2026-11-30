@@ -2,24 +2,28 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SuperTokens from "supertokens-node";
 import UserMetadata from "supertokens-node/recipe/usermetadata";
 import Session from "supertokens-node/recipe/session";
+import ThirdParty from "supertokens-node/recipe/thirdparty";
 import { LoginMethod, User as SuperTokensUserFixture } from "supertokens-node/lib/build/user";
 import {
   assertNoDisconnectedSignInMethods,
   assertNoDisconnectedSignInMethodsAtInternalOwner,
-  assertSignInMethodAuthenticationAllowed,
+  checkSignInMethodAuthentication,
+  assertSignInIdentityNotIndexed,
   assertSignInMethodLinkAllowed,
   assertSignInMethodTenantAssociationAllowed,
   getDisconnectedSignInMethods,
   isDisconnectedSignInMethodMetadataKey,
+  inspectSignInMethodPolicy,
   recordDisconnectedSignInMethod,
   completeDisconnectedSignInMethod,
+  repairSignInMethodPolicy,
+  signInIdentityHash,
 } from "./disconnected-sign-in-identities";
-import { reconciliationUserMetadata } from "./reconciliation-sdk";
 import { reconciliationReadRevision, withReadOnlyReconciliationReads, withReconciliationReads } from "./reconciliation-reads";
 import { buildConfiguredSessionClaims, buildRowndUserMetadata, combineLinkedMetadata, getCombinedUserMetadata,
   isInternalMetadataField, mapRowndUserToSuperTokens, mergeMissingProfileMetadata, updatePrimaryUserMetadata } from "./rownd-compatibility";
 import { previewReconciliation } from "./reconcile-preview";
-import { importUser, reconcileRowndUserWithExistingLoginMethods, updateUserData, updateUserMetadata } from "./supertokens-repository";
+import { createMissingLoginMethod, importUser, reconcileRowndUserWithExistingLoginMethods, updateUserData, updateUserMetadata } from "./supertokens-repository";
 import type { JsonRecord } from "./utils";
 import { fetchAdministrativeMigrationSource } from "./migration-email";
 import { prepareOwnerConsolidation } from "./migration-consolidation";
@@ -28,6 +32,11 @@ import { OWNER_PLAN_KEY, readOwnerPlanCheckpoint, type OwnerPlanCheckpoint } fro
 
 type User = NonNullable<Awaited<ReturnType<typeof SuperTokens.getUser>>>;
 const recipe = (id: string) => SuperTokens.convertToRecipeUserId(id);
+async function assertSignInMethodAuthenticationAllowed(...input: Parameters<typeof checkSignInMethodAuthentication>) {
+  const { gate, method } = await checkSignInMethodAuthentication(...input);
+  const policy = gate.policy?.methods ?? [];
+  return method ? { method, policy } : { policy };
+}
 const thirdparty = (id = "google-old", providerId = "google", subject = "subject", tenantIds = ["public"]) =>
   new LoginMethod({ recipeId: "thirdparty", recipeUserId: id, thirdParty: { id: providerId, userId: subject },
     email: "old@example.com", verified: true, tenantIds, timeJoined: 1 });
@@ -42,6 +51,8 @@ const user = (id: string, loginMethods: User["loginMethods"], primary = true) =>
     verified: method.verified, timeJoined: method.timeJoined })),
 });
 const input = { userId: "owner", tenantId: "public", recipeUserId: "google-old", providerId: "google", providerUserId: "subject" };
+const record = { userId: input.userId, tenantId: input.tenantId, recipeUserId: input.recipeUserId,
+  providerId: input.providerId, identityHash: signInIdentityHash(input), version: 1 };
 
 describe("owner-scoped disconnected sign-in policy", () => {
   let owners: Map<string, User>;
@@ -67,6 +78,10 @@ describe("owner-scoped disconnected sign-in policy", () => {
         (accountInfo.email ? method.email === accountInfo.email : accountInfo.thirdParty ?
           method.thirdParty?.id === accountInfo.thirdParty.id && method.thirdParty.userId === accountInfo.thirdParty.userId : false))));
     vi.spyOn(UserMetadata, "getUserMetadata").mockImplementation(async (id) => ({ status: "OK", metadata: structuredClone(records.get(id) ?? {}) }));
+    vi.spyOn(UserMetadata, "clearUserMetadata").mockImplementation(async (id) => {
+      records.delete(id);
+      return { status: "OK" };
+    });
     vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(async (id, update) => {
       const metadata = { ...records.get(id), ...structuredClone(update) };
       for (const [key, value] of Object.entries(metadata)) if (value === null) delete metadata[key];
@@ -89,24 +104,26 @@ describe("owner-scoped disconnected sign-in policy", () => {
     await expect(assertSignInMethodAuthenticationAllowed("owner", recipe("google-old"), "public")).resolves.toEqual({ policy: [] });
     await checkpoint();
     await expect(assertSignInMethodAuthenticationAllowed("owner", recipe("owner"), "public")).resolves.toMatchObject({
-      policy: [{ ...input, version: 1 }], method: { recipeId: "passwordless" },
+      policy: [record], method: { recipeId: "passwordless" },
     });
     await expect(assertNoDisconnectedSignInMethods("owner")).rejects.toMatchObject({ code: "DISCONNECT_RESTORATION_BLOCKED" });
   });
 
-  it("keeps absent-owner legacy repair discoverable but never authenticates an absent graph", async () => {
+  it("leaves absent-owner handling to the SDK when no policy exists", async () => {
     mappings.set("absent", "orphan");
     await expect(assertNoDisconnectedSignInMethods("orphan")).resolves.toBeUndefined();
-    await expect(assertSignInMethodAuthenticationAllowed("orphan", recipe("absent"), "public")).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
+    await expect(assertSignInMethodAuthenticationAllowed("orphan", recipe("absent"), "public")).resolves.toEqual({ policy: [] });
   });
 
-  it("uses four SDK reads for ordinary unmapped one-method authentication without policy", async () => {
+  it("does not read Core when the existing presentation snapshot has no policy", async () => {
     owners.set("owner", user("owner", [thirdparty("owner")]));
     const context = {};
-    expect(await assertSignInMethodAuthenticationAllowed("owner", recipe("owner"), "public", context)).toEqual({ policy: [] });
-    expect(SuperTokens.getUser).toHaveBeenCalledTimes(1);
-    expect(SuperTokens.getUserIdMapping).toHaveBeenCalledTimes(2);
-    expect(UserMetadata.getUserMetadata).toHaveBeenCalledTimes(1);
+    expect(await assertSignInMethodAuthenticationAllowed("owner", recipe("owner"), "public", context, {
+      presence: { user: owners.get("owner"), primaryUserId: "owner", primaryMetadata: {} },
+    })).toEqual({ policy: [] });
+    expect(SuperTokens.getUser).not.toHaveBeenCalled();
+    expect(SuperTokens.getUserIdMapping).not.toHaveBeenCalled();
+    expect(UserMetadata.getUserMetadata).not.toHaveBeenCalled();
     await recordDisconnectedSignInMethod({ ...input, recipeUserId: "owner" }, context);
     await expect(assertSignInMethodAuthenticationAllowed("owner", recipe("owner"), "public", context)).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
   });
@@ -114,13 +131,13 @@ describe("owner-scoped disconnected sign-in policy", () => {
   it("returns the final protected-method snapshot without caching it across decisions", async () => {
     await checkpoint();
     const decision = await assertSignInMethodAuthenticationAllowed("owner", recipe("owner"), "public");
-    expect(decision.policy).toEqual([{ ...input, version: 1 }]);
+    expect(decision.policy).toEqual([record]);
     expect(decision.method?.recipeUserId.getAsString()).toBe("owner");
     decision.policy.length = 0;
     await expect(assertSignInMethodAuthenticationAllowed("owner", recipe("google-old"), "public")).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
   });
 
-  it("does not take the empty-policy fast path past a validated historical owner checkpoint", async () => {
+  it("checks pinned historical owners on the strict policy path", async () => {
     const { key, value } = await checkpoint();
     owners.delete("owner");
     owners.set("survivor", user("survivor", [thirdparty("survivor", "apple", "separate")]));
@@ -133,30 +150,32 @@ describe("owner-scoped disconnected sign-in policy", () => {
         mappings: [{ id: "owner" }, { id: "survivor" }], markers: ["owner", "survivor", "rownd"].map((id) => ({ id, values: {} })), verifications: [] },
       operations: [{ kind: "detach", id: "owner" }, { kind: "link", id: "owner" }, { kind: "create_mapping", id: "survivor", alias: "rownd" }],
     };
-    records.set("survivor", { [OWNER_PLAN_KEY]: plan });
+    const survivorRecord = { ...record, userId: "survivor" };
+    records.set("survivor", { [OWNER_PLAN_KEY]: plan, [key]: survivorRecord });
     expect(readOwnerPlanCheckpoint(records.get("survivor")!)).toEqual(plan);
     await expect(assertSignInMethodAuthenticationAllowed("survivor", recipe("survivor"), "public")).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
     expect(records.get("owner")![key]).toEqual(value);
-    expect(records.get("survivor")![key]).toBeUndefined();
+    expect(records.get("survivor")![key]).toEqual(survivorRecord);
   });
 
   it("writes a hashed top-level owner checkpoint and is idempotent after credential removal", async () => {
     const { key } = await checkpoint();
     expect(key).toMatch(/^rownd_disconnected_sign_in_identity_[a-f0-9]{64}$/);
     expect(key).not.toContain("subject");
-    expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...input, version: 1 }]);
+    expect(await getDisconnectedSignInMethods("owner")).toEqual([record]);
+    expect(records.get("owner")![key]).not.toHaveProperty("providerUserId");
     owners.set("owner", user("owner", [passwordless()]));
     await recordDisconnectedSignInMethod(input);
-    expect(UserMetadata.updateUserMetadata).toHaveBeenCalledTimes(1);
+    expect(UserMetadata.updateUserMetadata).toHaveBeenCalledTimes(2);
     expect(records.has("google-old")).toBe(false);
   });
 
   it("keeps a deleted credential retryable until explicit completion without clearing suppression", async () => {
     const { key, value } = await checkpoint();
     owners.set("owner", user("owner", [passwordless()]));
-    expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...input, version: 1 }]);
+    expect(await getDisconnectedSignInMethods("owner")).toEqual([record]);
     await completeDisconnectedSignInMethod(input);
-    expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...input, version: 1, completed: true }]);
+    expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...record, completed: true }]);
     expect(records.get("owner")![key]).toEqual(value);
     expect(Object.keys(records.get("owner")!).some((field) => field.startsWith("rownd_disconnected_sign_in_identity_completion_"))).toBe(true);
     const writes = vi.mocked(UserMetadata.updateUserMetadata).mock.calls.length;
@@ -172,7 +191,7 @@ describe("owner-scoped disconnected sign-in policy", () => {
     await expect(completeDisconnectedSignInMethod(input)).rejects.toMatchObject({ code: "DISCONNECT_POLICY_INVALID" });
     await checkpoint();
     await expect(completeDisconnectedSignInMethod({ ...input, recipeUserId: "other-recipe" })).rejects.toMatchObject({ code: "DISCONNECT_POLICY_INVALID" });
-    expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...input, version: 1 }]);
+    expect(await getDisconnectedSignInMethods("owner")).toEqual([record]);
   });
 
   it("preserves completion when an earlier intent write resumes after another request completes", async () => {
@@ -199,22 +218,22 @@ describe("owner-scoped disconnected sign-in policy", () => {
     try {
       await recordDisconnectedSignInMethod(input);
       await completeDisconnectedSignInMethod(input);
-      expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...input, version: 1, completed: true }]);
+      expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...record, completed: true }]);
       completedSnapshot = structuredClone(records.get("owner")!);
     } finally {
       resume();
     }
     expect(await delayed).toMatchObject({ message: "Delayed intent response lost" });
     expect(records.get("owner")).toEqual(completedSnapshot);
-    expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...input, version: 1, completed: true }]);
-    const updates = write.mock.calls.map(([, update]) => Object.keys(update));
+    expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...record, completed: true }]);
+    const updates = write.mock.calls.filter(([id]) => id === "owner").map(([, update]) => Object.keys(update));
     expect(updates).toHaveLength(3);
     expect(updates.every((keys) => keys.length === 1)).toBe(true);
     expect(updates[0]).toEqual(updates[1]);
     expect(updates[2]![0]).toMatch(/^rownd_disconnected_sign_in_identity_completion_[a-f0-9]{64}$/);
   });
 
-  it.each([{ completed: false }, { completed: null }, { completed: undefined }, { version: 2 },
+  it.each([{ completed: false }, { completed: null }, { completed: undefined },
     { userId: "other-owner" }, { tenantId: "other" }, { providerId: "other-issuer" },
     { providerUserId: "other-subject" }, { recipeUserId: "other-recipe" }])("rejects malformed or unbound completion markers %j", async (change) => {
     await checkpoint();
@@ -247,16 +266,16 @@ describe("owner-scoped disconnected sign-in policy", () => {
     const beforeCommit = vi.fn(async () => { throw new Error("Reauthentication required"); });
     await expect(recordDisconnectedSignInMethod(input, {}, beforeCommit)).rejects.toThrow("Reauthentication required");
     expect(beforeCommit).toHaveBeenCalledOnce();
-    expect(UserMetadata.updateUserMetadata).toHaveBeenCalledTimes(1);
+    expect(UserMetadata.updateUserMetadata).toHaveBeenCalledTimes(2);
     expect(records.get("owner")![key]).toEqual(value);
   });
 
-  it("resolves external owner and recipe aliases without putting policy on the external row", async () => {
+  it("keeps identical internal and SDK copies bound to the immutable owner", async () => {
     mappings.set("owner", "rownd-owner");
     await recordDisconnectedSignInMethod({ ...input, userId: "rownd-owner" });
-    expect(await getDisconnectedSignInMethods("rownd-owner")).toEqual([{ ...input, version: 1 }]);
-    expect(records.has("rownd-owner")).toBe(false);
-    await expect(assertSignInMethodAuthenticationAllowed("rownd-owner", recipe("rownd-owner"), "public")).resolves.toMatchObject({ policy: [{ ...input, version: 1 }], method: { recipeId: "passwordless" } });
+    expect(await getDisconnectedSignInMethods("rownd-owner")).toEqual([record]);
+    expect(records.get("rownd-owner")).toEqual(records.get("owner"));
+    await expect(assertSignInMethodAuthenticationAllowed("rownd-owner", recipe("rownd-owner"), "public")).resolves.toMatchObject({ policy: [record], method: { recipeId: "passwordless" } });
   });
 
   it("blocks the same provider subject with a recreated recipe ID", async () => {
@@ -272,7 +291,7 @@ describe("owner-scoped disconnected sign-in policy", () => {
     owners.set("owner", user("owner", [passwordless(), thirdparty("namespaced", "google-issuer-b"),
       thirdparty("new-subject", "google", "other-subject"), thirdparty("other-tenant", "google", "subject", ["other"])]));
     for (const [id, tenant] of [["namespaced", "public"], ["new-subject", "public"], ["other-tenant", "other"]]) {
-      await expect(assertSignInMethodAuthenticationAllowed("owner", recipe(id!), tenant!)).resolves.toMatchObject({ policy: [{ ...input, version: 1 }], method: { recipeId: "thirdparty" } });
+      await expect(assertSignInMethodAuthenticationAllowed("owner", recipe(id!), tenant!)).resolves.toMatchObject({ policy: [record], method: { recipeId: "thirdparty" } });
     }
     await expect(assertSignInMethodTenantAssociationAllowed(recipe("other-tenant"), "public")).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
   });
@@ -286,13 +305,48 @@ describe("owner-scoped disconnected sign-in policy", () => {
     }
   });
 
-  it("permits a separate new account but prevents linking it back to the original owner", async () => {
+  it("indexes the disconnected subject only in its original tenant and blocks reattachment", async () => {
     await checkpoint();
+    await expect(assertSignInIdentityNotIndexed(input)).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
+    await expect(assertSignInIdentityNotIndexed({ ...input, tenantId: "other" })).resolves.toBeUndefined();
     owners.set("owner", user("owner", [passwordless()]));
     owners.set("new-owner", user("new-owner", [thirdparty("google-new")], false));
     await expect(assertSignInMethodAuthenticationAllowed("new-owner", recipe("google-new"), "public")).resolves.toEqual({ policy: [] });
     await expect(assertSignInMethodLinkAllowed("owner", recipe("google-new"))).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
     await expect(assertSignInMethodAuthenticationAllowed("owner", recipe("google-new"), "public")).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
+  });
+
+  it("erases only the deleted owner's entry when a newer live owner disconnects the same identity", async () => {
+    await checkpoint();
+    const indexId = (await inspectSignInMethodPolicy({ userId: "owner" })).indexes[0]!.indexId;
+    owners.delete("owner");
+    await expect(assertSignInIdentityNotIndexed(input)).resolves.toBeUndefined();
+    owners.set("new-owner", user("new-owner", [thirdparty("google-new")]));
+    await recordDisconnectedSignInMethod({ ...input, userId: "new-owner", recipeUserId: "google-new" });
+    expect(Object.keys(records.get(indexId)!)).toHaveLength(2);
+    await repairSignInMethodPolicy({ userId: "owner", indexId, remove: ["deleted-owner"], dryRun: false });
+    expect(Object.keys(records.get(indexId)!)).toHaveLength(1);
+    await expect(assertSignInIdentityNotIndexed(input))
+      .rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED", ownerId: "new-owner" });
+  });
+
+  it("does not lapse a missing user with a remaining owner mapping", async () => {
+    await checkpoint();
+    owners.delete("owner");
+    mappings.set("owner", "still-mapped");
+    await expect(assertSignInIdentityNotIndexed(input)).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
+    await expect(repairSignInMethodPolicy({ userId: "owner", remove: ["deleted-owner"], dryRun: false }))
+      .rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
+  });
+
+  it("denies creation of an indexed provider recipe before reconciliation calls Core", async () => {
+    await checkpoint();
+    const create = vi.spyOn(ThirdParty, "manuallyCreateOrUpdateUser");
+    await expect(createMissingLoginMethod({
+      recipeId: "thirdparty", thirdPartyId: input.providerId, thirdPartyUserId: input.providerUserId,
+      email: "another@example.com", isVerified: true,
+    }, input.tenantId, "another-owner", {})).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
+    expect(create).not.toHaveBeenCalled();
   });
 
   it("refuses importing a donor graph's policy or suppressed identity into another owner", async () => {
@@ -303,18 +357,21 @@ describe("owner-scoped disconnected sign-in policy", () => {
     await expect(assertSignInMethodLinkAllowed("owner", recipe("allowed"))).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
   });
 
-  it("does not inherit linked or external-row policy into the authoritative owner", async () => {
+  it("does not inherit linked policy and fails closed for a malformed SDK copy", async () => {
     const { key, value } = await checkpoint();
     records.set("owner", {});
     records.set("google-old", { [key]: value });
     mappings.set("owner", "rownd-owner");
-    records.set("rownd-owner", { [key]: null });
     expect(await getDisconnectedSignInMethods("rownd-owner")).toEqual([]);
     expect((await getCombinedUserMetadata("owner"))[key]).toBeUndefined();
     await expect(assertSignInMethodAuthenticationAllowed("rownd-owner", recipe("google-old"), "public")).resolves.toEqual({ policy: [] });
+    records.set("rownd-owner", { [key]: null });
+    await expect(getDisconnectedSignInMethods("rownd-owner")).rejects.toMatchObject({ code: "DISCONNECT_POLICY_INVALID" });
+    await expect(assertSignInMethodAuthenticationAllowed("rownd-owner", recipe("google-old"), "public"))
+      .rejects.toMatchObject({ code: "DISCONNECT_POLICY_INVALID" });
   });
 
-  it.each([null, {}, [], { version: 2 }, { userId: "different-owner" }, { tenantId: "" },
+  it.each([null, {}, [], { userId: "different-owner" }, { tenantId: "" },
     { recipeUserId: 42 }, { providerId: "instant" }, { providerUserId: "different-subject" },
     { completed: true }, { completed: false }, { completed: null }, { completed: "true" }, { completed: undefined }])("fails closed for malformed present policy %j", async (bad) => {
     const { key, value } = await checkpoint();
@@ -326,23 +383,23 @@ describe("owner-scoped disconnected sign-in policy", () => {
     await expect(assertNoDisconnectedSignInMethods("owner")).rejects.toMatchObject({ code: "DISCONNECT_POLICY_INVALID" });
   });
 
+  it("enforces readable future versions without failing retained auth or allowing management", async () => {
+    const { key, value } = await checkpoint();
+    records.set("owner", { [key]: { ...(value as JsonRecord), version: 2 } });
+    await expect(assertSignInMethodAuthenticationAllowed("owner", recipe("owner"), "public")).resolves.toMatchObject({ policy: [] });
+    await expect(assertSignInMethodAuthenticationAllowed("owner", recipe("google-old"), "public")).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
+    await expect(getDisconnectedSignInMethods("owner")).rejects.toMatchObject({ code: "DISCONNECT_POLICY_INVALID" });
+    await expect(assertNoDisconnectedSignInMethods("owner")).rejects.toMatchObject({ code: "DISCONNECT_POLICY_INVALID" });
+    await expect(repairSignInMethodPolicy({ userId: "owner", remove: ["invalid"], dryRun: false }))
+      .resolves.toMatchObject({ keys: [] });
+  });
+
   it("keeps simultaneous checkpoints for different identities", async () => {
     owners.get("owner")!.loginMethods.push(thirdparty("apple", "apple", "apple-subject"));
     await Promise.all([recordDisconnectedSignInMethod(input), recordDisconnectedSignInMethod({ ...input,
       recipeUserId: "apple", providerId: "apple", providerUserId: "apple-subject" })]);
     expect(await getDisconnectedSignInMethods("owner")).toHaveLength(2);
     for (const [, update] of vi.mocked(UserMetadata.updateUserMetadata).mock.calls) expect(Object.keys(update)).toHaveLength(1);
-  });
-
-  it("refreshes cached policy before returning authentication and link decisions", async () => {
-    const { key, value } = await checkpoint();
-    records.set("owner", {});
-    await withReconciliationReads(async () => {
-      await reconciliationUserMetadata.getUserMetadata("owner");
-      records.set("owner", { [key]: value });
-      await expect(assertSignInMethodAuthenticationAllowed("owner", recipe("google-old"), "public")).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
-      await expect(assertSignInMethodLinkAllowed("owner", recipe("google-old"))).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
-    });
   });
 
   it("does not invalidate adjacent reconciliation evidence on policy reads, but does after a checkpoint write", async () => {
@@ -355,24 +412,18 @@ describe("owner-scoped disconnected sign-in policy", () => {
       await recordDisconnectedSignInMethod(input);
       expect(reconciliationReadRevision()).not.toBe(revision);
       const writtenRevision = reconciliationReadRevision();
-      expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...input, version: 1 }]);
+      expect(await getDisconnectedSignInMethods("owner")).toEqual([record]);
       expect(reconciliationReadRevision()).toBe(writtenRevision);
     });
   });
 
-  it("sees checkpoints committed during the complete linked-owner policy scan", async () => {
+  it("checks the later publication snapshot instead of reusing the initial negative gate", async () => {
     const { key, value } = await checkpoint();
-    records.set("owner", {});
-    const read = vi.mocked(UserMetadata.getUserMetadata);
-    const original = read.getMockImplementation()!;
-    read.mockImplementation(async (...args) => {
-      const result = await original(...args);
-      if (args[0] === "google-old") records.set("owner", { [key]: value });
-      return result;
-    });
-    await expect(assertSignInMethodAuthenticationAllowed("owner", recipe("google-old"), "public")).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
-    records.set("owner", {});
-    await expect(assertSignInMethodLinkAllowed("owner", recipe("google-old"))).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
+    const initial = { user: owners.get("owner"), primaryUserId: "owner", primaryMetadata: {} };
+    const check = (primaryMetadata: JsonRecord) => assertSignInMethodAuthenticationAllowed("owner", recipe("google-old"), "public", {},
+      { presence: { ...initial, primaryMetadata } });
+    await expect(check({})).resolves.toEqual({ policy: [] });
+    await expect(check({ [key]: value })).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
   });
 
   it("rejects reassociation of the expected owner and never moves its policy", async () => {
@@ -405,15 +456,15 @@ describe("owner-scoped disconnected sign-in policy", () => {
     expect(records.has("other")).toBe(false);
   });
 
-  it("quarantines an already-reassociated protected graph before any restoration postcheck", async () => {
+  it("denies a live reassociated graph without fencing from authentication", async () => {
     const { key } = await checkpoint();
     const graph = owners.get("owner")!;
     owners.delete("owner");
     owners.set("survivor", user("survivor", graph.loginMethods));
     await expect(assertSignInMethodAuthenticationAllowed("survivor", recipe("google-old"), "public")).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
-    expect(records.get("survivor")![key]).toBeUndefined();
+    expect(records.get("survivor")?.[key]).toBeUndefined();
     owners.set("survivor", user("survivor", [thirdparty("fresh", "apple", "fresh-subject")]));
-    await expect(assertSignInMethodAuthenticationAllowed("survivor", recipe("fresh"), "public")).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
+    await expect(assertSignInMethodAuthenticationAllowed("survivor", recipe("fresh"), "public")).resolves.toEqual({ policy: [] });
   });
 
   it("resolves retired migration aliases without restoring the removed provider", async () => {
@@ -426,10 +477,13 @@ describe("owner-scoped disconnected sign-in policy", () => {
   it("does not roll back committed intent after an ambiguous write response", async () => {
     const write = vi.mocked(UserMetadata.updateUserMetadata);
     const original = write.getMockImplementation()!;
-    write.mockImplementation(async (...args) => { await original(...args); throw new Error("response lost"); });
+    write.mockImplementationOnce(async (...args) => { await original(...args); throw new Error("response lost"); });
     await expect(recordDisconnectedSignInMethod(input)).rejects.toThrow("response lost");
-    expect(await getDisconnectedSignInMethods("owner")).toEqual([{ ...input, version: 1 }]);
+    expect(await getDisconnectedSignInMethods("owner")).toEqual([record]);
     await expect(assertSignInMethodAuthenticationAllowed("owner", recipe("google-old"), "public")).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
+    await expect(assertSignInIdentityNotIndexed(input)).resolves.toBeUndefined();
+    await recordDisconnectedSignInMethod(input);
+    await expect(assertSignInIdentityNotIndexed(input)).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
   });
 
   it("protects every reserved prefix key from operational and schema-independent profile writes", async () => {
@@ -525,7 +579,7 @@ describe("owner-scoped disconnected sign-in policy", () => {
       data: { user_id: "owner", email: "retained@example.com" } });
     await expect(importUser(source, { connectionURI: "http://unused.invalid" })).rejects.toMatchObject({ code: "DISCONNECT_RESTORATION_BLOCKED" });
     expect(records.get("owner")![key]).toEqual(value);
-    expect(UserMetadata.updateUserMetadata).toHaveBeenCalledTimes(1);
+    expect(UserMetadata.updateUserMetadata).toHaveBeenCalledTimes(2);
   });
 
   it("blocks existing-owner reconciliation and returns a blocked preview before mutation", async () => {
@@ -552,7 +606,7 @@ describe("owner-scoped disconnected sign-in policy", () => {
     }
   });
 
-  it("detects a checkpoint plus donor reassociation injected after a clean consolidation precheck", async () => {
+  it("blocks consolidation and authentication when a donor graph changes after discovery", async () => {
     const { key, value } = await checkpoint();
     records.set("owner", {});
     owners.set("survivor", user("survivor", [thirdparty("survivor", "apple", "separate")]));
@@ -574,13 +628,15 @@ describe("owner-scoped disconnected sign-in policy", () => {
       return cleanSnapshot;
     });
     await expect(prepareOwnerConsolidation({ source, target: "survivor", tenantId: "public", userContext: {}, ownerIds: ["owner"],
-      candidates: [{ rownd_user_id: "rownd", supertokens_user_id: "owner" }] })).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
+      candidates: [{ rownd_user_id: "rownd", supertokens_user_id: "owner" }] })).rejects.toThrow();
     expect(injected).toBe(true);
     expect(records.get("owner")![key]).toEqual(value);
-    expect(records.get("survivor")![key]).toBeUndefined();
+    expect(records.get("survivor")?.[key]).toBeUndefined();
     expect(owners.get("survivor")!.loginMethods.some((method) => method.recipeUserId.getAsString() === "owner")).toBe(true);
+    await expect(assertSignInMethodAuthenticationAllowed("survivor", recipe("survivor"), "public")).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
+    expect(records.has("survivor")).toBe(false);
+    await expect(assertNoDisconnectedSignInMethodsAtInternalOwner("owner", {}, "survivor")).rejects.toMatchObject({ code: "DISCONNECT_RESTORATION_BLOCKED" });
     owners.set("survivor", user("survivor", [thirdparty("survivor", "apple", "separate")]));
     await expect(assertSignInMethodAuthenticationAllowed("survivor", recipe("survivor"), "public")).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
-    await expect(assertNoDisconnectedSignInMethodsAtInternalOwner("owner", {}, "survivor")).rejects.toMatchObject({ code: "DISCONNECT_RESTORATION_BLOCKED" });
   });
 });

@@ -6,6 +6,8 @@
       "persistent": true,
       "outputs": [
         "dist/**",
+        "build/**",
+        "src/*.egg-info/**",
         ".next/**",
         "!.next/cache/**",
         "storybook-static/**"
@@ -22,6 +24,8 @@
       ],
       "outputs": [
         "dist/**",
+        "build/**",
+        "src/*.egg-info/**",
         ".next/**",
         "!.next/cache/**",
         "storybook-static/**"
@@ -39,6 +43,10 @@
       ]
     },
     "test": {
+      "env": [
+        "CONNECTED_METHODS_TEST_CORE_STORAGE",
+        "CONNECTED_METHODS_TEST_CORE_URI"
+      ],
       "dependsOn": [
         "transit"
       ]
