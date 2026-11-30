@@ -47,8 +47,24 @@ Authenticated, database-backed endpoints (relative to `apiBasePath`):
   account selectors. Success is `{"status":"OK","signed_out":true}` after
   recipe removal and revocation of **all account sessions across tenants**.
 
+The list also includes `phone_enrollment: { version: 1 }` when the signed-in
+email account can add a phone in this tenant and app variant. This requires
+enabled connected methods, phone sign-in, and a Passwordless recipe configured
+for SMS codes. The Hub only offers it in its web account chooser.
+
+- `POST /plugin/rownd/user/sign-in-methods/phone/start`: accepts
+  `phone_number` (international format), `expected_user_id`, and
+  `expected_tenant_id`. Returns `{"status":"OK","challenge_id":"…"}` and sends
+  the code via the configured Passwordless SMS delivery service.
+- `POST /plugin/rownd/user/sign-in-methods/phone/verify`: accepts the same
+  expected IDs, `challenge_id`, and `code`. Success returns
+  `{"status":"OK","user_id":"…","tenant_id":"…"}` without replacing the session.
+  The code is scoped to the initiating session, tenant, account, and variant.
+  Already-associated numbers cannot be enrolled. Editing profile contact data
+  neither proves a number nor changes the phone sign-in credential.
+
 Only single-tenant SSO identities with an enabled, verified canonical Passwordless
-email can be removed. Pending email changes and ambiguous canonical methods block
+email can be removed. Email and phone cannot be disconnected. Pending email changes and ambiguous canonical methods block
 removal. The server requires a receipt from canonical-email code consumption less
 than 10 minutes ago, bound to the initiating session. Otherwise, eligible rows
 show `SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED`; sign out and sign in with the

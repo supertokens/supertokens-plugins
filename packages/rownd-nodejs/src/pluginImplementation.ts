@@ -24,6 +24,7 @@ import {
 } from "./constants";
 import { RowndEmailChangeError, RowndLegacyUserNotFoundError, RowndPluginError, RowndSignInMethodError } from "./errors";
 import { assertConnectedSignInMethodsEnabled, connectedSignInMethodsAreAvailable, disconnectConnectedSignInMethod, listConnectedSignInMethods } from "./connected-sign-in-methods";
+import { startPhoneEnrollment, verifyPhoneEnrollment } from "./connected-phone-sign-in";
 import {
   assertNoPolicyInMetadata,
   DisconnectedSignInMethodError,
@@ -144,7 +145,7 @@ export function handleGetAppConfig(deps: RowndRouteHandlerDeps) {
   };
 }
 
-export function handleConnectedSignInMethods(deps: RowndRouteHandlerDeps, disconnect = false) {
+export function handleConnectedSignInMethods(deps: RowndRouteHandlerDeps, operation: "list" | "disconnect" | "phone-start" | "phone-verify" = "list") {
   return async (req: SuperTokensRequest, res: SuperTokensResponse, session: SuperTokensSession, userContext: SuperTokensUserContext) => {
     res.setHeader("Cache-Control", "no-store", false);
     try {
@@ -158,14 +159,17 @@ export function handleConnectedSignInMethods(deps: RowndRouteHandlerDeps, discon
       const appVariantId = getRequestedAppVariantIdFromRequest(req);
       assertRowndAppVariantIsConfigured(resolved.config, appVariantId);
       const input = { session: session!, config: resolved.config, appVariantId, userContext: resolved.userContext };
-      return disconnect
-        ? await disconnectConnectedSignInMethod({ ...input, body: await getJsonBody(req) })
-        : await listConnectedSignInMethods(input);
+      switch (operation) {
+      case "disconnect": return await disconnectConnectedSignInMethod({ ...input, body: await getJsonBody(req) });
+      case "phone-start": return await startPhoneEnrollment(input, await getJsonBody(req));
+      case "phone-verify": return await verifyPhoneEnrollment(input, await getJsonBody(req));
+      case "list": return await listConnectedSignInMethods(input);
+      }
     } catch (error) {
       const code = error instanceof DisconnectedSignInMethodError ? error.code : error instanceof RowndSignInMethodError
         ? error.errorCode : error instanceof RowndEmailChangeError ? "SIGN_IN_METHOD_EMAIL_CHANGE_PENDING" : "SIGN_IN_METHOD_OPERATION_INCOMPLETE";
       logSignInMethodPolicy(signInMethodPolicyFailureLevel(code), "rownd_sign_in_methods_request_failed", {
-        code, step: disconnect ? "disconnect" : "list", ownerId: session?.getUserId?.(userContext),
+        code, step: operation, ownerId: session?.getUserId?.(userContext),
       });
       if (error instanceof DisconnectedSignInMethodError) {
         return { status: "ERROR" as const, code: 409, error_code: error.code, message: error.message };
@@ -175,7 +179,9 @@ export function handleConnectedSignInMethods(deps: RowndRouteHandlerDeps, discon
       }
       if (!(error instanceof RowndSignInMethodError)) {
         return { status: "ERROR" as const, code: 409, error_code: "SIGN_IN_METHOD_OPERATION_INCOMPLETE",
-          message: "The operation did not complete. Reload your sign-in methods and retry after signing in with email." };
+          message: operation.startsWith("phone-")
+            ? "The phone sign-in request did not complete. Check your sign-in methods before trying again."
+            : "The operation did not complete. Reload your sign-in methods and retry after signing in with email." };
       }
       return { status: "ERROR" as const, code: error.httpStatus, error_code: error.errorCode, message: error.message,
         ...(error.reauthentication ? { reauthentication: error.reauthentication } : {}) };

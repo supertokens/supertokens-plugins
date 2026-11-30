@@ -1724,6 +1724,11 @@ export function assembleUserProfile(
   }
 
   const schema = pluginConfig?.schema || DEFAULT_ROWND_SCHEMA;
+  // An explicit profile contact overrides the display fallback, not the
+  // credential. Only a matching verified method can verify that contact.
+  const storedPhone = metadata.phone_number;
+  const profilePhone = schema.phone_number && typeof storedPhone === "string" ? storedPhone : undefined;
+  if (profilePhone !== undefined) data.phone_number = profilePhone;
   for (const key of Object.keys(schema)) {
     dataFieldKeys.add(key);
     if (
@@ -1738,7 +1743,8 @@ export function assembleUserProfile(
   const originalVerifiedData = (originalRowndUser?.verified_data ||
     {}) as JsonRecord;
   const verifiedData: JsonRecord = Object.fromEntries(
-    Object.entries(originalVerifiedData).filter(([key]) => key !== "email"),
+    Object.entries(originalVerifiedData).filter(([key]) => key !== "email" &&
+      (profilePhone === undefined || key !== "phone_number")),
   );
 
   const tenantLoginMethods = stUser.loginMethods
@@ -1776,7 +1782,9 @@ export function assembleUserProfile(
         if (data.email === undefined) data.email = method.email;
       }
       if (method.phoneNumber) {
-        verifiedData.phone_number = method.phoneNumber;
+        if (method.verified && (profilePhone === undefined || profilePhone === method.phoneNumber)) {
+          verifiedData.phone_number = method.phoneNumber;
+        }
         if (data.phone_number === undefined)
           data.phone_number = method.phoneNumber;
       }

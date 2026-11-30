@@ -14,6 +14,7 @@ import { logSignInMethodPolicy, signInMethodPolicyFailureLevel } from "./sign-in
 import { RowndSignInMethodError } from "./errors";
 import type { RowndPluginNormalisedConfig } from "./types";
 import { clearSuperTokensCoreCallCache, isRecord, type JsonRecord } from "./utils";
+import { phoneEnrollmentIsAvailable } from "./connected-phone-sign-in";
 
 export type ConnectedSignInMethod = {
   id: string;
@@ -181,7 +182,8 @@ export async function listConnectedSignInMethods(input: Input) {
   }
   return { status: "OK" as const, user_id: state.user.id, tenant_id: state.tenantId, methods,
     reauthentication: reauthentication(state),
-    ...(validFor > 0 ? { reauthentication_valid_until: validUntil!, reauthentication_valid_for_ms: validFor } : {}) };
+    ...(validFor > 0 ? { reauthentication_valid_until: validUntil!, reauthentication_valid_for_ms: validFor } : {}),
+    ...(await phoneEnrollmentIsAvailable(input, state.user) ? { phone_enrollment: { version: 1 as const } } : {}) };
 }
 
 export async function disconnectConnectedSignInMethod(input: Input & { body: unknown }) {

@@ -67,6 +67,7 @@ import {
   DisconnectedSignInMethodError,
 } from "./disconnected-sign-in-identities";
 import { logSignInMethodPolicy, signInMethodPolicyFailureLevel } from "./sign-in-method-policy-log";
+import { checkPhoneEnrollmentLink } from "./connected-phone-sign-in";
 import {
   applyRowndOAuthResourceParams,
   buildRowndOAuthPayload,
@@ -503,8 +504,14 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                 path: `${apiBasePath}${HANDLE_BASE_PATH}/user/sign-in-methods/disconnect`,
                 method: "post" as const,
                 verifySessionOptions: verifyRowndUserWriteSessionOptions,
-                handler: withRequestHandler(handleConnectedSignInMethods(routeHandlerDeps, true)),
+                handler: withRequestHandler(handleConnectedSignInMethods(routeHandlerDeps, "disconnect")),
               },
+              ...(["start", "verify"] as const).map((action) => ({
+                path: `${apiBasePath}${HANDLE_BASE_PATH}/user/sign-in-methods/phone/${action}`,
+                method: "post" as const,
+                verifySessionOptions: verifyRowndUserWriteSessionOptions,
+                handler: withRequestHandler(handleConnectedSignInMethods(routeHandlerDeps, `phone-${action}`)),
+              })),
               {
                 path: `${apiBasePath}${HANDLE_BASE_PATH}/user`,
                 method: "put" as const,
@@ -1516,6 +1523,8 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                     return consolidateLinkedDonor(await originalImplementation.linkAccounts(input), donorMetadata);
                   }
                   const recheck = await assertSignInMethodLinkAllowed(input.primaryUserId, input.recipeUserId, input.userContext);
+                  const checkEnrollment = checkPhoneEnrollmentLink(input.userContext, input.primaryUserId, input.recipeUserId.getAsString());
+                  if (checkEnrollment) await checkEnrollment;
                   const result = await originalImplementation.linkAccounts(input);
                   if (recheck?.confirm && result.status === "OK") {
                     await recheck.confirm(result.user);
