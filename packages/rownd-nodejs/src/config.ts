@@ -29,11 +29,13 @@ const RESOLVED_CONFIG = Symbol("rowndResolvedConfig");
 type ResolvedDynamicConfig = Pick<
   RowndPluginNormalisedConfig,
   | "clientDomains"
+  | "compactMagicLinks"
   | "crossDeviceConfirmationBypass"
   | "schema"
   | "appConfig"
   | "subBrands"
   | "emailChange"
+  | "connectedSignInMethods"
 >;
 
 type ResolvedConfigSnapshot = {
@@ -349,6 +351,12 @@ export function validateDynamicConfig(
   options: { rejectReservedSessionClaims?: boolean } = {},
 ) {
   requireRecord(config, "result");
+  if (config.connectedSignInMethods !== undefined) {
+    requireRecord(config.connectedSignInMethods, "connectedSignInMethods");
+    if (typeof config.connectedSignInMethods.enabled !== "boolean") {
+      throw new Error("connectedSignInMethods.enabled must be a boolean");
+    }
+  }
   if (
     config.emailChange?.maxSessionAgeSeconds !== undefined &&
     config.emailChange.maxSessionAgeSeconds !== null &&
@@ -361,6 +369,12 @@ export function validateDynamicConfig(
   }
   for (const [key, value] of Object.entries(config.clientDomains ?? {})) {
     validateClientDomainUrl(key, value);
+  }
+  if (
+    config.compactMagicLinks !== undefined &&
+    typeof config.compactMagicLinks !== "boolean"
+  ) {
+    throw new Error("compactMagicLinks must be a boolean in plugin config");
   }
   if (config.crossDeviceConfirmationBypass !== undefined) {
     requireRecord(
@@ -428,10 +442,12 @@ function dynamicConfigFrom(
 ): ResolvedDynamicConfig {
   return {
     clientDomains: config.clientDomains,
+    compactMagicLinks: config.compactMagicLinks,
     crossDeviceConfirmationBypass: config.crossDeviceConfirmationBypass,
     schema: config.schema,
     appConfig: config.appConfig,
     subBrands: config.subBrands,
+    connectedSignInMethods: { enabled: config.connectedSignInMethods?.enabled === true },
     emailChange: {
       maxSessionAgeSeconds: config.emailChange?.maxSessionAgeSeconds === undefined
         ? 600 : config.emailChange.maxSessionAgeSeconds,
@@ -494,12 +510,15 @@ export async function resolvePluginConfigSnapshot<
   const resolvedConfig: RowndPluginNormalisedConfig = {
     ...config,
     clientDomains: dynamicConfig.clientDomains ?? config.clientDomains,
+    compactMagicLinks:
+      dynamicConfig.compactMagicLinks ?? config.compactMagicLinks,
     crossDeviceConfirmationBypass:
       dynamicConfig.crossDeviceConfirmationBypass ??
       config.crossDeviceConfirmationBypass,
     schema: dynamicConfig.schema ?? config.schema,
     appConfig: dynamicConfig.appConfig ?? config.appConfig,
     subBrands: dynamicConfig.subBrands ?? config.subBrands,
+    connectedSignInMethods: dynamicConfig.connectedSignInMethods ?? config.connectedSignInMethods ?? { enabled: false },
     emailChange: {
       maxSessionAgeSeconds:
         dynamicConfig.emailChange?.maxSessionAgeSeconds !== undefined

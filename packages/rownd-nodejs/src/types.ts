@@ -695,7 +695,11 @@ export type RowndSubBrandConfigInput = RowndAppConfigInput & {
 };
 
 export type RowndPluginDynamicConfig = {
+  /** Enable only after every backend instance supports durable disconnect policy. */
+  connectedSignInMethods?: { enabled: boolean };
   clientDomains?: RowndClientDomains;
+  /** Shorten passwordless magic links for targets that can resolve their own bootstrap config. Defaults to false. */
+  compactMagicLinks?: boolean;
   crossDeviceConfirmationBypass?: {
     allowedRedirectPaths: string[];
   };
@@ -726,7 +730,9 @@ export interface RowndPluginConfig extends RowndPluginDynamicConfig {
   /**
    * `dual-write` keeps compatibility reads while mirroring presentation writes to the
    * SDK-visible user ID, and republishes owners after Rownd migration requests.
-   * Enable `canonical` only after offline publication; it requires migration disabled.
+   * Enable `canonical` only after offline publication of existing owners; canonical mode
+   * consolidates linked donor metadata on `linkAccounts` and republishes fail-closed
+   * after Rownd migration writes.
    */
   metadataMode?: RowndMetadataMode;
   rowndAppKey?: string;
@@ -919,6 +925,7 @@ export interface MigrationResponse {
 export type RowndMetadataMode = "compatibility" | "dual-write" | "canonical";
 
 export interface RowndPluginNormalisedConfig {
+  connectedSignInMethods?: { enabled: boolean };
   metadataMode?: RowndMetadataMode;
   rowndAppKey: string;
   rowndAppId?: string;
@@ -928,6 +935,7 @@ export interface RowndPluginNormalisedConfig {
   disableRowndUserMigration: boolean;
   enableDebugLogs?: boolean;
   clientDomains?: RowndClientDomains;
+  compactMagicLinks: boolean;
   crossDeviceConfirmationBypass?: {
     allowedRedirectPaths: string[];
   };

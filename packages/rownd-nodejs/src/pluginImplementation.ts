@@ -23,7 +23,16 @@ import {
   INSTANT_AUTH_METHOD_ID,
   NATIVE_EMAIL_VERIFICATION_UPGRADE_REQUIRED_MESSAGE,
 } from "./constants";
-import { RowndEmailChangeError, RowndLegacyUserNotFoundError, RowndPluginError } from "./errors";
+import { RowndEmailChangeError, RowndLegacyUserNotFoundError, RowndPluginError, RowndSignInMethodError } from "./errors";
+import { assertConnectedSignInMethodsEnabled, connectedSignInMethodsAreAvailable, disconnectConnectedSignInMethod, listConnectedSignInMethods } from "./connected-sign-in-methods";
+import {
+  assertNoPolicyInMetadata,
+  DisconnectedSignInMethodError,
+  hasSignInMethodPolicy,
+  isLoginMethodAllowedByPolicyGate,
+  readPolicyGate,
+} from "./disconnected-sign-in-identities";
+import { logSignInMethodPolicy, signInMethodPolicyFailureLevel } from "./sign-in-method-policy-log";
 import { logDebugMessage } from "./logger";
 import type {
   RowndEmailChangeRequestContext,
@@ -102,10 +111,11 @@ export type RowndRouteHandlerDeps = {
 export function handleGetAppConfig(deps: RowndRouteHandlerDeps) {
   return async (
     req: SuperTokensRequest,
-    _res: SuperTokensResponse,
+    res: SuperTokensResponse,
     _session: SuperTokensSession,
     userContext: SuperTokensUserContext,
   ) => {
+    res.setHeader("Cache-Control", "no-store", false);
     const resolved = await resolvePluginConfigSnapshot(deps.pluginConfig, {
       tenantId: resolveTenantId(req),
       request: req,
@@ -128,7 +138,49 @@ export function handleGetAppConfig(deps: RowndRouteHandlerDeps) {
     return {
       status: "OK" as const,
       ...appConfig,
+      ...(connectedSignInMethodsAreAvailable(resolved.config) ? {
+        plugin_capabilities: { connected_sign_in_methods: { version: 1 as const } },
+      } : {}),
     };
+  };
+}
+
+export function handleConnectedSignInMethods(deps: RowndRouteHandlerDeps, disconnect = false) {
+  return async (req: SuperTokensRequest, res: SuperTokensResponse, session: SuperTokensSession, userContext: SuperTokensUserContext) => {
+    res.setHeader("Cache-Control", "no-store", false);
+    try {
+      const tenantId = session!.getTenantId(userContext);
+      const requestedTenant = req.getKeyValueFromQuery("tenantId");
+      if (requestedTenant !== undefined && requestedTenant !== tenantId) {
+        throw new RowndSignInMethodError("SIGN_IN_METHOD_ACCOUNT_CHANGED", 409, "The requested tenant does not match your session.");
+      }
+      const resolved = await resolvePluginConfigSnapshot(deps.pluginConfig, { tenantId, request: req, userContext });
+      assertConnectedSignInMethodsEnabled(resolved.config);
+      const appVariantId = getRequestedAppVariantIdFromRequest(req);
+      assertRowndAppVariantIsConfigured(resolved.config, appVariantId);
+      const input = { session: session!, config: resolved.config, appVariantId, userContext: resolved.userContext };
+      return disconnect
+        ? await disconnectConnectedSignInMethod({ ...input, body: await getJsonBody(req) })
+        : await listConnectedSignInMethods(input);
+    } catch (error) {
+      const code = error instanceof DisconnectedSignInMethodError ? error.code : error instanceof RowndSignInMethodError
+        ? error.errorCode : error instanceof RowndEmailChangeError ? "SIGN_IN_METHOD_EMAIL_CHANGE_PENDING" : "SIGN_IN_METHOD_OPERATION_INCOMPLETE";
+      logSignInMethodPolicy(signInMethodPolicyFailureLevel(code), "rownd_sign_in_methods_request_failed", {
+        code, step: disconnect ? "disconnect" : "list", ownerId: session?.getUserId?.(userContext),
+      });
+      if (error instanceof DisconnectedSignInMethodError) {
+        return { status: "ERROR" as const, code: 409, error_code: error.code, message: error.message };
+      }
+      if (error instanceof RowndEmailChangeError) {
+        return { status: "ERROR" as const, code: 409, error_code: "SIGN_IN_METHOD_EMAIL_CHANGE_PENDING", message: error.message };
+      }
+      if (!(error instanceof RowndSignInMethodError)) {
+        return { status: "ERROR" as const, code: 409, error_code: "SIGN_IN_METHOD_OPERATION_INCOMPLETE",
+          message: "The operation did not complete. Reload your sign-in methods and retry after signing in with email." };
+      }
+      return { status: "ERROR" as const, code: error.httpStatus, error_code: error.errorCode, message: error.message,
+        ...(error.reauthentication ? { reauthentication: error.reauthentication } : {}) };
+    }
   };
 }
 
@@ -327,8 +379,9 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
     let user: Awaited<ReturnType<typeof SuperTokens.getUser>>;
     let recipeUserId:
       Parameters<typeof Session.createNewSession>[3] | undefined;
-    // Set once the request may write owner state; dual-write converges it afterwards.
+    // Set once the request may write owner state; dual-write/canonical converges it afterwards.
     let republish: (() => Promise<unknown>) | undefined;
+    let republished = false;
 
     try {
       res.setHeader("x-rownd-migration-request-id", telemetry.requestId, false);
@@ -372,6 +425,33 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
 
       telemetry.stage = "supertokens_lookup";
       const discovery = await discoverMigrationById(rowndUserId, tenantId, resolved.userContext);
+      if (discoveryHasDisconnectPolicy(discovery)) {
+        if (discovery.mapping.status === "OK" && discovery.user) {
+          telemetry.stage = "completed_mapping_lookup";
+          republish = () => republishAfterMigration({
+            userId: rowndUserId!, userContext: resolved.userContext, config: resolved.config, telemetry,
+          });
+          await migrateExistingMappedUser({
+            rowndUserId, tenantId, appVariantId, req, res,
+            config: resolved.config, userContext: resolved.userContext, telemetry,
+            beforeSessionCreate: resolved.config.metadataMode === "canonical"
+              ? async () => {
+                republished = true;
+                await republish!();
+              }
+              : undefined,
+          });
+          telemetry.sessionCreated = true;
+          telemetry.canonicalRowndUserId = rowndUserId;
+          if (!republished) {
+            republished = true;
+            await republish();
+          }
+          telemetry.emit("terminal", "session_created");
+          return { status: "OK" as const };
+        }
+        assertNoMigrationDisconnectPolicy(discovery);
+      }
       const plan = planMigration(discovery, stUserImport);
       if (plan.status === "BLOCKED") throw new Error(plan.reason);
       let ownerId = rowndUserId;
@@ -460,6 +540,15 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
       }
 
       telemetry.superTokensUserId = superTokensUserId;
+      if (resolved.config.metadataMode === "canonical") {
+        const alreadyPublishedInCanonicalMode =
+          plan.status === "NOOP" &&
+          discovery.metadataById.get(ownerId)?.original_rownd_user !== undefined;
+        republished = true;
+        if (!alreadyPublishedInCanonicalMode) {
+          await republish();
+        }
+      }
       telemetry.stage = "app_variant_metadata";
       if (superTokensUserId) {
         await recordRowndAppVariantForUser(
@@ -541,15 +630,24 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
         throw error;
       }
       buffered.flush();
+      if (!republished) {
+        republished = true;
+        await republish();
+      }
 
       telemetry.sessionCreated = true;
       telemetry.canonicalRowndUserId = consolidatedAlias?.canonicalRowndId ?? rowndUserId;
-      await republish();
       telemetry.emit("terminal", "session_created");
 
       return { status: "OK" as const };
     } catch (error) {
-      await republish?.();
+      if (!republished && republish) {
+        await republish().catch(() => {});
+      }
+      if (error instanceof DisconnectedSignInMethodError) {
+        telemetry.emit("terminal", "disconnect_policy_denied", "error", error);
+        return { status: "ERROR" as const, error_code: error.code, message: error.message };
+      }
       if (error instanceof RowndLegacyUserNotFoundError) {
         telemetry.emit("terminal", "rownd_user_not_found", "error", error);
         return { status: "ERROR" as const, code: error.code, message: error.message };
@@ -566,6 +664,21 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
   };
 }
 
+function discoveryHasDisconnectPolicy(discovery: Awaited<ReturnType<typeof discoverMigrationById>>) {
+  const ownerId = discovery.mapping.status === "OK" ? discovery.mapping.superTokensUserId : discovery.user?.id ?? discovery.sourceId;
+  for (const id of new Set([ownerId, discovery.sourceId, discovery.user?.id ?? discovery.sourceId])) {
+    if (hasSignInMethodPolicy(discovery.metadataById.get(id) ?? {})) return true;
+  }
+  return false;
+}
+
+function assertNoMigrationDisconnectPolicy(discovery: Awaited<ReturnType<typeof discoverMigrationById>>) {
+  const ownerId = discovery.mapping.status === "OK" ? discovery.mapping.superTokensUserId : discovery.user?.id ?? discovery.sourceId;
+  for (const id of new Set([ownerId, discovery.sourceId, discovery.user?.id ?? discovery.sourceId])) {
+    assertNoPolicyInMetadata(ownerId, discovery.metadataById.get(id) ?? {});
+  }
+}
+
 async function migrateExistingMappedUser(input: {
   rowndUserId: string;
   tenantId: string;
@@ -575,6 +688,7 @@ async function migrateExistingMappedUser(input: {
   config: RowndPluginNormalisedConfig;
   userContext: SuperTokensUserContext;
   telemetry: MigrationTelemetry;
+  beforeSessionCreate?: () => Promise<void>;
 }) {
   const { rowndUserId, tenantId, appVariantId, req, res, config, userContext, telemetry } = input;
   const checkOwner = async () => {
@@ -600,19 +714,29 @@ async function migrateExistingMappedUser(input: {
         throw new Error("Completed Rownd owner changed");
       }
     }
-    const methods = user.loginMethods.filter((method) => method.tenantIds.includes(tenantId));
+    const gate = discoveryHasDisconnectPolicy(discovery)
+      ? await readPolicyGate(user.id, userContext, { user })
+      : undefined;
+    const methods = user.loginMethods.filter((method) =>
+      method.tenantIds.includes(tenantId) && (!gate || isLoginMethodAllowedByPolicyGate(method, tenantId, gate)),
+    );
     const method = methods.find((candidate) => candidate.recipeId !== "thirdparty" ||
       !["instant", "guest"].includes(candidate.thirdParty?.id ?? "")) ?? methods[0];
-    if (!method) throw new Error("Completed Rownd owner does not belong to tenant");
+    if (!method) {
+      if (gate?.policy) throw new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", gate.owner.id);
+      throw new Error("Completed Rownd owner does not belong to tenant");
+    }
     return {
       internalUserId, userId: user.id, recipeUserId: method.recipeUserId,
       provenAuthentication: method.recipeId !== "thirdparty" || !["instant", "guest"].includes(method.thirdParty?.id ?? ""),
+      gate,
     };
   };
 
   const owner = await checkOwner();
   telemetry.superTokensUserId = owner.userId;
   telemetry.recipeUserId = owner.recipeUserId.getAsString();
+  await input.beforeSessionCreate?.();
   telemetry.stage = "session_creation";
   const buffered = bufferSessionResponse(res);
   const createSession = () => Session.createNewSession(
@@ -628,9 +752,11 @@ async function migrateExistingMappedUser(input: {
       throw new Error("Created session does not match the completed Rownd owner");
     }
     const current = await checkOwner();
+    const liveUser = await SuperTokens.getUser(current.internalUserId, userContext);
+    const liveMethod = liveUser?.loginMethods.find((method) =>
+      method.recipeUserId.getAsString() === owner.recipeUserId.getAsString() && method.tenantIds.includes(tenantId));
     if (current.internalUserId !== owner.internalUserId || current.userId !== owner.userId ||
-        !(await SuperTokens.getUser(current.internalUserId, userContext))?.loginMethods.some((method) =>
-          method.recipeUserId.getAsString() === owner.recipeUserId.getAsString() && method.tenantIds.includes(tenantId))) {
+        !liveMethod || (current.gate && !isLoginMethodAllowedByPolicyGate(liveMethod, tenantId, current.gate))) {
       throw new Error("Completed Rownd owner changed before session publication");
     }
   } catch (error) {
