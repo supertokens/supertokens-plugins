@@ -433,6 +433,40 @@ async function publishPinnedMapping(id: string, source: Source, tenantId: string
   await assertMigrationMapping(id, source.externalUserId!, userContext);
 }
 
+export function normalizeUserSnapshot(rawUser: unknown): unknown {
+  if (!isRecord(rawUser)) return rawUser;
+  const user: Record<string, unknown> = { ...rawUser };
+  const compareStrings = (a: unknown, b: unknown) => String(a).localeCompare(String(b));
+  for (const key of ["tenantIds", "emails", "phoneNumbers"] as const) {
+    if (Array.isArray(user[key])) user[key] = [...user[key]].sort(compareStrings);
+  }
+  if (Array.isArray(user.thirdParty)) {
+    user.thirdParty = [...user.thirdParty].sort((a, b) =>
+      JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  }
+  if (isRecord(user.webauthn) && Array.isArray(user.webauthn.credentialIds)) {
+    user.webauthn = {
+      ...user.webauthn,
+      credentialIds: [...user.webauthn.credentialIds].sort(compareStrings),
+    };
+  }
+  if (Array.isArray(user.loginMethods)) {
+    user.loginMethods = user.loginMethods
+      .map((entry) => {
+        if (!isRecord(entry)) return entry;
+        return Array.isArray(entry.tenantIds)
+          ? { ...entry, tenantIds: [...entry.tenantIds].sort(compareStrings) }
+          : entry;
+      })
+      .sort((a, b) => {
+        const aId = isRecord(a) ? String(a.recipeUserId ?? "") : "";
+        const bId = isRecord(b) ? String(b.recipeUserId ?? "") : "";
+        return aId.localeCompare(bId) || JSON.stringify(a).localeCompare(JSON.stringify(b));
+      });
+  }
+  return user;
+}
+
 /** Reconcile one live Rownd identity using the initialized server configuration. */
 export async function reconcileUser(input: ReconcileUserInput): Promise<ReconcileUserResult> {
   const result = await withReconciliationReads(() => withFreshRowndReads(() => reconcileUserWithFreshSources(input)), input?.onProgress);
@@ -647,7 +681,7 @@ async function reconcileUserWithFreshSources(input: ReconcileUserInput, orphanHa
     };
     result.supertokens_user_id = beforeId;
     const snapshot = async (id: string | undefined) => id ? {
-      user: JSON.parse(JSON.stringify(await SuperTokens.getUser(id, userContext) ?? null)) as unknown,
+      user: normalizeUserSnapshot(JSON.parse(JSON.stringify(await SuperTokens.getUser(id, userContext) ?? null)) as unknown),
       metadata: await getUserMetadata(id, userContext),
       publicMetadata: await getRawUserMetadata(rowndId, userContext),
       mapping: await SuperTokens.getUserIdMapping({ userId: id, userIdType: "ANY", userContext }),
