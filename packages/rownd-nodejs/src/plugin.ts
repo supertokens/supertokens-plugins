@@ -104,12 +104,14 @@ import {
   getRequestedAppVariantIdFromRequest,
   getRequestedClientDomainFromRequest,
   getRequestedDisplayContextFromRequest,
+  getRequestedLinkCapabilitiesFromRequest,
   getRequestedOAuthLoginChallengeFromRequest,
   getRequestedRedirectToPathFromRequest,
   rewriteLinkToBaseUrl,
   rewriteLinkPath,
   createDerivedUserContext,
 } from "./utils";
+import { shouldCompactMagicLink } from "./compact-magic-link";
 import {
   handleDeleteUser,
   handleConnectedSignInMethods,
@@ -259,6 +261,7 @@ function getRowndPasswordlessRequestContextValues(
     rowndAppVariantId: appVariantId,
     rowndOAuthLoginChallenge: oauthLoginChallenge,
     rowndReauthenticate: req.getKeyValueFromQuery("rownd_reauthenticate") === "true",
+    rowndLinkCapabilities: getRequestedLinkCapabilitiesFromRequest(req),
   };
 }
 
@@ -328,7 +331,12 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
         const clientBaseUrl =
           resolvedPluginConfig.clientDomains?.[clientDomainKey];
         const compactMagicLinks =
-          linkKey === "urlWithLinkCode" && resolvedPluginConfig.compactMagicLinks;
+          linkKey === "urlWithLinkCode" &&
+          shouldCompactMagicLink({
+            compactMagicLinks: resolvedPluginConfig.compactMagicLinks,
+            displayContext,
+            linkCapabilities: input?.userContext?.rowndLinkCapabilities,
+          });
         const bootstrapParams = {
           appKey: pluginConfig.rowndAppKey,
           ...(hubBootstrapParams ?? {}),

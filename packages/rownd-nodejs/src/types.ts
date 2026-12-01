@@ -698,7 +698,10 @@ export type RowndPluginDynamicConfig = {
   /** Enable only after every backend instance supports durable disconnect policy. */
   connectedSignInMethods?: { enabled: boolean };
   clientDomains?: RowndClientDomains;
-  /** Shorten passwordless magic links for targets that can resolve their own bootstrap config. Defaults to false. */
+  /**
+   * Shorten passwordless magic links for targets that can resolve their own bootstrap config. Defaults to false.
+   * `mobile_app` links are compacted only when the native SDK advertises the `compact` link capability.
+   */
   compactMagicLinks?: boolean;
   crossDeviceConfirmationBypass?: {
     allowedRedirectPaths: string[];
@@ -770,7 +773,12 @@ export interface RowndEmailChangeRequestContext {
   rowndClientDomain?: string;
   /** Indicates that the native container can complete email verification. */
   rowndNativeEmailVerification?: boolean;
+  /** Link formats the client can handle; unknown values are ignored. */
+  rowndLinkCapabilities?: RowndLinkCapability[];
 }
+
+/** `compact`: the client restores bootstrap config omitted from compact magic links. */
+export type RowndLinkCapability = "compact";
 
 export type RowndClientDomains = {
   mobile?: string;

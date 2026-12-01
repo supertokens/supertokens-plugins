@@ -135,6 +135,22 @@ describe("profile update response ownership", () => {
     expect(getUserById).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [["unknown", "compact", "compact"], ["compact"]],
+    [["full", "Compact"], undefined],
+    ["compact", ["compact"]],
+    [{ compact: true }, undefined],
+  ])("accepts only known link capabilities %j from the body context", async (rowndLinkCapabilities, expected) => {
+    const { invoke } = setup();
+    await invoke({
+      data: { first_name: "After" },
+      context: { rowndDisplayContext: "mobile_app", rowndNativeEmailVerification: true, rowndLinkCapabilities },
+    });
+    const context = vi.mocked(updateUserData).mock.calls[0]![3]!;
+    expect(context).toMatchObject({ rowndDisplayContext: "mobile_app" });
+    expect(context.rowndLinkCapabilities).toEqual(expected);
+  });
+
   it.each([false, true])("preserves email-first ordering (mixed: %s)", async (mixed) => {
     const { invoke, recipeUserId } = setup();
     const result = await invoke({ data: { email: "after@example.com", ...(mixed ? { first_name: "After" } : {}) } });

@@ -2,6 +2,7 @@ import {
   PASSWORDLESS_BYPASS_DEVICE_CONFIRMATION_PARAM,
   PUBLIC_TENANT_ID,
 } from "./constants";
+import type { RowndLinkCapability } from "./types";
 
 const aliases: Record<string, [string, Record<string, string>?]> = {
   appVariantId: ["v"],
@@ -21,6 +22,43 @@ const aliases: Record<string, [string, Record<string, string>?]> = {
   rowndReauthenticate: ["ra", { true: "1" }],
   [PASSWORDLESS_BYPASS_DEVICE_CONFIRMATION_PARAM]: ["bd", { true: "1" }],
 };
+
+const knownLinkCapabilities: readonly RowndLinkCapability[] = ["compact"];
+
+/**
+ * Accepts the Hub's comma-separated `rownd_link_capabilities` query value or a
+ * userContext/API array. Unknown values are dropped so newer clients can
+ * advertise capabilities this plugin version does not understand.
+ */
+export function parseLinkCapabilities(
+  value: unknown,
+): RowndLinkCapability[] | undefined {
+  const values =
+    typeof value === "string"
+      ? value.split(",")
+      : Array.isArray(value)
+        ? value.filter((entry): entry is string => typeof entry === "string")
+        : [];
+  const capabilities = knownLinkCapabilities.filter((capability) =>
+    values.some((entry) => entry.trim() === capability),
+  );
+  return capabilities.length > 0 ? capabilities : undefined;
+}
+
+/**
+ * Native SDKs rebuild incoming links on their own Hub base URL, so a compact
+ * link only works in-app when the SDK says it can restore the omitted
+ * bootstrap config. Older builds get the full link.
+ */
+export function shouldCompactMagicLink(input: {
+  compactMagicLinks?: boolean;
+  displayContext?: unknown;
+  linkCapabilities?: unknown;
+}) {
+  if (!input.compactMagicLinks) return false;
+  if (input.displayContext !== "mobile_app") return true;
+  return parseLinkCapabilities(input.linkCapabilities)?.includes("compact") === true;
+}
 
 export function compactMagicLinkParams(params: URLSearchParams) {
   params.delete("appKey");

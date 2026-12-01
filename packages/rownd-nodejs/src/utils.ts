@@ -5,7 +5,10 @@ import type {
 } from "supertokens-node/types";
 
 import { HUB_LOGIN_PAGE_PATH, PUBLIC_TENANT_ID } from "./constants";
-import { compactMagicLinkParams } from "./compact-magic-link";
+import {
+  compactMagicLinkParams,
+  parseLinkCapabilities,
+} from "./compact-magic-link";
 import { RowndPluginError } from "./errors";
 import type { RowndPluginNormalisedConfig } from "./types";
 
@@ -460,6 +463,14 @@ export function getRequestedDisplayContextFromRequest(
     displayContext === "customer_web_view"
     ? displayContext
     : undefined;
+}
+
+export function getRequestedLinkCapabilitiesFromRequest(
+  req: Pick<SuperTokensRequest, "getKeyValueFromQuery">,
+) {
+  return parseLinkCapabilities(
+    req.getKeyValueFromQuery("rownd_link_capabilities"),
+  );
 }
 
 export function getRequestedClientDomainFromRequest(

@@ -750,13 +750,23 @@ registry, then enable the flag per customer.
 - Web `clientDomains` targets must run the Rownd SDK (which supplies the app key
   and API configuration) or be registered Hub hosts. The SuperTokens website
   domain must also meet this requirement if it can receive links as a fallback.
-- Every native app must set `Rownd.config.baseUrl` to a dedicated customer Hub
-  host (`<customer>.rownd-hub.supertokens.com`) registered in the Hub's host
-  registry. The shared default `https://rownd-hub.supertokens.com` is unsupported:
-  native SDKs reload the link's query and hash on `baseUrl` without injecting
-  bootstrap config. Set `clientDomains.mobile` to that same host, since app
-  links only open the app from hosts serving the customer's `.well-known`
-  association files.
+- `mobile_app` links are compacted only when the native SDK advertises the
+  `compact` link capability. The Hub forwards it as the
+  `rownd_link_capabilities=compact` query parameter; profile update requests
+  can send `rowndLinkCapabilities: ["compact"]` in their body `context`.
+  Starting with the first iOS/Android SDK release that sends link capabilities
+  (versions TBD), native SDKs advertise it and restore the bootstrap config
+  when they open a compact link, so compact links work with any
+  `Rownd.config.baseUrl`, including the shared default. Older app builds send
+  no capability and automatically get full-length links. Unknown capability
+  values are ignored.
+- `createMagicLinkWithConfirmationBypass` follows the same rule: pass
+  `linkCapabilities: ["compact"]` with `displayContext: "mobile_app"` only when
+  the app that opens the link supports it.
+- Keep `clientDomains.mobile` on a host that serves the app's `.well-known`
+  association files (for example `<customer>.rownd-hub.supertokens.com`), and
+  register that host in the Hub's host registry. The registry entry is still
+  needed when a compact link is opened outside the app, in a browser.
 
 ### Same-device Passwordless Hub Policy
 
