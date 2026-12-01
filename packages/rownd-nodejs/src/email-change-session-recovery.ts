@@ -3,6 +3,7 @@ import Session from "supertokens-node/recipe/session";
 import type { APIOptions } from "supertokens-node/recipe/emailverification";
 import type { SessionContainerInterface } from "supertokens-node/recipe/session/types";
 import type { UserContext } from "supertokens-node/types";
+import { cjsDefaultExport } from "./cjs-interop";
 import type { RowndEmailChangeSessionsRevokedError } from "./errors";
 import { logDebugMessage } from "./logger";
 import { validateConsumedPasswordlessEmail } from "./supertokens-repository";
@@ -30,12 +31,7 @@ async function resolveResponseClearer(): Promise<ClearSessionFromResponse | unde
       import("supertokens-node/lib/build/recipe/session/recipe"),
       import("supertokens-node/lib/build/recipe/session/cookieAndHeaders"),
     ]);
-    // Native ESM wraps the SDK's CommonJS default export in module.exports.
-    const recipeExport = recipeModule.default as
-      | typeof recipeModule.default
-      | { default: typeof recipeModule.default }
-      | undefined;
-    const recipe = recipeExport && "default" in recipeExport ? recipeExport.default : recipeExport;
+    const recipe = cjsDefaultExport(recipeModule.default);
     if (
       typeof recipe?.getInstanceOrThrowError !== "function" ||
       typeof clearSessionFromAllTokenTransferMethods !== "function"

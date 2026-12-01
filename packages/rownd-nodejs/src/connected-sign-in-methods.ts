@@ -2,7 +2,9 @@ import { createHash } from "node:crypto";
 import SuperTokens from "supertokens-node";
 import Multitenancy from "supertokens-node/recipe/multitenancy";
 import Session from "supertokens-node/recipe/session";
-import PasswordlessRecipe from "supertokens-node/lib/build/recipe/passwordless/recipe";
+// No public API exposes the app's passwordless contactMethod/flowType.
+// eslint-disable-next-line no-restricted-imports -- unwrapped with cjsDefaultExport below
+import PasswordlessRecipeExport from "supertokens-node/lib/build/recipe/passwordless/recipe";
 import type { SessionContainerInterface } from "supertokens-node/recipe/session/types";
 import { isEmailSignInEnabled } from "./config";
 import { isSyntheticEmail, resolveCanonicalEmailForTenant } from "./canonical-email";
@@ -13,7 +15,10 @@ import { assertRetainedPasswordlessAuthentication, assertRetainedPasswordlessAut
 import { logSignInMethodPolicy, signInMethodPolicyFailureLevel } from "./sign-in-method-policy-log";
 import { RowndSignInMethodError } from "./errors";
 import type { RowndPluginNormalisedConfig } from "./types";
+import { cjsDefaultExport } from "./cjs-interop";
 import { clearSuperTokensCoreCallCache, isRecord, type JsonRecord } from "./utils";
+
+const PasswordlessRecipe = cjsDefaultExport(PasswordlessRecipeExport);
 
 export type ConnectedSignInMethod = {
   id: string;

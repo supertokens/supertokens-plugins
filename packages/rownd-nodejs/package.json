@@ -20,7 +20,8 @@
     "dist"
   ],
   "scripts": {
-    "build": "rm -rf dist && tsup",
+    "build": "rm -rf dist && tsup && npm run test:dist",
+    "test:dist": "node scripts/dist-smoke.mjs",
     "cli": "npm run build && node dist/cli.js",
     "lint": "eslint ./src --ext .ts",
     "prepack": "npm run build",
