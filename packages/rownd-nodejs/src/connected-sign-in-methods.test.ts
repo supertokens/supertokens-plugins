@@ -8,8 +8,9 @@ import { completeDisconnectedSignInMethod, getDisconnectedSignInMethods, recordD
 import { assertRetainedPasswordlessAuthentication, assertRetainedPasswordlessAuthenticationFresh } from "./session-authentication";
 import { RowndSignInMethodError } from "./errors";
 
-vi.mock("supertokens-node", () => ({ default: { getUser: vi.fn(), getUserIdMapping: vi.fn(),
-  deleteUser: vi.fn(), isRecipeInitialized: () => true, convertToRecipeUserId: (id: string) => ({ getAsString: () => id }) } }));
+vi.mock("supertokens-node", async (importOriginal) => ({ Error: (await importOriginal<typeof import("supertokens-node")>()).Error,
+  default: { getUser: vi.fn(), getUserIdMapping: vi.fn(),
+    deleteUser: vi.fn(), isRecipeInitialized: () => true, convertToRecipeUserId: (id: string) => ({ getAsString: () => id }) } }));
 vi.mock("supertokens-node/recipe/session", () => ({ default: { revokeAllSessionsForUser: vi.fn(), getAllSessionHandlesForUser: vi.fn() } }));
 vi.mock("supertokens-node/recipe/multitenancy", () => ({ default: { disassociateUserFromTenant: vi.fn(), getTenant: vi.fn() } }));
 vi.mock("supertokens-node/lib/build/recipe/passwordless/recipe", () => ({ default: {

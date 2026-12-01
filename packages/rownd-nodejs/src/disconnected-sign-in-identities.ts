@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import SuperTokens from "supertokens-node";
-import SuperTokensError from "supertokens-node/lib/build/error";
+// The public `Error` export is the class supertokens-node itself throws and checks, and unlike
+// `lib/build/error` it resolves to the class under both CJS and native ESM.
+import SuperTokens, { Error as SuperTokensError } from "supertokens-node";
 import UserMetadata from "supertokens-node/recipe/usermetadata";
 import type { RecipeInterface as AccountLinkingRecipe } from "supertokens-node/recipe/accountlinking/types";
 import type { JSONObject } from "supertokens-node/types";
