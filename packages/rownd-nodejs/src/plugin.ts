@@ -126,13 +126,15 @@ import {
   handleValidatePasswordlessConfirmationBypass,
 } from "./pluginImplementation";
 
-import { passwordlessSessionReceipt, withProvenSessionAuthentication } from "./session-authentication";
+import { isSessionHandoff, passwordlessSessionReceipt, readSessionUserSnapshot, SESSION_AUTHENTICATION_KEY, withProvenSessionAuthentication } from "./session-authentication";
+import { handleSessionHandoffConsume } from "./session-handoff";
 import { withAppleJwksRetry } from "./apple-jwks-retry";
 
 const DISABLED_MIGRATION_ROWND_APP_KEY = "migration-disabled";
 const PENDING_EMAIL_VERIFICATION_SESSION_ERROR =
   "email change verification requires the initiating session";
 const INACTIVE_PASSWORDLESS_EMAIL_REASON = "No existing account found";
+const HANDOFF_LINKING_REASON = "Sign in again before linking accounts";
 const THIRD_PARTY_AUTHENTICATION = Symbol("rownd.thirdPartyAuthentication");
 const PASSWORDLESS_ISSUANCE = Symbol("rownd.passwordlessIssuance");
 const PASSWORDLESS_LINK_CANDIDATE = Symbol("rownd.passwordlessLinkCandidate");
@@ -381,7 +383,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
           audience: pluginConfig.rowndJwtAudience!,
           jwksUrl: pluginConfig.jwksUrl,
         }) : undefined);
-      setPluginConfig(pluginConfig);
+      setPluginConfig(pluginConfig, telemetryClient.recordEvent);
 
       if (pluginConfig.enableDebugLogs) {
         enableDebugLogs();
@@ -450,6 +452,11 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                 path: `${apiBasePath}${HANDLE_BASE_PATH}/guest`,
                 method: "post" as const,
                 handler: withRequestHandler(handleGuestLogin(routeHandlerDeps)),
+              },
+              {
+                path: `${apiBasePath}${HANDLE_BASE_PATH}/session-handoff/consume`,
+                method: "post" as const,
+                handler: handleSessionHandoffConsume(routeHandlerDeps),
               },
               ...(!pluginConfig.disableRowndUserMigration
                 ? [
@@ -1086,7 +1093,11 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   resolved.userContext,
                   { rowndAppVariantId: appVariantId },
                 );
-                let session = input.shouldTryLinkingWithSessionUser === false ? undefined : input.session;
+                const handoff = isSessionHandoff(input.session);
+                if (handoff && input.shouldTryLinkingWithSessionUser === true) {
+                  return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason: HANDOFF_LINKING_REASON };
+                }
+                let session = input.shouldTryLinkingWithSessionUser === false || handoff ? undefined : input.session;
                 const sessionUserId = session?.getUserId(operationContext);
                 const sessionOwner = sessionUserId && authSnapshot?.inspections.get(sessionUserId);
                 if (session && sessionUserId && sessionOwner) {
@@ -1135,7 +1146,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   const response = await consumeCodePOST({
                     ...input,
                     // Authenticate the historical owner instead of upgrading the incidental guest session.
-                    ...(historicalScope ? { session: undefined, shouldTryLinkingWithSessionUser: false } : { session }),
+                    ...(historicalScope || handoff ? { session: undefined, shouldTryLinkingWithSessionUser: false } : { session }),
                     userContext: consumeContext,
                     options: historicalScope ? {
                       ...input.options,
@@ -1348,6 +1359,10 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                 if (originalImplementation.signInUpPOST === undefined) {
                   throw new Error("ThirdParty signInUpPOST is unavailable");
                 }
+                const handoff = isSessionHandoff(input.session);
+                if (handoff && input.shouldTryLinkingWithSessionUser === true) {
+                  return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason: HANDOFF_LINKING_REASON };
+                }
 
                 const appVariantId = getRequestedAppVariantIdFromRequest(
                   input.options.req,
@@ -1373,7 +1388,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                 let response;
                 try {
                   let provider = withAppleJwksRetry(input.provider);
-                  if (input.session && input.shouldTryLinkingWithSessionUser !== false && provider.type === "oauth2") {
+                  if (!handoff && input.session && input.shouldTryLinkingWithSessionUser !== false && provider.type === "oauth2") {
                     const oauthProvider = provider;
                     provider = { ...oauthProvider, getUserInfo: async (providerInput: Parameters<typeof oauthProvider.getUserInfo>[0]) => {
                       const userInfo = await oauthProvider.getUserInfo(providerInput);
@@ -1386,6 +1401,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   }
                   response = await originalImplementation.signInUpPOST({
                     ...input,
+                    ...(handoff ? { session: undefined, shouldTryLinkingWithSessionUser: false } : {}),
                     // Retry verification only: an OAuth authorization code may already be consumed.
                     provider,
                     userContext: operationContext,
@@ -1534,7 +1550,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
               return {
                 ...config,
                 shouldDoAutomaticAccountLinking: accountLinkingDecision = async (...input) => {
-                  if (input[4]?.rowndDisableAutomaticAccountLinking === true) {
+                  if (isSessionHandoff(input[2]) || input[4]?.rowndDisableAutomaticAccountLinking === true) {
                     return {
                       shouldAutomaticallyLink: false,
                       shouldRequireVerification: false,
@@ -1593,6 +1609,8 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
             functions: (originalImplementation) => ({
               ...originalImplementation,
               createNewSession: async (input) => {
+                const accessTokenPayload = { ...input.accessTokenPayload };
+                delete accessTokenPayload[SESSION_AUTHENTICATION_KEY];
                 const authentication = thirdPartyAuthenticationOperation(input.userContext);
                 const passwordlessIssuance = Reflect.get(input.userContext, PASSWORDLESS_ISSUANCE) as PasswordlessIssuance | undefined;
                 if (passwordlessIssuance?.session) throw new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED");
@@ -1610,11 +1628,12 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                 const { rowndSessionClaims, rowndIsAnonymousClaim, inspection } =
                   await buildRowndSessionAndAnonymousClaims(
                     input.userId,
-                    input.accessTokenPayload,
+                    accessTokenPayload,
                     appVariantId,
                     resolved.userContext,
                     input.recipeUserId.getAsString(),
                     true,
+                    { userSnapshot: readSessionUserSnapshot(resolved.userContext, input.userId) },
                   );
                 try {
                   const { gate } = await checkSignInMethodAuthentication(input.userId, input.recipeUserId,
@@ -1632,7 +1651,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   ? passwordlessSessionReceipt(inspection, input.recipeUserId.getAsString(), input.tenantId, consumed) : undefined;
                 const session = await originalImplementation.createNewSession({
                   ...input,
-                  accessTokenPayload: { ...input.accessTokenPayload, ...rowndSessionClaims, ...rowndIsAnonymousClaim, ...receipt?.accessTokenPayload },
+                  accessTokenPayload: { ...accessTokenPayload, ...rowndSessionClaims, ...rowndIsAnonymousClaim, ...receipt?.accessTokenPayload },
                   sessionDataInDatabase: { ...input.sessionDataInDatabase, ...receipt?.sessionDataInDatabase },
                   userContext: resolved.userContext,
                 });

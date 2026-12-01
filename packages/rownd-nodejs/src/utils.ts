@@ -343,6 +343,14 @@ export function resolveAllowedClientDomain(input: {
   return normalizedClientDomain;
 }
 
+function stripLeadingAndTrailingAsciiControlAndSpace(value: string) {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) <= 0x20) start++;
+  while (end > start && value.charCodeAt(end - 1) <= 0x20) end--;
+  return value.slice(start, end);
+}
+
 export function normalizeRedirectToPathForClientDomain(
   redirectToPath: string | undefined,
   clientDomain: string,
@@ -355,27 +363,41 @@ export function normalizeRedirectToPathForClientDomain(
     return redirectToPath;
   }
 
-  if (redirectToPath.startsWith("//")) {
+  const stripped = stripLeadingAndTrailingAsciiControlAndSpace(redirectToPath);
+  if (!stripped || /^[\\/]{2}/.test(stripped)) {
     throw new Error("redirectToPath cannot be schemaless");
   }
 
   const normalizedClientDomain = normalizeClientDomain(clientDomain);
-  const redirectUrl = new URL(
-    redirectToPath,
-    normalizedClientDomain.endsWith("://")
-      ? "http://localhost"
-      : normalizedClientDomain,
-  );
-  const hasExplicitScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(redirectToPath);
+  const isHttpClientDomain =
+    normalizedClientDomain.startsWith("http://") ||
+    normalizedClientDomain.startsWith("https://");
+  const baseOrigin = isHttpClientDomain
+    ? normalizedClientDomain
+    : "http://rownd-relative.invalid";
+  const redirectUrl = new URL(redirectToPath, baseOrigin);
 
-  if (hasExplicitScheme) {
-    if (redirectUrl.protocol !== "http:" && redirectUrl.protocol !== "https:") {
-      throw new Error("redirectToPath must be http(s) or relative");
-    }
+  if (redirectUrl.protocol !== "http:" && redirectUrl.protocol !== "https:") {
+    throw new Error("redirectToPath must be http(s) or relative");
+  }
 
+  if (redirectUrl.username || redirectUrl.password) {
+    throw new Error("redirectToPath cannot contain credentials");
+  }
+
+  if (isHttpClientDomain) {
     if (redirectUrl.origin !== normalizedClientDomain) {
       throw new Error("redirectToPath must match clientDomain");
     }
+  } else if (
+    new URL(redirectToPath, "http://rownd-relative-check.invalid").origin ===
+    redirectUrl.origin
+  ) {
+    throw new Error("redirectToPath must match clientDomain");
+  }
+
+  if (redirectUrl.pathname.startsWith("//")) {
+    throw new Error("redirectToPath cannot normalize to a schemaless URL");
   }
 
   return `${redirectUrl.pathname}${redirectUrl.search}${redirectUrl.hash}`;
@@ -384,7 +406,7 @@ export function normalizeRedirectToPathForClientDomain(
 export function assertAllowedBypassRedirectPath(
   pluginConfig: RowndPluginNormalisedConfig,
   redirectToPath: string | undefined,
-) {
+): asserts redirectToPath is string {
   if (!redirectToPath) {
     throw new Error(
       "redirectToPath is required for confirmation bypass magic links",
