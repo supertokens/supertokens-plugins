@@ -1786,7 +1786,8 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                       },
                     );
                   } catch (error) {
-                    if (error instanceof RowndEmailChangeSessionsRevokedError) {
+                    const sessionsRevoked = error instanceof RowndEmailChangeSessionsRevokedError;
+                    if (sessionsRevoked) {
                       await restoreSessionAfterFailedEmailChange({
                         error,
                         session: input.session,
@@ -1794,18 +1795,19 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                         res: input.options.res,
                         userContext: input.userContext,
                       });
+                    }
+                    const cause = sessionsRevoked ? error.cause : error;
+                    if (cause instanceof RowndEmailChangeError) {
                       return {
                         status: "GENERAL_ERROR" as const,
-                        message:
-                          error.cause instanceof RowndEmailChangeError
-                            ? error.cause.message
-                            : EMAIL_CHANGE_COMPLETION_FAILED_ERROR,
+                        message: cause.message,
+                        ...(cause.errorCode ? { error_code: cause.errorCode } : {}),
                       };
                     }
-                    if (error instanceof RowndEmailChangeError) {
+                    if (sessionsRevoked) {
                       return {
                         status: "GENERAL_ERROR" as const,
-                        message: error.message,
+                        message: EMAIL_CHANGE_COMPLETION_FAILED_ERROR,
                       };
                     }
                     throw error;
