@@ -542,6 +542,12 @@ owner resolve to the same internal primary, or the request returns HTTP 409 with
 `EMAIL_CHANGE_ACCOUNT_MISMATCH` before writes. Authenticated tenant mismatch is
 also refused. The authenticated session always selects the account being updated.
 
+For an email ownership conflict, both profile PUT routes return HTTP 409 and
+email verification consume returns `GENERAL_ERROR`. All three keep the message
+`email cannot be used for this account` and include
+`error_code: "EMAIL_CHANGE_EMAIL_UNAVAILABLE"`. Clients should match the code
+rather than the message.
+
 Protected continuation PUTs also send `context.rowndExpectedTenantId`, including
 the literal `"public"`. Both routes compare it with the live session tenant before
 writes, so a same-owner session switching tenants after a client-side check is

@@ -667,7 +667,11 @@ an optional `variant.name`, and optional raw `variant.config` compatibility data
 These `RowndMigrationPlugin.init` options are related to the Hub but live outside
 `appConfig`:
 
-- `schema`: defines user profile fields and their visibility.
+- `schema`: defines user profile fields and their visibility. When phone sign-in
+  is enabled and no `phone_number` field is configured, the Hub receives a
+  read-only `phone_number` field because the profile update routes reject writes
+  to it. An explicitly configured `phone_number` keeps its schema settings and
+  does not change the phone sign-in credential.
 - `clientDomains`: maps browser, mobile, and custom client names to link origins.
 - `crossDeviceConfirmationBypass`: allows selected server-created magic links to
   bypass cross-device confirmation after frontend validation.

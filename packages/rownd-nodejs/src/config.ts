@@ -870,6 +870,7 @@ export function buildRowndAppConfig(
       display_name: "Phone number",
       type: "string",
       user_visible: true,
+      read_only: true,
     };
   }
   if (signInMethods.google.enabled && !finalSchema.google_id) {

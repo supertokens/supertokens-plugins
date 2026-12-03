@@ -26,6 +26,7 @@ export class RowndEmailChangeError extends Error {
     public readonly code: "CONFLICT" | "AMBIGUOUS" | "INVALID_EMAIL",
     public readonly httpStatus: number,
     message: string,
+    public readonly errorCode?: "EMAIL_CHANGE_EMAIL_UNAVAILABLE",
   ) {
     super(message);
   }
