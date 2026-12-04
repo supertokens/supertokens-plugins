@@ -1,5 +1,11 @@
 # @supertokens-plugins/rownd-nodejs
 
+## 2.4.0
+
+### Minor Changes
+
+- 67eec56: Shorten capability-gated compact magic links to `/l` on Rownd Hub client domains and custom app schemes. Compact links now omit the passwordless flow type, but still include any explicit sign-in or sign-up intent. Full-length links and email verification are unchanged.
+
 ## 2.3.0
 
 ### Minor Changes
