@@ -747,10 +747,11 @@ RowndMigrationPlugin.init({
 Set `compactMagicLinks: true` to shorten passwordless email and SMS magic
 links, including links from `createMagicLinkWithConfirmationBypass`. Compact
 links omit `appKey`, `apiDomain`, and `apiBasePath` and use shorter names for
-optional parameters. They also omit `displayContext=browser` and
-`tenantId=public` because the Hub defaults to those values. Email verification
-links are unchanged. The flag defaults to `false` and can be overridden per
-tenant with `resolveConfig`.
+optional parameters. They keep the display context as `d` when it is not
+`browser`, omit `tenantId=public`, and omit the flow type (`f`). The intent
+parameter (`i`) is sent only for sign-up (`i=u`); the Hub defaults to sign-in.
+Email verification links are unchanged. The flag defaults to `false` and can
+be overridden per tenant with `resolveConfig`.
 
 Deploy a Hub version that supports compact links first, populate its host
 registry, then enable the flag per customer.
@@ -763,12 +764,20 @@ registry, then enable the flag per customer.
   advertises the `compact` link capability. The Hub forwards it as the
   `rownd_link_capabilities=compact` query parameter on passwordless create-code
   and resend-code requests.
-  Starting with the first iOS/Android SDK release that sends link capabilities
-  (versions TBD), native SDKs advertise it and restore the bootstrap config
-  when they open a compact link, so compact links work with any
+  iOS SDK 0.3.0 and Android SDK 0.2.0 are the first releases that advertise
+  link capabilities and restore the bootstrap config when they open a compact
+  link, so compact links work with any
   `Rownd.config.baseUrl`, including the shared default. Older app builds send
   no capability and automatically get full-length links. Unknown capability
   values are ignored.
+- Links compacted because the app advertised `compact` use `/l` when their
+  `clientDomains` target is `rownd-hub.supertokens.com`,
+  `rownd-hub.supertokens.io`, a subdomain of either, or a custom scheme (for
+  example, `myapp://l?…`). iOS SDK 0.3.0+ and Android SDK 0.2.0+ handle `/l`;
+  links opened in a browser require Hub v0.0.13+. All other links keep
+  `/account/login`, including customer websites, custom Hub domains,
+  the SuperTokens website-domain fallback, and links compacted without a
+  capability requirement.
 - `createMagicLinkWithConfirmationBypass` follows the same rule: pass
   `linkCapabilities: ["compact"]` when using `displayContext: "mobile_app"` or
   `clientDomain: "mobile"` only if the app that opens the link supports it.
