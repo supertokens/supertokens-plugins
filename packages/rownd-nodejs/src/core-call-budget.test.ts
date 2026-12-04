@@ -92,6 +92,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
   let extraWritableIds: string[];
   let sessionSelector: string | undefined;
   let signInRecipe: "passwordless" | "thirdparty" | undefined;
+  let magicLinks: string[] | undefined;
   const internalId = "core-owner";
   const externalId = "rownd-owner";
   const email = "owner@example.com";
@@ -127,7 +128,9 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       },
       appInfo: { appName: "Core call budgets", apiDomain: appUrl, websiteDomain: "http://localhost:3000" },
       recipeList: [Session.init(), UserMetadata.init(), EmailVerification.init({ mode: "OPTIONAL" }),
-        Passwordless.init({ contactMethod: "EMAIL", flowType: "MAGIC_LINK" }),
+        Passwordless.init({ contactMethod: "EMAIL", flowType: "MAGIC_LINK",
+          ...(magicLinks ? { emailDelivery: { override: (original) => ({ ...original,
+            sendEmail: async ({ urlWithLinkCode }) => { magicLinks!.push(urlWithLinkCode!); } }) } } : {}) }),
         ...(signInRecipe === "thirdparty" ? [ThirdParty.init({ signInAndUpFeature: { providers: [{
           config: {
             thirdPartyId: provider.id, clients: [{ clientId: "disposable-only" }],
@@ -142,6 +145,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
         }] } })] : [])],
       experimental: { plugins: [init({
         disableRowndUserMigration: true, metadataMode,
+        ...(magicLinks ? { compactMagicLinks: true, clientDomains: { mobile: "https://mobile.example.com" } } : {}),
         subBrands: { existing: { variant: { id: "existing" } }, added: { variant: { id: "added" } } },
       })] },
     });
@@ -157,6 +161,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
     extraWritableIds = [];
     sessionSelector = undefined;
     signInRecipe = undefined;
+    magicLinks = undefined;
     attempts = [];
     unexpected = [];
     indexReads = 0;
@@ -253,6 +258,11 @@ describe("complete protected route Core budgets (installed SDK)", () => {
         case "GET /recipe/user/email/verify":
           if (!signInRecipe || url.searchParams.get("email") !== email) return reject();
           return reply({ status: "OK", isVerified: true });
+        case "POST /public/recipe/signinup/code":
+          if (!magicLinks || body.email !== email) return reject();
+          return reply({ status: "OK", preAuthSessionId: device.preAuthSessionId, codeId: "budget-code",
+            deviceId: "budget-device-id", userInputCode: "123456", linkCode: loginCode,
+            codeLifetime: 900_000, timeCreated: Date.now() });
         case "POST /public/recipe/signinup/code/consume":
           if (signInRecipe !== "passwordless" || body.linkCode !== loginCode || body.preAuthSessionId !== device.preAuthSessionId) return reject();
           return reply({ status: "OK", createdNewUser: false, user, recipeUserId, consumedDevice: device });
@@ -487,6 +497,40 @@ describe("complete protected route Core budgets (installed SDK)", () => {
     expect(indexReads - before).toBe(passwordless ? 0 : 1);
     return response;
   }
+
+  it.each(["compatibility", "dual-write", "canonical"] as const)(
+    "budgets passwordless code creation independently of link capabilities in %s mode", async (mode) => {
+      mapped = true;
+      signInRecipe = "passwordless";
+      const run = async (query: string) => {
+        magicLinks = [];
+        initSDK(false, mode);
+        attempts = [];
+        const response = await fetch(`${appUrl}/auth/signinup/code?rownd_display_context=mobile_app${query}`, {
+          method: "POST",
+          headers: { rid: "passwordless", "fdi-version": "1.18", "st-auth-mode": "header", "content-type": "application/json" },
+          body: JSON.stringify({ email }),
+        });
+        expect({ status: response.status, body: await response.json() }).toMatchObject({ status: 200, body: { status: "OK" } });
+        expect(magicLinks).toHaveLength(1);
+        return { link: new URL(magicLinks[0]!), counts: countCoreCalls() };
+      };
+      const full = await run("");
+      const compact = await run("&rownd_link_capabilities=compact");
+
+      expect(full.link.searchParams.get("appKey")).not.toBeNull();
+      expect(compact.link.searchParams.get("appKey")).toBeNull();
+      expect(compact.link.searchParams.get("d")).toBe("m");
+      expect(full.counts).toEqual({
+        "GET /public/recipe/multitenancy/tenant/v2": 1,
+        "GET /public/users/by-accountinfo": 2,
+        "GET /recipe/userid/map": 2,
+        "GET /recipe/user/metadata": 2,
+        "POST /public/recipe/signinup/code": 1,
+      });
+      expect(compact.counts).toEqual(full.counts);
+    },
+  );
 
   it.each((["passwordless", "thirdparty"] as const).flatMap((recipe) =>
     ["existing", "added"].map((variant) => ({ recipe, variant }))))(

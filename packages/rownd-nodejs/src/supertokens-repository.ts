@@ -53,6 +53,7 @@ import {
 import { RowndEmailChangeError, RowndEmailChangeSessionsRevokedError, RowndPluginError } from "./errors";
 import { logDebugMessage } from "./logger";
 import { resolveEmailForAuthentication } from "./canonical-email";
+import { parseLinkCapabilities, shouldCompactMagicLink } from "./compact-magic-link";
 import {
   assertRowndAppVariantIsConfigured,
   getConfigForUserContext,
@@ -157,6 +158,12 @@ export type CreateMagicLinkWithConfirmationBypassInput = {
   clientDomain?: string;
   displayContext?: BypassDisplayContext;
   appVariantId?: string;
+  /**
+   * Link formats the client that opens the link can handle; unknown values are
+   * ignored. Links with `mobile_app` display context or the `mobile` client
+   * domain key are compacted only when this includes `compact`.
+   */
+  linkCapabilities?: string[];
 };
 
 export async function importUser(
@@ -1572,12 +1579,14 @@ export async function createMagicLinkWithConfirmationBypass(
     clientDomain,
   );
   assertAllowedBypassRedirectPath(pluginConfig, redirectToPath);
+  const linkCapabilities = parseLinkCapabilities(input.linkCapabilities);
 
   const operationContext = createDerivedUserContext(resolved.userContext, {
     rowndDisplayContext: input.displayContext,
     rowndRedirectToPath: redirectToPath,
     rowndClientDomain: input.clientDomain,
     rowndAppVariantId: appVariantId,
+    rowndLinkCapabilities: linkCapabilities,
   });
   if (hasEmail) {
     const preparation = await prepareEmailForPasswordlessAuth({
@@ -1620,7 +1629,12 @@ export async function createMagicLinkWithConfirmationBypass(
   return rewriteMagicLink({
     magicLink,
     clientDomain,
-    compactMagicLinks: pluginConfig.compactMagicLinks,
+    compactMagicLinks: shouldCompactMagicLink({
+      compactMagicLinks: pluginConfig.compactMagicLinks,
+      displayContext: input.displayContext,
+      clientDomainKey: input.clientDomain,
+      linkCapabilities,
+    }),
     bootstrapParams: {
       ...getMagicLinkBootstrapParams({
         appKey: pluginConfig.rowndAppKey,
