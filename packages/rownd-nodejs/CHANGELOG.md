@@ -1,5 +1,15 @@
 # @supertokens-plugins/rownd-nodejs
 
+## 2.3.0
+
+### Minor Changes
+
+- 5d3b5a3: With `compactMagicLinks` enabled, compact magic links with `mobile_app` display context or the `mobile` client domain key only when the native SDK advertises the `compact` link capability (`rownd_link_capabilities` query parameter on passwordless create-code and resend-code requests, or the new `linkCapabilities` option of `createMagicLinkWithConfirmationBypass`). Older app builds get full-length links.
+
+### Patch Changes
+
+- f3bc318: Add `error_code: "EMAIL_CHANGE_EMAIL_UNAVAILABLE"` to email ownership conflict responses from the profile PUT routes and email verification consume, without changing the existing message. Mark the `phone_number` field synthesized for phone sign-in as read-only so the Hub doesn't offer an edit the plugin rejects.
+
 ## 2.2.1
 
 ### Patch Changes
