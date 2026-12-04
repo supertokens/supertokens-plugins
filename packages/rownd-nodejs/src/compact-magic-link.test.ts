@@ -5,7 +5,10 @@ import { compactMagicLinkParams } from "./compact-magic-link";
 import { getPluginConfig, resolvePluginConfigSnapshot } from "./config";
 import { RowndConfigResolutionError } from "./errors";
 import { init } from "./plugin";
-import { createMagicLinkWithConfirmationBypass } from "./supertokens-repository";
+import {
+  createMagicLinkWithConfirmationBypass,
+  type CreateMagicLinkWithConfirmationBypassInput,
+} from "./supertokens-repository";
 import type { RowndPluginConfig } from "./types";
 
 const website = "https://hub.example.com";
@@ -75,6 +78,7 @@ describe("compact magic links", () => {
         rowndOAuthLoginChallenge: "challenge",
         rowndAuthIntent: "sign_up",
         rowndReauthenticate: true,
+        rowndLinkCapabilities: ["compact"],
       },
     });
     const input = {
@@ -133,6 +137,7 @@ describe("compact magic links", () => {
       displayContext: "browser",
       redirectToPath: "/profile",
       userContext: { rowndOAuthLoginChallenge: "challenge" },
+      linkCapabilities: ["compact"],
     });
 
     expect(link).toBe(expected);
@@ -334,81 +339,124 @@ describe("compact magic link capabilities", () => {
     ["browser", ""],
     ["customer_web_view", "&d=w"],
     [undefined, ""],
-  ])("compacts %s links without a capability", async (rowndDisplayContext, displayParam) => {
-    const links = await deliver(makePlugin({ clientDomains, compactMagicLinks: true }), {
+  ])("compacts %s links to a non-mobile client domain without a capability", async (rowndDisplayContext, displayParam) => {
+    const links = await deliver(makePlugin({
+      clientDomains: { web: mobile },
+      compactMagicLinks: true,
+    }), {
       ...linkContext,
+      rowndClientDomain: "web",
       rowndDisplayContext,
     });
 
     expect(links).toEqual([compactLink(displayParam), compactLink(displayParam)]);
   });
 
-  describe.each(["createCodePOST", "resendCodePOST"] as const)("%s", (api) => {
-    async function callApi(query: Record<string, string>, userContext: Record<string, unknown> = {}) {
-      const plugin = makePlugin({ clientDomains, compactMagicLinks: true });
-      const original = vi.fn().mockResolvedValue({ status: "OK" });
-      const device = {
-        preAuthSessionId: "pid",
-        failedCodeInputAttemptCount: 0,
-        phoneNumber: "+12025550123",
-        codes: [],
-      };
-      await plugin.overrideMap.passwordless.apis({ [api]: original })[api]({
-        phoneNumber: "+12025550123",
-        deviceId: "device",
-        preAuthSessionId: "pid",
-        options: {
-          req: {
-            getKeyValueFromQuery: (key: string) => query[key],
-            getJSONBody: async () => ({}),
-          },
-          recipeImplementation: {
-            listCodesByDeviceId: vi.fn().mockResolvedValue(device),
-            listCodesByPreAuthSessionId: vi.fn().mockResolvedValue(device),
-          },
+  async function callApi(
+    plugin: ReturnType<typeof makePlugin>,
+    api: "createCodePOST" | "resendCodePOST",
+    query: Record<string, string>,
+    userContext: Record<string, unknown> = {},
+  ) {
+    const original = vi.fn().mockResolvedValue({ status: "OK" });
+    const device = {
+      preAuthSessionId: "pid",
+      failedCodeInputAttemptCount: 0,
+      phoneNumber: "+12025550123",
+      codes: [],
+    };
+    await plugin.overrideMap.passwordless.apis({ [api]: original })[api]({
+      phoneNumber: "+12025550123",
+      deviceId: "device",
+      preAuthSessionId: "pid",
+      options: {
+        req: {
+          getKeyValueFromQuery: (key: string) => query[key],
+          getJSONBody: async () => ({}),
         },
-        userContext,
-      });
-      expect(original).toHaveBeenCalledTimes(1);
-      return { plugin, userContext: original.mock.calls[0]![0].userContext };
-    }
+        recipeImplementation: {
+          listCodesByDeviceId: vi.fn().mockResolvedValue(device),
+          listCodesByPreAuthSessionId: vi.fn().mockResolvedValue(device),
+        },
+      },
+      userContext,
+    });
+    expect(original).toHaveBeenCalledTimes(1);
+    return original.mock.calls[0]![0].userContext;
+  }
 
+  const fullRequestLink = `${mobile}/account/login?preAuthSessionId=pid&tenantId=public&appKey=test-key&apiDomain=https%3A%2F%2Fapi.example.com&apiBasePath=%2Fauth`;
+  const compactRequestLink = `${mobile}/account/login?preAuthSessionId=pid`;
+
+  describe.each(["createCodePOST", "resendCodePOST"] as const)("%s", (api) => {
     it.each([
       ["compact", ["compact"]],
       ["unknown, compact ,compact", ["compact"]],
       ["COMPACT,full", undefined],
       ["", undefined],
     ])("reads rownd_link_capabilities=%j as %j", async (capabilities, expected) => {
-      const { userContext } = await callApi({ rownd_link_capabilities: capabilities });
+      const plugin = makePlugin({ clientDomains, compactMagicLinks: true });
+      const userContext = await callApi(plugin, api, { rownd_link_capabilities: capabilities });
       expect(userContext.rowndLinkCapabilities).toEqual(expected);
     });
 
     it("ignores a caller-supplied capability when the request has none", async () => {
-      const { userContext } = await callApi({}, { rowndLinkCapabilities: ["compact"] });
+      const plugin = makePlugin({ clientDomains, compactMagicLinks: true });
+      const userContext = await callApi(plugin, api, {}, { rowndLinkCapabilities: ["compact"] });
       expect(userContext.rowndLinkCapabilities).toBeUndefined();
     });
 
     it.each([
-      [{ rownd_link_capabilities: "compact" }, `${mobile}/account/login?preAuthSessionId=pid&d=m#code`],
-      [{}, `${mobile}/account/login?preAuthSessionId=pid&tenantId=public&appKey=test-key&apiDomain=https%3A%2F%2Fapi.example.com&apiBasePath=%2Fauth&displayContext=mobile_app#code`],
+      [{ rownd_link_capabilities: "compact" }, `${compactRequestLink}&d=m&f=cl#code`],
+      [{}, `${fullRequestLink}&passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK&displayContext=mobile_app#code`],
     ])("emits the mobile_app link for request query %j", async (query, expected) => {
-      const { plugin, userContext } = await callApi({ rownd_display_context: "mobile_app", ...query });
-      const sendSms = vi.fn();
-      await plugin.overrideMap.passwordless.config({}).smsDelivery.override({ sendSms }).sendSms({
-        urlWithLinkCode: `${website}/auth/verify?preAuthSessionId=pid&tenantId=public#code`,
-        userContext,
-      });
-
-      expect(sendSms.mock.calls[0]![0].urlWithLinkCode).toBe(expected);
+      const plugin = makePlugin({ clientDomains, compactMagicLinks: true });
+      const userContext = await callApi(plugin, api, { rownd_display_context: "mobile_app", ...query });
+      expect(await deliver(plugin, userContext)).toEqual([expected, expected]);
     });
+
+    it.each([undefined, "invalid", "browser"])("requires the capability for the mobile domain with display context %s", async (displayContext) => {
+      const query = {
+        rownd_client_domain: "mobile",
+        ...(displayContext === undefined ? {} : { rownd_display_context: displayContext }),
+      };
+      const disabled = makePlugin({ clientDomains, compactMagicLinks: false });
+      const full = await deliver(disabled, await callApi(disabled, api, query));
+      const displayParam = displayContext === "browser" ? "&displayContext=browser" : "";
+      const expected = `${fullRequestLink}&passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK${displayParam}#code`;
+      expect(full).toEqual([expected, expected]);
+
+      const enabled = makePlugin({ clientDomains, compactMagicLinks: true });
+      expect(await deliver(enabled, await callApi(enabled, api, query))).toEqual(full);
+
+      const capableContext = await callApi(enabled, api, { ...query, rownd_link_capabilities: "compact" });
+      const compact = `${compactRequestLink}&f=cl#code`;
+      expect(await deliver(enabled, capableContext)).toEqual([compact, compact]);
+    });
+  });
+
+  it.each([true, false])("negotiates create and resend independently (create advertises compact: %s)", async (createSupportsCompact) => {
+    const plugin = makePlugin({ clientDomains, compactMagicLinks: true });
+    const mobileQuery = { rownd_client_domain: "mobile" };
+    const capableQuery = { ...mobileQuery, rownd_link_capabilities: "compact" };
+    const createContext = await callApi(plugin, "createCodePOST", createSupportsCompact ? capableQuery : mobileQuery);
+    const resendContext = await callApi(plugin, "resendCodePOST", createSupportsCompact ? mobileQuery : capableQuery);
+    const full = `${fullRequestLink}&passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK#code`;
+    const compact = `${compactRequestLink}&f=cl#code`;
+
+    expect(await deliver(plugin, createContext)).toEqual(createSupportsCompact ? [compact, compact] : [full, full]);
+    expect(await deliver(plugin, resendContext)).toEqual(createSupportsCompact ? [full, full] : [compact, compact]);
   });
 
   describe("createMagicLinkWithConfirmationBypass", () => {
     const fullBypassLink = `${mobile}/account/login?preAuthSessionId=pid&tenantId=public&appKey=test-key&apiDomain=https%3A%2F%2Fapi.example.com&apiBasePath=%2Fauth&displayContext=mobile_app&redirectToPath=%2Fprofile&clientDomain=mobile&bypassDeviceConfirmation=true#code`;
 
-    async function createBypassLink(compactMagicLinks: boolean, linkCapabilities?: string[]) {
+    async function createBypassLink(
+      compactMagicLinks: boolean,
+      options: Pick<CreateMagicLinkWithConfirmationBypassInput, "clientDomain" | "displayContext" | "linkCapabilities">,
+    ) {
       makePlugin({
-        clientDomains,
+        clientDomains: { ...clientDomains, web: mobile },
         compactMagicLinks,
         crossDeviceConfirmationBypass: { allowedRedirectPaths: ["/profile"] },
       });
@@ -423,12 +471,10 @@ describe("compact magic link capabilities", () => {
       });
       const link = await createMagicLinkWithConfirmationBypass({
         phoneNumber: "+12025550123",
-        clientDomain: "mobile",
-        displayContext: "mobile_app",
         redirectToPath: "/profile",
-        linkCapabilities,
+        ...options,
       });
-      return { link, userContext: createCode.mock.calls[0]![0].userContext };
+      return { link, userContext: createCode.mock.lastCall![0].userContext };
     }
 
     it.each([
@@ -437,8 +483,9 @@ describe("compact magic link capabilities", () => {
       ["unknown", ["full", "Compact"]],
       ["non-string", [1, null] as unknown as string[]],
     ])("returns the full mobile_app link when capabilities are %s", async (_, linkCapabilities) => {
-      const disabled = await createBypassLink(false, linkCapabilities);
-      const enabled = await createBypassLink(true, linkCapabilities);
+      const options = { clientDomain: "mobile", displayContext: "mobile_app", linkCapabilities } as const;
+      const disabled = await createBypassLink(false, options);
+      const enabled = await createBypassLink(true, options);
 
       expect(disabled.link).toBe(fullBypassLink);
       expect(enabled.link).toBe(disabled.link);
@@ -446,10 +493,38 @@ describe("compact magic link capabilities", () => {
     });
 
     it("compacts the mobile_app link and forwards the validated capability", async () => {
-      const { link, userContext } = await createBypassLink(true, ["unknown", "compact", "compact"]);
+      const { link, userContext } = await createBypassLink(true, {
+        clientDomain: "mobile",
+        displayContext: "mobile_app",
+        linkCapabilities: ["unknown", "compact", "compact"],
+      });
 
       expect(link).toBe(`${mobile}/account/login?preAuthSessionId=pid&d=m&c=mobile&r=%2Fprofile&bd=1#code`);
       expect(userContext.rowndLinkCapabilities).toEqual(["compact"]);
+    });
+
+    it.each([undefined, "invalid", "browser"])("requires the capability for the mobile domain with display context %s", async (displayContext) => {
+      const options = {
+        clientDomain: "mobile",
+        displayContext: displayContext as CreateMagicLinkWithConfirmationBypassInput["displayContext"],
+      };
+      const disabled = await createBypassLink(false, options);
+      const enabled = await createBypassLink(true, options);
+      const displayParam = displayContext === undefined ? "" : `&displayContext=${displayContext}`;
+
+      expect(disabled.link).toBe(`${fullRequestLink}${displayParam}&redirectToPath=%2Fprofile&clientDomain=mobile&bypassDeviceConfirmation=true#code`);
+      expect(enabled.link).toBe(disabled.link);
+
+      const capable = await createBypassLink(true, { ...options, linkCapabilities: ["compact"] });
+      expect(capable.link).toBe(`${compactRequestLink}&c=mobile&r=%2Fprofile&bd=1#code`);
+    });
+
+    it.each([
+      ["browser", `${compactRequestLink}&c=web&r=%2Fprofile&bd=1#code`],
+      ["mobile_app", `${fullRequestLink}&displayContext=mobile_app&redirectToPath=%2Fprofile&clientDomain=web&bypassDeviceConfirmation=true#code`],
+    ] as const)("uses display context %s to gate links to a non-mobile client domain", async (displayContext, expected) => {
+      const { link } = await createBypassLink(true, { clientDomain: "web", displayContext });
+      expect(link).toBe(expected);
     });
   });
 });

@@ -160,7 +160,8 @@ export type CreateMagicLinkWithConfirmationBypassInput = {
   appVariantId?: string;
   /**
    * Link formats the client that opens the link can handle; unknown values are
-   * ignored. A `mobile_app` link is compacted only when this includes `compact`.
+   * ignored. Links with `mobile_app` display context or the `mobile` client
+   * domain key are compacted only when this includes `compact`.
    */
   linkCapabilities?: string[];
 };
@@ -1631,6 +1632,7 @@ export async function createMagicLinkWithConfirmationBypass(
     compactMagicLinks: shouldCompactMagicLink({
       compactMagicLinks: pluginConfig.compactMagicLinks,
       displayContext: input.displayContext,
+      clientDomainKey: input.clientDomain,
       linkCapabilities,
     }),
     bootstrapParams: {

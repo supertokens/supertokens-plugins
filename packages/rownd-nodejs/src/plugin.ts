@@ -335,6 +335,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
           shouldCompactMagicLink({
             compactMagicLinks: resolvedPluginConfig.compactMagicLinks,
             displayContext,
+            clientDomainKey,
             linkCapabilities: input?.userContext?.rowndLinkCapabilities,
           });
         const bootstrapParams = {

@@ -700,7 +700,8 @@ export type RowndPluginDynamicConfig = {
   clientDomains?: RowndClientDomains;
   /**
    * Shorten passwordless magic links for targets that can resolve their own bootstrap config. Defaults to false.
-   * `mobile_app` links are compacted only when the native SDK advertises the `compact` link capability.
+   * Links with `mobile_app` display context or the `mobile` client domain key
+   * are compacted only when the native SDK advertises the `compact` link capability.
    */
   compactMagicLinks?: boolean;
   crossDeviceConfirmationBypass?: {

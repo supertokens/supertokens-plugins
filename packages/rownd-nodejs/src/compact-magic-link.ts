@@ -53,10 +53,13 @@ export function parseLinkCapabilities(
 export function shouldCompactMagicLink(input: {
   compactMagicLinks?: boolean;
   displayContext?: unknown;
+  clientDomainKey?: string;
   linkCapabilities?: unknown;
 }) {
   if (!input.compactMagicLinks) return false;
-  if (input.displayContext !== "mobile_app") return true;
+  if (input.displayContext !== "mobile_app" && input.clientDomainKey !== "mobile") {
+    return true;
+  }
   return parseLinkCapabilities(input.linkCapabilities)?.includes("compact") === true;
 }
 
