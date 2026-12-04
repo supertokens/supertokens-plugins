@@ -53,7 +53,7 @@ import {
 import { RowndEmailChangeError, RowndEmailChangeSessionsRevokedError, RowndPluginError } from "./errors";
 import { logDebugMessage } from "./logger";
 import { resolveEmailForAuthentication } from "./canonical-email";
-import { parseLinkCapabilities, shouldCompactMagicLink } from "./compact-magic-link";
+import { getMagicLinkCompaction, parseLinkCapabilities } from "./compact-magic-link";
 import {
   assertRowndAppVariantIsConfigured,
   getConfigForUserContext,
@@ -1628,8 +1628,11 @@ export async function createMagicLinkWithConfirmationBypass(
     .rowndOAuthLoginChallenge;
   return rewriteMagicLink({
     magicLink,
-    clientDomain,
-    compactMagicLinks: shouldCompactMagicLink({
+    base: {
+      url: clientDomain,
+      source: input.clientDomain ? "client-domain" : "website-domain",
+    },
+    compaction: getMagicLinkCompaction({
       compactMagicLinks: pluginConfig.compactMagicLinks,
       displayContext: input.displayContext,
       clientDomainKey: input.clientDomain,

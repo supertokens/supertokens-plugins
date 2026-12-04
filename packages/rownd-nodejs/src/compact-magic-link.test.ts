@@ -13,9 +13,10 @@ import type { RowndPluginConfig } from "./types";
 
 const website = "https://hub.example.com";
 const mobile = "https://mobile.example.com";
+const hub = "https://stardust.rownd-hub.supertokens.com";
 const clientDomains = { mobile };
 
-function makePlugin(config: Partial<RowndPluginConfig>) {
+function makePlugin(config: Partial<RowndPluginConfig>, websiteDomain = website) {
   const plugin = init({
     rowndAppKey: "test-key",
     rowndAppSecret: "test-secret",
@@ -27,7 +28,7 @@ function makePlugin(config: Partial<RowndPluginConfig>) {
       apiDomain: { getAsStringDangerous: () => "https://api.example.com" },
       apiBasePath: { getAsStringDangerous: () => "/auth" },
       websiteBasePath: { getAsStringDangerous: () => "/auth" },
-      getOrigin: () => ({ getAsStringDangerous: () => website }),
+      getOrigin: () => ({ getAsStringDangerous: () => websiteDomain }),
     },
   });
   return plugin;
@@ -90,7 +91,7 @@ describe("compact magic links", () => {
 
     expect(sendEmail).toHaveBeenCalledWith({
       ...input,
-      urlWithLinkCode: `${mobile}/account/login?preAuthSessionId=pid&v=variant&d=w&r=%2Fprofile%3Ftab%3Dsecurity&o=challenge&f=cl&i=u&ra=1#code`,
+      urlWithLinkCode: `${mobile}/account/login?preAuthSessionId=pid&v=variant&d=w&r=%2Fprofile%3Ftab%3Dsecurity&o=challenge&i=u&ra=1#code`,
     });
   });
 
@@ -160,21 +161,19 @@ describe("compact magic links", () => {
   });
 
   it.each([
-    ["USER_INPUT_CODE", "c"],
-    ["MAGIC_LINK", "l"],
-    ["USER_INPUT_CODE_AND_MAGIC_LINK", "cl"],
-  ])("encodes passwordless flow %s without retaining a conflicting alias", (flowType, alias) => {
-    const params = new URLSearchParams({ passwordlessFlowType: flowType, f: "old" });
-    compactMagicLinkParams(params);
-    expect(params.toString()).toBe(`f=${alias}`);
-  });
-
-  it.each([
+    ["passwordlessFlowType=USER_INPUT_CODE&f=c", ""],
+    ["passwordlessFlowType=MAGIC_LINK&f=l", ""],
+    ["passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK&f=cl", ""],
+    ["f=cl", ""],
+    ["rowndAuthIntent=sign_up&i=i", "i=u"],
+    ["i=u", "i=u"],
+    ["rowndAuthIntent=sign_in&i=u", "i=i"],
+    ["i=i", "i=i"],
     ["d=m&displayContext=browser", ""],
     ["ra=1&rowndReauthenticate=false", ""],
     ["bd=1&bypassDeviceConfirmation=false", ""],
     ["preAuthSessionId=pid&d=m&displayContext=browser&ra=1&rowndReauthenticate=false&bd=1&bypassDeviceConfirmation=false", "preAuthSessionId=pid"],
-  ])("deletes stale conflicting short aliases when long params have default/dropped values (%s)", (query, expected) => {
+  ])("encodes intent and drops unused parameters and aliases (%s)", (query, expected) => {
     const params = new URLSearchParams(query);
     compactMagicLinkParams(params);
     expect(params.toString()).toBe(expected);
@@ -229,7 +228,7 @@ describe("compact magic links", () => {
 
     expect(sendEmail).toHaveBeenCalledWith({
       ...input,
-      urlWithLinkCode: "myapp://account/login?preAuthSessionId=pid&d=m&r=%2Fhome&f=cl#code",
+      urlWithLinkCode: "myapp://l?preAuthSessionId=pid&d=m&r=%2Fhome#code",
     });
   });
 
@@ -281,14 +280,18 @@ describe("compact magic link capabilities", () => {
   };
   const fullMobileLink = `${mobile}/account/login?preAuthSessionId=pid&tenantId=public&appKey=test-key&apiDomain=https%3A%2F%2Fapi.example.com&apiBasePath=%2Fauth&passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK&appVariantId=variant&displayContext=mobile_app&redirectToPath=%2Fprofile&oauthLoginChallenge=challenge&rowndAuthIntent=sign_in&rowndReauthenticate=true#code`;
   const compactLink = (displayParam: string) =>
-    `${mobile}/account/login?preAuthSessionId=pid&v=variant${displayParam}&r=%2Fprofile&o=challenge&f=cl&i=i&ra=1#code`;
+    `${mobile}/account/login?preAuthSessionId=pid&v=variant${displayParam}&r=%2Fprofile&o=challenge&i=i&ra=1#code`;
 
-  async function deliver(plugin: any, userContext: Record<string, unknown>) {
+  async function deliver(
+    plugin: any,
+    userContext: Record<string, unknown>,
+    urlWithLinkCode = `${website}/auth/verify?preAuthSessionId=pid&tenantId=public#code`,
+  ) {
     const config = plugin.overrideMap.passwordless.config({});
     const sendEmail = vi.fn();
     const sendSms = vi.fn();
     const input = {
-      urlWithLinkCode: `${website}/auth/verify?preAuthSessionId=pid&tenantId=public#code`,
+      urlWithLinkCode,
       userInputCode: "123456",
       userContext,
     };
@@ -296,6 +299,49 @@ describe("compact magic link capabilities", () => {
     await config.smsDelivery.override({ sendSms }).sendSms(input);
     return [sendEmail.mock.calls[0]![0].urlWithLinkCode, sendSms.mock.calls[0]![0].urlWithLinkCode];
   }
+
+  it.each([
+    ["https://rownd-hub.supertokens.com", "/l"],
+    [hub, "/l"],
+    ["https://rownd-hub.supertokens.io", "/l"],
+    ["https://preview.rownd-hub.supertokens.io", "/l"],
+    ["https://rownd-hub.supertokens.com.evil.example", "/account/login"],
+    ["https://evilrownd-hub.supertokens.com", "/account/login"],
+    ["https://login.customer.example", "/account/login"],
+  ])("selects the compact path for capability-gated links to %s", async (base, path) => {
+    const plugin = makePlugin({ clientDomains: { mobile: base }, compactMagicLinks: true });
+    const links = await deliver(plugin, {
+      rowndClientDomain: "mobile",
+      rowndDisplayContext: "browser",
+      rowndLinkCapabilities: ["compact"],
+    }, `${website}/auth/verify?preAuthSessionId=pid%2B%2F%3D&tenantId=public#code%2B?tail`);
+    const expected = `${base}${path}?preAuthSessionId=pid%2B%2F%3D#code%2B?tail`;
+
+    expect(links).toEqual([expected, expected]);
+  });
+
+  it.each(["browser", "customer_web_view"])("keeps the long path for ungated %s links on Hub hosts", async (rowndDisplayContext) => {
+    const plugin = makePlugin({ clientDomains: { browser: hub }, compactMagicLinks: true });
+    const links = await deliver(plugin, {
+      rowndDisplayContext,
+      rowndLinkCapabilities: ["compact"],
+    });
+    const display = rowndDisplayContext === "customer_web_view" ? "&d=w" : "";
+    const expected = `${hub}/account/login?preAuthSessionId=pid${display}#code`;
+
+    expect(links).toEqual([expected, expected]);
+  });
+
+  it("keeps the long path when the Hub host is the website-domain fallback", async () => {
+    const plugin = makePlugin({ compactMagicLinks: true }, hub);
+    const links = await deliver(plugin, {
+      rowndDisplayContext: "mobile_app",
+      rowndLinkCapabilities: ["compact"],
+    }, `${hub}/auth/verify?preAuthSessionId=pid&tenantId=public#code`);
+    const expected = `${hub}/account/login?preAuthSessionId=pid&d=m#code`;
+
+    expect(links).toEqual([expected, expected]);
+  });
 
   it.each([
     ["absent", undefined],
@@ -407,7 +453,7 @@ describe("compact magic link capabilities", () => {
     });
 
     it.each([
-      [{ rownd_link_capabilities: "compact" }, `${compactRequestLink}&d=m&f=cl#code`],
+      [{ rownd_link_capabilities: "compact" }, `${compactRequestLink}&d=m#code`],
       [{}, `${fullRequestLink}&passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK&displayContext=mobile_app#code`],
     ])("emits the mobile_app link for request query %j", async (query, expected) => {
       const plugin = makePlugin({ clientDomains, compactMagicLinks: true });
@@ -430,7 +476,7 @@ describe("compact magic link capabilities", () => {
       expect(await deliver(enabled, await callApi(enabled, api, query))).toEqual(full);
 
       const capableContext = await callApi(enabled, api, { ...query, rownd_link_capabilities: "compact" });
-      const compact = `${compactRequestLink}&f=cl#code`;
+      const compact = `${compactRequestLink}#code`;
       expect(await deliver(enabled, capableContext)).toEqual([compact, compact]);
     });
   });
@@ -442,7 +488,7 @@ describe("compact magic link capabilities", () => {
     const createContext = await callApi(plugin, "createCodePOST", createSupportsCompact ? capableQuery : mobileQuery);
     const resendContext = await callApi(plugin, "resendCodePOST", createSupportsCompact ? mobileQuery : capableQuery);
     const full = `${fullRequestLink}&passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK#code`;
-    const compact = `${compactRequestLink}&f=cl#code`;
+    const compact = `${compactRequestLink}#code`;
 
     expect(await deliver(plugin, createContext)).toEqual(createSupportsCompact ? [compact, compact] : [full, full]);
     expect(await deliver(plugin, resendContext)).toEqual(createSupportsCompact ? [full, full] : [compact, compact]);
@@ -454,12 +500,14 @@ describe("compact magic link capabilities", () => {
     async function createBypassLink(
       compactMagicLinks: boolean,
       options: Pick<CreateMagicLinkWithConfirmationBypassInput, "clientDomain" | "displayContext" | "linkCapabilities">,
+      mobileBase = mobile,
+      websiteDomain = website,
     ) {
       makePlugin({
-        clientDomains: { ...clientDomains, web: mobile },
+        clientDomains: { mobile: mobileBase, web: mobile },
         compactMagicLinks,
         crossDeviceConfirmationBypass: { allowedRedirectPaths: ["/profile"] },
-      });
+      }, websiteDomain);
       const createCode = vi.spyOn(Passwordless, "createCode").mockResolvedValue({
         status: "OK",
         preAuthSessionId: "pid",
@@ -501,6 +549,15 @@ describe("compact magic link capabilities", () => {
 
       expect(link).toBe(`${mobile}/account/login?preAuthSessionId=pid&d=m&c=mobile&r=%2Fprofile&bd=1#code`);
       expect(userContext.rowndLinkCapabilities).toEqual(["compact"]);
+    });
+
+    it("uses the short path for a configured Hub host, but not the website-domain fallback", async () => {
+      const options = { displayContext: "mobile_app", linkCapabilities: ["compact"] } as const;
+      const configured = await createBypassLink(true, { ...options, clientDomain: "mobile" }, hub, hub);
+      const fallback = await createBypassLink(true, options, hub, hub);
+
+      expect(configured.link).toBe(`${hub}/l?preAuthSessionId=pid&d=m&c=mobile&r=%2Fprofile&bd=1#code`);
+      expect(fallback.link).toBe(`${hub}/account/login?preAuthSessionId=pid&d=m&r=%2Fprofile&bd=1#code`);
     });
 
     it.each([undefined, "invalid", "browser"])("requires the capability for the mobile domain with display context %s", async (displayContext) => {

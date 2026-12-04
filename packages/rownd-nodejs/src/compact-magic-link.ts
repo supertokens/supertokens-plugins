@@ -10,20 +10,14 @@ const aliases: Record<string, [string, Record<string, string>?]> = {
   clientDomain: ["c"],
   redirectToPath: ["r"],
   oauthLoginChallenge: ["o"],
-  passwordlessFlowType: [
-    "f",
-    {
-      USER_INPUT_CODE: "c",
-      MAGIC_LINK: "l",
-      USER_INPUT_CODE_AND_MAGIC_LINK: "cl",
-    },
-  ],
   rowndAuthIntent: ["i", { sign_in: "i", sign_up: "u" }],
   rowndReauthenticate: ["ra", { true: "1" }],
   [PASSWORDLESS_BYPASS_DEVICE_CONFIRMATION_PARAM]: ["bd", { true: "1" }],
 };
 
 const knownLinkCapabilities: readonly RowndLinkCapability[] = ["compact"];
+
+export type MagicLinkCompaction = "none" | "web" | "capability";
 
 /**
  * Accepts the Hub's comma-separated `rownd_link_capabilities` query value or a
@@ -50,23 +44,27 @@ export function parseLinkCapabilities(
  * link only works in-app when the SDK says it can restore the omitted
  * bootstrap config. Older builds get the full link.
  */
-export function shouldCompactMagicLink(input: {
+export function getMagicLinkCompaction(input: {
   compactMagicLinks?: boolean;
   displayContext?: unknown;
   clientDomainKey?: string;
   linkCapabilities?: unknown;
-}) {
-  if (!input.compactMagicLinks) return false;
+}): MagicLinkCompaction {
+  if (!input.compactMagicLinks) return "none";
   if (input.displayContext !== "mobile_app" && input.clientDomainKey !== "mobile") {
-    return true;
+    return "web";
   }
-  return parseLinkCapabilities(input.linkCapabilities)?.includes("compact") === true;
+  return parseLinkCapabilities(input.linkCapabilities)?.includes("compact")
+    ? "capability"
+    : "none";
 }
 
 export function compactMagicLinkParams(params: URLSearchParams) {
   params.delete("appKey");
   params.delete("apiDomain");
   params.delete("apiBasePath");
+  params.delete("passwordlessFlowType");
+  params.delete("f");
   if (params.get("tenantId") === PUBLIC_TENANT_ID) {
     params.delete("tenantId");
   }
