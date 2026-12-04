@@ -4,10 +4,15 @@ import type {
   SuperTokensPublicConfig,
 } from "supertokens-node/types";
 
-import { HUB_LOGIN_PAGE_PATH, PUBLIC_TENANT_ID } from "./constants";
+import {
+  HUB_LOGIN_PAGE_PATH,
+  HUB_SHORT_LOGIN_PAGE_PATH,
+  PUBLIC_TENANT_ID,
+} from "./constants";
 import {
   compactMagicLinkParams,
   parseLinkCapabilities,
+  type MagicLinkCompaction,
 } from "./compact-magic-link";
 import { RowndPluginError } from "./errors";
 import type { RowndPluginNormalisedConfig } from "./types";
@@ -433,18 +438,38 @@ export function getMagicLinkBootstrapParams(input: {
   };
 }
 
+function supportsShortMagicLinkPath(clientDomain: string) {
+  const { protocol, hostname } = new URL(clientDomain);
+  if (protocol !== "https:" && protocol !== "http:") {
+    return !["file:", "ftp:", "ws:", "wss:"].includes(protocol);
+  }
+  return ["rownd-hub.supertokens.com", "rownd-hub.supertokens.io"].some(
+    (hubHost) => hostname === hubHost || hostname.endsWith(`.${hubHost}`),
+  );
+}
+
 export function rewriteMagicLink(input: {
   magicLink: string;
-  clientDomain: string;
+  base?: { url: string; source: "client-domain" | "website-domain" };
   bootstrapParams: Record<string, string>;
-  compactMagicLinks?: boolean;
+  compaction: MagicLinkCompaction;
 }) {
+  const targetPath =
+    input.compaction === "capability" &&
+    input.base?.source === "client-domain" &&
+    supportsShortMagicLinkPath(input.base.url)
+      ? HUB_SHORT_LOGIN_PAGE_PATH
+      : HUB_LOGIN_PAGE_PATH;
+  const compact = input.compaction !== "none";
+  if (!input.base) {
+    return rewriteLinkPath(input.magicLink, targetPath, input.bootstrapParams, compact);
+  }
   return rewriteLinkToBaseUrl(
     input.magicLink,
-    HUB_LOGIN_PAGE_PATH,
-    input.clientDomain,
+    targetPath,
+    input.base.url,
     input.bootstrapParams,
-    input.compactMagicLinks,
+    compact,
   );
 }
 

@@ -13,9 +13,10 @@ import type { RowndPluginConfig } from "./types";
 
 const website = "https://hub.example.com";
 const mobile = "https://mobile.example.com";
+const hub = "https://stardust.rownd-hub.supertokens.com";
 const clientDomains = { mobile };
 
-function makePlugin(config: Partial<RowndPluginConfig>) {
+function makePlugin(config: Partial<RowndPluginConfig>, websiteDomain = website) {
   const plugin = init({
     rowndAppKey: "test-key",
     rowndAppSecret: "test-secret",
@@ -27,7 +28,7 @@ function makePlugin(config: Partial<RowndPluginConfig>) {
       apiDomain: { getAsStringDangerous: () => "https://api.example.com" },
       apiBasePath: { getAsStringDangerous: () => "/auth" },
       websiteBasePath: { getAsStringDangerous: () => "/auth" },
-      getOrigin: () => ({ getAsStringDangerous: () => website }),
+      getOrigin: () => ({ getAsStringDangerous: () => websiteDomain }),
     },
   });
   return plugin;
@@ -227,7 +228,7 @@ describe("compact magic links", () => {
 
     expect(sendEmail).toHaveBeenCalledWith({
       ...input,
-      urlWithLinkCode: "myapp://account/login?preAuthSessionId=pid&d=m&r=%2Fhome#code",
+      urlWithLinkCode: "myapp://l?preAuthSessionId=pid&d=m&r=%2Fhome#code",
     });
   });
 
@@ -281,12 +282,16 @@ describe("compact magic link capabilities", () => {
   const compactLink = (displayParam: string) =>
     `${mobile}/account/login?preAuthSessionId=pid&v=variant${displayParam}&r=%2Fprofile&o=challenge&ra=1#code`;
 
-  async function deliver(plugin: any, userContext: Record<string, unknown>) {
+  async function deliver(
+    plugin: any,
+    userContext: Record<string, unknown>,
+    urlWithLinkCode = `${website}/auth/verify?preAuthSessionId=pid&tenantId=public#code`,
+  ) {
     const config = plugin.overrideMap.passwordless.config({});
     const sendEmail = vi.fn();
     const sendSms = vi.fn();
     const input = {
-      urlWithLinkCode: `${website}/auth/verify?preAuthSessionId=pid&tenantId=public#code`,
+      urlWithLinkCode,
       userInputCode: "123456",
       userContext,
     };
@@ -294,6 +299,49 @@ describe("compact magic link capabilities", () => {
     await config.smsDelivery.override({ sendSms }).sendSms(input);
     return [sendEmail.mock.calls[0]![0].urlWithLinkCode, sendSms.mock.calls[0]![0].urlWithLinkCode];
   }
+
+  it.each([
+    ["https://rownd-hub.supertokens.com", "/l"],
+    [hub, "/l"],
+    ["https://rownd-hub.supertokens.io", "/l"],
+    ["https://preview.rownd-hub.supertokens.io", "/l"],
+    ["https://rownd-hub.supertokens.com.evil.example", "/account/login"],
+    ["https://evilrownd-hub.supertokens.com", "/account/login"],
+    ["https://login.customer.example", "/account/login"],
+  ])("selects the compact path for capability-gated links to %s", async (base, path) => {
+    const plugin = makePlugin({ clientDomains: { mobile: base }, compactMagicLinks: true });
+    const links = await deliver(plugin, {
+      rowndClientDomain: "mobile",
+      rowndDisplayContext: "browser",
+      rowndLinkCapabilities: ["compact"],
+    }, `${website}/auth/verify?preAuthSessionId=pid%2B%2F%3D&tenantId=public#code%2B?tail`);
+    const expected = `${base}${path}?preAuthSessionId=pid%2B%2F%3D#code%2B?tail`;
+
+    expect(links).toEqual([expected, expected]);
+  });
+
+  it.each(["browser", "customer_web_view"])("keeps the long path for ungated %s links on Hub hosts", async (rowndDisplayContext) => {
+    const plugin = makePlugin({ clientDomains: { browser: hub }, compactMagicLinks: true });
+    const links = await deliver(plugin, {
+      rowndDisplayContext,
+      rowndLinkCapabilities: ["compact"],
+    });
+    const display = rowndDisplayContext === "customer_web_view" ? "&d=w" : "";
+    const expected = `${hub}/account/login?preAuthSessionId=pid${display}#code`;
+
+    expect(links).toEqual([expected, expected]);
+  });
+
+  it("keeps the long path when the Hub host is the website-domain fallback", async () => {
+    const plugin = makePlugin({ compactMagicLinks: true }, hub);
+    const links = await deliver(plugin, {
+      rowndDisplayContext: "mobile_app",
+      rowndLinkCapabilities: ["compact"],
+    }, `${hub}/auth/verify?preAuthSessionId=pid&tenantId=public#code`);
+    const expected = `${hub}/account/login?preAuthSessionId=pid&d=m#code`;
+
+    expect(links).toEqual([expected, expected]);
+  });
 
   it.each([
     ["absent", undefined],
@@ -452,12 +500,14 @@ describe("compact magic link capabilities", () => {
     async function createBypassLink(
       compactMagicLinks: boolean,
       options: Pick<CreateMagicLinkWithConfirmationBypassInput, "clientDomain" | "displayContext" | "linkCapabilities">,
+      mobileBase = mobile,
+      websiteDomain = website,
     ) {
       makePlugin({
-        clientDomains: { ...clientDomains, web: mobile },
+        clientDomains: { mobile: mobileBase, web: mobile },
         compactMagicLinks,
         crossDeviceConfirmationBypass: { allowedRedirectPaths: ["/profile"] },
-      });
+      }, websiteDomain);
       const createCode = vi.spyOn(Passwordless, "createCode").mockResolvedValue({
         status: "OK",
         preAuthSessionId: "pid",
@@ -499,6 +549,15 @@ describe("compact magic link capabilities", () => {
 
       expect(link).toBe(`${mobile}/account/login?preAuthSessionId=pid&d=m&c=mobile&r=%2Fprofile&bd=1#code`);
       expect(userContext.rowndLinkCapabilities).toEqual(["compact"]);
+    });
+
+    it("uses the short path for a configured Hub host, but not the website-domain fallback", async () => {
+      const options = { displayContext: "mobile_app", linkCapabilities: ["compact"] } as const;
+      const configured = await createBypassLink(true, { ...options, clientDomain: "mobile" }, hub, hub);
+      const fallback = await createBypassLink(true, options, hub, hub);
+
+      expect(configured.link).toBe(`${hub}/l?preAuthSessionId=pid&d=m&c=mobile&r=%2Fprofile&bd=1#code`);
+      expect(fallback.link).toBe(`${hub}/account/login?preAuthSessionId=pid&d=m&r=%2Fprofile&bd=1#code`);
     });
 
     it.each([undefined, "invalid", "browser"])("requires the capability for the mobile domain with display context %s", async (displayContext) => {

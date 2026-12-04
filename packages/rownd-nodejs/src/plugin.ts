@@ -22,7 +22,6 @@ import supertokens from "supertokens-node";
 import {
   HANDLE_BASE_PATH,
   HUB_VERIFY_EMAIL_PAGE_PATH,
-  HUB_LOGIN_PAGE_PATH,
   PENDING_EMAIL_VERIFICATION_QUERY_PARAM,
   PLUGIN_ID,
   PLUGIN_SDK_VERSION,
@@ -109,9 +108,10 @@ import {
   getRequestedRedirectToPathFromRequest,
   rewriteLinkToBaseUrl,
   rewriteLinkPath,
+  rewriteMagicLink,
   createDerivedUserContext,
 } from "./utils";
-import { shouldCompactMagicLink } from "./compact-magic-link";
+import { getMagicLinkCompaction } from "./compact-magic-link";
 import {
   handleDeleteUser,
   handleConnectedSignInMethods,
@@ -305,8 +305,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
 
       const addHubBootstrapParams = <T extends Record<string, any>>(
         input: T,
-        linkKey: keyof T,
-        targetPath: string,
+        linkKey: "urlWithLinkCode" | "emailVerifyLink",
         additionalParams: Record<string, string> = {},
       ) => {
         const resolvedPluginConfig =
@@ -330,14 +329,6 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
           (displayContext === "mobile_app" ? "mobile" : "browser");
         const clientBaseUrl =
           resolvedPluginConfig.clientDomains?.[clientDomainKey];
-        const compactMagicLinks =
-          linkKey === "urlWithLinkCode" &&
-          shouldCompactMagicLink({
-            compactMagicLinks: resolvedPluginConfig.compactMagicLinks,
-            displayContext,
-            clientDomainKey,
-            linkCapabilities: input?.userContext?.rowndLinkCapabilities,
-          });
         const bootstrapParams = {
           appKey: pluginConfig.rowndAppKey,
           ...(hubBootstrapParams ?? {}),
@@ -359,28 +350,40 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
           ...additionalParams,
         };
 
-        if (!input[linkKey]) {
+        const link = input[linkKey];
+        if (!link) {
           return input;
         }
 
-        const rewrittenLink = clientBaseUrl
-          ? rewriteLinkToBaseUrl(
-            input[linkKey],
-            targetPath,
-            clientBaseUrl,
-            bootstrapParams,
-            compactMagicLinks,
-          )
-          : rewriteLinkPath(
-            input[linkKey],
-            targetPath,
-            bootstrapParams,
-            compactMagicLinks,
-          );
+        if (linkKey === "urlWithLinkCode") {
+          return {
+            ...input,
+            urlWithLinkCode: rewriteMagicLink({
+              magicLink: link,
+              base: clientBaseUrl
+                ? { url: clientBaseUrl, source: "client-domain" }
+                : undefined,
+              bootstrapParams,
+              compaction: getMagicLinkCompaction({
+                compactMagicLinks: resolvedPluginConfig.compactMagicLinks,
+                displayContext,
+                clientDomainKey,
+                linkCapabilities: input?.userContext?.rowndLinkCapabilities,
+              }),
+            }),
+          };
+        }
 
         return {
           ...input,
-          [linkKey]: rewrittenLink,
+          emailVerifyLink: clientBaseUrl
+            ? rewriteLinkToBaseUrl(
+              link,
+              HUB_VERIFY_EMAIL_PAGE_PATH,
+              clientBaseUrl,
+              bootstrapParams,
+            )
+            : rewriteLinkPath(link, HUB_VERIFY_EMAIL_PAGE_PATH, bootstrapParams),
         };
       };
 
@@ -697,11 +700,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                       ...implementation,
                       sendEmail: async function (input) {
                         return implementation.sendEmail(
-                          addHubBootstrapParams(
-                            input,
-                            "urlWithLinkCode",
-                            HUB_LOGIN_PAGE_PATH,
-                          ),
+                          addHubBootstrapParams(input, "urlWithLinkCode"),
                         );
                       },
                     };
@@ -721,11 +720,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                       ...implementation,
                       sendSms: async function (input) {
                         return implementation.sendSms(
-                          addHubBootstrapParams(
-                            input,
-                            "urlWithLinkCode",
-                            HUB_LOGIN_PAGE_PATH,
-                          ),
+                          addHubBootstrapParams(input, "urlWithLinkCode"),
                         );
                       },
                     };
@@ -1726,7 +1721,6 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                           ...addHubBootstrapParams(
                             deliveryInput,
                             "emailVerifyLink",
-                            HUB_VERIFY_EMAIL_PAGE_PATH,
                             pendingVerificationId
                               ? {
                                 [PENDING_EMAIL_VERIFICATION_QUERY_PARAM]:

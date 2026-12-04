@@ -17,6 +17,8 @@ const aliases: Record<string, [string, Record<string, string>?]> = {
 
 const knownLinkCapabilities: readonly RowndLinkCapability[] = ["compact"];
 
+export type MagicLinkCompaction = "none" | "web" | "capability";
+
 /**
  * Accepts the Hub's comma-separated `rownd_link_capabilities` query value or a
  * userContext/API array. Unknown values are dropped so newer clients can
@@ -42,17 +44,19 @@ export function parseLinkCapabilities(
  * link only works in-app when the SDK says it can restore the omitted
  * bootstrap config. Older builds get the full link.
  */
-export function shouldCompactMagicLink(input: {
+export function getMagicLinkCompaction(input: {
   compactMagicLinks?: boolean;
   displayContext?: unknown;
   clientDomainKey?: string;
   linkCapabilities?: unknown;
-}) {
-  if (!input.compactMagicLinks) return false;
+}): MagicLinkCompaction {
+  if (!input.compactMagicLinks) return "none";
   if (input.displayContext !== "mobile_app" && input.clientDomainKey !== "mobile") {
-    return true;
+    return "web";
   }
-  return parseLinkCapabilities(input.linkCapabilities)?.includes("compact") === true;
+  return parseLinkCapabilities(input.linkCapabilities)?.includes("compact")
+    ? "capability"
+    : "none";
 }
 
 export function compactMagicLinkParams(params: URLSearchParams) {

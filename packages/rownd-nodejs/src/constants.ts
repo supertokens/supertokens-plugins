@@ -78,6 +78,7 @@ export const DEFAULT_ROWND_SCHEMA: RowndSchema = {
 };
 
 export const HUB_LOGIN_PAGE_PATH = "/account/login";
+export const HUB_SHORT_LOGIN_PAGE_PATH = "/l";
 export const HUB_VERIFY_EMAIL_PAGE_PATH = "/account/verify-email";
 export const PASSWORDLESS_BYPASS_DEVICE_CONFIRMATION_PARAM =
   "bypassDeviceConfirmation";

@@ -145,7 +145,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
         }] } })] : [])],
       experimental: { plugins: [init({
         disableRowndUserMigration: true, metadataMode,
-        ...(magicLinks ? { compactMagicLinks: true, clientDomains: { mobile: "https://mobile.example.com" } } : {}),
+        ...(magicLinks ? { compactMagicLinks: true, clientDomains: { mobile: "https://stardust.rownd-hub.supertokens.com" } } : {}),
         subBrands: { existing: { variant: { id: "existing" } }, added: { variant: { id: "added" } } },
       })] },
     });
@@ -519,6 +519,8 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       const compact = await run("&rownd_link_capabilities=compact");
 
       expect(full.link.searchParams.get("appKey")).not.toBeNull();
+      expect(full.link.pathname).toBe("/account/login");
+      expect(compact.link.pathname).toBe("/l");
       expect(compact.link.searchParams.get("appKey")).toBeNull();
       expect(compact.link.searchParams.get("d")).toBe("m");
       expect(full.counts).toEqual({
