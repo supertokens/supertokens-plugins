@@ -752,8 +752,8 @@ registry, then enable the flag per customer.
   domain must also meet this requirement if it can receive links as a fallback.
 - `mobile_app` links are compacted only when the native SDK advertises the
   `compact` link capability. The Hub forwards it as the
-  `rownd_link_capabilities=compact` query parameter; profile update requests
-  can send `rowndLinkCapabilities: ["compact"]` in their body `context`.
+  `rownd_link_capabilities=compact` query parameter on passwordless create-code
+  and resend-code requests.
   Starting with the first iOS/Android SDK release that sends link capabilities
   (versions TBD), native SDKs advertise it and restore the bootstrap config
   when they open a compact link, so compact links work with any

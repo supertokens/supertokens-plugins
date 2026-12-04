@@ -7,7 +7,6 @@ import { discoverMigrationById, hasPendingMigrationById, planMigration } from ".
 import { authenticateExistingRowndMigration, authenticateRowndMigration, assertAuthenticatedMigrationSource } from "./migration-email";
 import { resolveCanonicalEmailForTenant } from "./canonical-email";
 import { republishAfterMigration } from "./canonical-republish";
-import { parseLinkCapabilities } from "./compact-magic-link";
 import SuperTokens from "supertokens-node";
 import Session from "supertokens-node/recipe/session";
 import ThirdParty from "supertokens-node/recipe/thirdparty";
@@ -840,9 +839,6 @@ function getEmailChangeUserContextValues(
       typeof payloadContext?.rowndNativeEmailVerification === "boolean"
         ? payloadContext.rowndNativeEmailVerification
         : undefined,
-    rowndLinkCapabilities: parseLinkCapabilities(
-      payloadContext?.rowndLinkCapabilities,
-    ),
   };
 
   return emailChangeContext;

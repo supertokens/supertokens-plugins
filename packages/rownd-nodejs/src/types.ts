@@ -773,8 +773,6 @@ export interface RowndEmailChangeRequestContext {
   rowndClientDomain?: string;
   /** Indicates that the native container can complete email verification. */
   rowndNativeEmailVerification?: boolean;
-  /** Link formats the client can handle; unknown values are ignored. */
-  rowndLinkCapabilities?: RowndLinkCapability[];
 }
 
 /** `compact`: the client restores bootstrap config omitted from compact magic links. */
