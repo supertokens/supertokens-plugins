@@ -748,8 +748,9 @@ Set `compactMagicLinks: true` to shorten passwordless email and SMS magic
 links, including links from `createMagicLinkWithConfirmationBypass`. Compact
 links omit `appKey`, `apiDomain`, and `apiBasePath` and use shorter names for
 optional parameters. They keep the display context as `d` when it is not
-`browser`, omit `tenantId=public`, and omit the flow type (`f`). The intent
-parameter (`i`) is sent only for sign-up (`i=u`); the Hub defaults to sign-in.
+`browser`, omit `tenantId=public`, and omit the flow type (`f`). When an intent
+is present, they send `i=i` for sign-in or `i=u` for sign-up. If no intent
+is set, the link retains the combined sign-in/sign-up behavior.
 Email verification links are unchanged. The flag defaults to `false` and can
 be overridden per tenant with `resolveConfig`.
 

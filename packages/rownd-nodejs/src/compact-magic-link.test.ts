@@ -107,7 +107,7 @@ describe("compact magic links", () => {
 
     expect(sendSms).toHaveBeenCalledWith({
       ...input,
-      urlWithLinkCode: `${prefix}/account/login?preAuthSessionId=pid&tenantId=customer&d=m#code%2B?tail`,
+      urlWithLinkCode: `${prefix}/account/login?preAuthSessionId=pid&tenantId=customer&d=m&i=i#code%2B?tail`,
     });
   });
 
@@ -167,13 +167,13 @@ describe("compact magic links", () => {
     ["f=cl", ""],
     ["rowndAuthIntent=sign_up&i=i", "i=u"],
     ["i=u", "i=u"],
-    ["rowndAuthIntent=sign_in&i=u", ""],
-    ["i=i", ""],
+    ["rowndAuthIntent=sign_in&i=u", "i=i"],
+    ["i=i", "i=i"],
     ["d=m&displayContext=browser", ""],
     ["ra=1&rowndReauthenticate=false", ""],
     ["bd=1&bypassDeviceConfirmation=false", ""],
     ["preAuthSessionId=pid&d=m&displayContext=browser&ra=1&rowndReauthenticate=false&bd=1&bypassDeviceConfirmation=false", "preAuthSessionId=pid"],
-  ])("omits defaults and unused parameters and aliases (%s)", (query, expected) => {
+  ])("encodes intent and drops unused parameters and aliases (%s)", (query, expected) => {
     const params = new URLSearchParams(query);
     compactMagicLinkParams(params);
     expect(params.toString()).toBe(expected);
@@ -280,7 +280,7 @@ describe("compact magic link capabilities", () => {
   };
   const fullMobileLink = `${mobile}/account/login?preAuthSessionId=pid&tenantId=public&appKey=test-key&apiDomain=https%3A%2F%2Fapi.example.com&apiBasePath=%2Fauth&passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK&appVariantId=variant&displayContext=mobile_app&redirectToPath=%2Fprofile&oauthLoginChallenge=challenge&rowndAuthIntent=sign_in&rowndReauthenticate=true#code`;
   const compactLink = (displayParam: string) =>
-    `${mobile}/account/login?preAuthSessionId=pid&v=variant${displayParam}&r=%2Fprofile&o=challenge&ra=1#code`;
+    `${mobile}/account/login?preAuthSessionId=pid&v=variant${displayParam}&r=%2Fprofile&o=challenge&i=i&ra=1#code`;
 
   async function deliver(
     plugin: any,

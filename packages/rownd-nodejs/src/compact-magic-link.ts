@@ -10,7 +10,7 @@ const aliases: Record<string, [string, Record<string, string>?]> = {
   clientDomain: ["c"],
   redirectToPath: ["r"],
   oauthLoginChallenge: ["o"],
-  rowndAuthIntent: ["i", { sign_up: "u" }],
+  rowndAuthIntent: ["i", { sign_in: "i", sign_up: "u" }],
   rowndReauthenticate: ["ra", { true: "1" }],
   [PASSWORDLESS_BYPASS_DEVICE_CONFIRMATION_PARAM]: ["bd", { true: "1" }],
 };
@@ -80,8 +80,5 @@ export function compactMagicLinkParams(params: URLSearchParams) {
     } else {
       params.delete(alias);
     }
-  }
-  if (params.get("i") !== "u") {
-    params.delete("i");
   }
 }
