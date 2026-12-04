@@ -10,15 +10,7 @@ const aliases: Record<string, [string, Record<string, string>?]> = {
   clientDomain: ["c"],
   redirectToPath: ["r"],
   oauthLoginChallenge: ["o"],
-  passwordlessFlowType: [
-    "f",
-    {
-      USER_INPUT_CODE: "c",
-      MAGIC_LINK: "l",
-      USER_INPUT_CODE_AND_MAGIC_LINK: "cl",
-    },
-  ],
-  rowndAuthIntent: ["i", { sign_in: "i", sign_up: "u" }],
+  rowndAuthIntent: ["i", { sign_up: "u" }],
   rowndReauthenticate: ["ra", { true: "1" }],
   [PASSWORDLESS_BYPASS_DEVICE_CONFIRMATION_PARAM]: ["bd", { true: "1" }],
 };
@@ -67,6 +59,8 @@ export function compactMagicLinkParams(params: URLSearchParams) {
   params.delete("appKey");
   params.delete("apiDomain");
   params.delete("apiBasePath");
+  params.delete("passwordlessFlowType");
+  params.delete("f");
   if (params.get("tenantId") === PUBLIC_TENANT_ID) {
     params.delete("tenantId");
   }
@@ -82,5 +76,8 @@ export function compactMagicLinkParams(params: URLSearchParams) {
     } else {
       params.delete(alias);
     }
+  }
+  if (params.get("i") !== "u") {
+    params.delete("i");
   }
 }

@@ -90,7 +90,7 @@ describe("compact magic links", () => {
 
     expect(sendEmail).toHaveBeenCalledWith({
       ...input,
-      urlWithLinkCode: `${mobile}/account/login?preAuthSessionId=pid&v=variant&d=w&r=%2Fprofile%3Ftab%3Dsecurity&o=challenge&f=cl&i=u&ra=1#code`,
+      urlWithLinkCode: `${mobile}/account/login?preAuthSessionId=pid&v=variant&d=w&r=%2Fprofile%3Ftab%3Dsecurity&o=challenge&i=u&ra=1#code`,
     });
   });
 
@@ -106,7 +106,7 @@ describe("compact magic links", () => {
 
     expect(sendSms).toHaveBeenCalledWith({
       ...input,
-      urlWithLinkCode: `${prefix}/account/login?preAuthSessionId=pid&tenantId=customer&d=m&i=i#code%2B?tail`,
+      urlWithLinkCode: `${prefix}/account/login?preAuthSessionId=pid&tenantId=customer&d=m#code%2B?tail`,
     });
   });
 
@@ -160,21 +160,19 @@ describe("compact magic links", () => {
   });
 
   it.each([
-    ["USER_INPUT_CODE", "c"],
-    ["MAGIC_LINK", "l"],
-    ["USER_INPUT_CODE_AND_MAGIC_LINK", "cl"],
-  ])("encodes passwordless flow %s without retaining a conflicting alias", (flowType, alias) => {
-    const params = new URLSearchParams({ passwordlessFlowType: flowType, f: "old" });
-    compactMagicLinkParams(params);
-    expect(params.toString()).toBe(`f=${alias}`);
-  });
-
-  it.each([
+    ["passwordlessFlowType=USER_INPUT_CODE&f=c", ""],
+    ["passwordlessFlowType=MAGIC_LINK&f=l", ""],
+    ["passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK&f=cl", ""],
+    ["f=cl", ""],
+    ["rowndAuthIntent=sign_up&i=i", "i=u"],
+    ["i=u", "i=u"],
+    ["rowndAuthIntent=sign_in&i=u", ""],
+    ["i=i", ""],
     ["d=m&displayContext=browser", ""],
     ["ra=1&rowndReauthenticate=false", ""],
     ["bd=1&bypassDeviceConfirmation=false", ""],
     ["preAuthSessionId=pid&d=m&displayContext=browser&ra=1&rowndReauthenticate=false&bd=1&bypassDeviceConfirmation=false", "preAuthSessionId=pid"],
-  ])("deletes stale conflicting short aliases when long params have default/dropped values (%s)", (query, expected) => {
+  ])("omits defaults and unused parameters and aliases (%s)", (query, expected) => {
     const params = new URLSearchParams(query);
     compactMagicLinkParams(params);
     expect(params.toString()).toBe(expected);
@@ -229,7 +227,7 @@ describe("compact magic links", () => {
 
     expect(sendEmail).toHaveBeenCalledWith({
       ...input,
-      urlWithLinkCode: "myapp://account/login?preAuthSessionId=pid&d=m&r=%2Fhome&f=cl#code",
+      urlWithLinkCode: "myapp://account/login?preAuthSessionId=pid&d=m&r=%2Fhome#code",
     });
   });
 
@@ -281,7 +279,7 @@ describe("compact magic link capabilities", () => {
   };
   const fullMobileLink = `${mobile}/account/login?preAuthSessionId=pid&tenantId=public&appKey=test-key&apiDomain=https%3A%2F%2Fapi.example.com&apiBasePath=%2Fauth&passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK&appVariantId=variant&displayContext=mobile_app&redirectToPath=%2Fprofile&oauthLoginChallenge=challenge&rowndAuthIntent=sign_in&rowndReauthenticate=true#code`;
   const compactLink = (displayParam: string) =>
-    `${mobile}/account/login?preAuthSessionId=pid&v=variant${displayParam}&r=%2Fprofile&o=challenge&f=cl&i=i&ra=1#code`;
+    `${mobile}/account/login?preAuthSessionId=pid&v=variant${displayParam}&r=%2Fprofile&o=challenge&ra=1#code`;
 
   async function deliver(plugin: any, userContext: Record<string, unknown>) {
     const config = plugin.overrideMap.passwordless.config({});
@@ -407,7 +405,7 @@ describe("compact magic link capabilities", () => {
     });
 
     it.each([
-      [{ rownd_link_capabilities: "compact" }, `${compactRequestLink}&d=m&f=cl#code`],
+      [{ rownd_link_capabilities: "compact" }, `${compactRequestLink}&d=m#code`],
       [{}, `${fullRequestLink}&passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK&displayContext=mobile_app#code`],
     ])("emits the mobile_app link for request query %j", async (query, expected) => {
       const plugin = makePlugin({ clientDomains, compactMagicLinks: true });
@@ -430,7 +428,7 @@ describe("compact magic link capabilities", () => {
       expect(await deliver(enabled, await callApi(enabled, api, query))).toEqual(full);
 
       const capableContext = await callApi(enabled, api, { ...query, rownd_link_capabilities: "compact" });
-      const compact = `${compactRequestLink}&f=cl#code`;
+      const compact = `${compactRequestLink}#code`;
       expect(await deliver(enabled, capableContext)).toEqual([compact, compact]);
     });
   });
@@ -442,7 +440,7 @@ describe("compact magic link capabilities", () => {
     const createContext = await callApi(plugin, "createCodePOST", createSupportsCompact ? capableQuery : mobileQuery);
     const resendContext = await callApi(plugin, "resendCodePOST", createSupportsCompact ? mobileQuery : capableQuery);
     const full = `${fullRequestLink}&passwordlessFlowType=USER_INPUT_CODE_AND_MAGIC_LINK#code`;
-    const compact = `${compactRequestLink}&f=cl#code`;
+    const compact = `${compactRequestLink}#code`;
 
     expect(await deliver(plugin, createContext)).toEqual(createSupportsCompact ? [compact, compact] : [full, full]);
     expect(await deliver(plugin, resendContext)).toEqual(createSupportsCompact ? [full, full] : [compact, compact]);
