@@ -4613,6 +4613,7 @@ async def test_email_change_rejects_global_owner(
         "status": "ERROR",
         "code": 409,
         "message": "email cannot be used for this account",
+        "error_code": "EMAIL_CHANGE_EMAIL_UNAVAILABLE",
     }
     metadata = await usermetadata_asyncio.get_user_metadata(changing_user.user.id)
     assert "rownd_pending_verification" not in metadata.metadata
@@ -5747,6 +5748,7 @@ async def test_marked_email_change_fails_closed_when_target_becomes_owned_before
     assert verify_res.json() == {
         "status": "GENERAL_ERROR",
         "message": "email cannot be used for this account",
+        "error_code": "EMAIL_CHANGE_EMAIL_UNAVAILABLE",
     }
     unchanged_user = await get_user(sign_in.user.id)
     assert unchanged_user is not None

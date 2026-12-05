@@ -152,6 +152,7 @@ def build_app_config(
             "display_name": "Phone number",
             "type": "string",
             "user_visible": True,
+            "read_only": True,
         }
     if google_sign_in.get("enabled") and "google_id" not in schema:
         schema["google_id"] = {"display_name": "Google ID", "type": "string", "user_visible": False}

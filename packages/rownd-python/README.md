@@ -403,7 +403,10 @@ administrative validation reports a blocked policy outcome. These checks do not 
 the separate `ROWND_USER_DISABLED` reason.
 
 A missing Rownd user returns `ROWND_USER_NOT_FOUND` (HTTP 401, `retryable: false`),
-not a successful no-op, on both migration routes.
+not a successful no-op, on both migration routes. If the authenticated user's initial
+Rownd profile request returns HTTP 404 and a fresh SuperTokens lookup confirms the user
+doesn't exist there either, the response is HTTP 410 with `status: "ERROR"`,
+`code: "LEGACY_USER_NOT_FOUND"`, and a `message` asking the user to sign in again.
 
 Recognized Core transport failures and SDK 0.31.3-wrapped HTTP 5xx errors become
 `CORE_UNAVAILABLE` (HTTP 503, `retryable: true`) when reconciliation cannot establish

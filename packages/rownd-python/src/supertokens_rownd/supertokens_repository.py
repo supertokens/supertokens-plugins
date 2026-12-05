@@ -76,6 +76,7 @@ from .config import (
     get_active_rownd_config,
 )
 from .errors import (
+    EMAIL_CHANGE_CLEANUP_INCOMPLETE_MESSAGE,
     EMAIL_CHANGE_COMPLETION_FAILED_MESSAGE,
     MigrationError,
     MigrationErrorReason,
@@ -1298,7 +1299,7 @@ async def get_primary_email_metadata(
             raise RowndEmailChangeError(
                 "CONFLICT",
                 409,
-                "email change cleanup incomplete; account reconciliation is required",
+                EMAIL_CHANGE_CLEANUP_INCOMPLETE_MESSAGE,
             )
     return {**primary, **get_mapped_email_pointer_fallback(primary, alias, user)}
 
@@ -3755,7 +3756,7 @@ async def complete_pending_email_verification(
     if pending_status == "COMMITTING":
         log_failure("pending-verification-committing", False)
         raise RowndEmailChangeError(
-            "CONFLICT", 409, "email change cleanup incomplete; retry sign-in with the verified email"
+            "CONFLICT", 409, EMAIL_CHANGE_CLEANUP_INCOMPLETE_MESSAGE
         )
     if (
         (pending_status if pending_status is not None else "PENDING") != "PENDING"
@@ -3917,7 +3918,7 @@ async def complete_pending_email_verification(
                 raise RowndEmailChangeError(
                     "CONFLICT",
                     409,
-                    "email change cleanup incomplete; retry sign-in with the verified email",
+                    EMAIL_CHANGE_CLEANUP_INCOMPLETE_MESSAGE,
                 )
             raise RowndEmailChangeError(
                 "CONFLICT",
@@ -4131,7 +4132,7 @@ async def complete_pending_email_verification(
             raise RowndEmailChangeSessionsRevokedError(
                 "CONFLICT",
                 409,
-                "email change cleanup incomplete; retry sign-in with the verified email",
+                EMAIL_CHANGE_CLEANUP_INCOMPLETE_MESSAGE,
                 user_id=user_id,
                 step=step,
                 recoverable_recipe_user_id=None,
@@ -4199,6 +4200,7 @@ async def complete_pending_email_verification(
                         user_id=user_id,
                         step=step,
                         recoverable_recipe_user_id=recoverable_recipe_user_id,
+                        error_code=error.error_code,
                     ) from error
                 raise RowndEmailChangeSessionsRevokedError(
                     "CONFLICT",
@@ -4850,7 +4852,9 @@ async def assert_email_available_for_user(
 
 
 def email_ownership_conflict() -> RowndEmailChangeError:
-    return RowndEmailChangeError("CONFLICT", 409, "email cannot be used for this account")
+    return RowndEmailChangeError(
+        "CONFLICT", 409, "email cannot be used for this account", "EMAIL_CHANGE_EMAIL_UNAVAILABLE"
+    )
 
 
 def find_pending_passwordless_method(

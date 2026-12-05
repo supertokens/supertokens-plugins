@@ -73,6 +73,7 @@ from supertokens_python.types.response import GeneralErrorResponse
 from . import config as rownd_config
 from . import supertokens_repository
 from . import utils
+from .apple_jwks_retry import with_apple_jwks_retry
 from .constants import (
     GUEST_AUTH_METHOD_ID,
     HANDLE_BASE_PATH,
@@ -1542,7 +1543,7 @@ def _thirdparty_api_override(config: RowndPluginConfig):
                 user_context, {"rowndAppVariantId": app_variant_id}
             )
             result = await original_sign_in_up_post(
-                provider,
+                with_apple_jwks_retry(provider, config),
                 redirect_uri_info,
                 oauth_tokens,
                 session,
@@ -1569,6 +1570,18 @@ def _thirdparty_api_override(config: RowndPluginConfig):
         return original
 
     return override
+
+
+class _EmailChangeGeneralErrorResponse(GeneralErrorResponse):
+    def __init__(self, error: RowndEmailChangeError):
+        super().__init__(str(error))
+        self.error_code = error.error_code
+
+    def to_json(self) -> dict[str, Any]:
+        body = super().to_json()
+        if self.error_code is not None:
+            body["error_code"] = self.error_code
+        return body
 
 
 async def _assert_native_session_publication(
@@ -1767,9 +1780,9 @@ def _emailverification_api_override():
                             await _clear_email_change_client_session(
                                 api_options, session, user_context
                             )
-                        return GeneralErrorResponse(str(error))
+                        return _EmailChangeGeneralErrorResponse(error)
                     except RowndEmailChangeError as error:
-                        return GeneralErrorResponse(str(error))
+                        return _EmailChangeGeneralErrorResponse(error)
                     if session is not None and verification_result is not None:
                         stage = "check-replacement-session"
                         authorized = True
@@ -1837,7 +1850,7 @@ def _emailverification_api_override():
                                 try:
                                     await cast(Callable[[], Any], rollback)()
                                 except RowndEmailChangeError as rollback_error:
-                                    return GeneralErrorResponse(str(rollback_error))
+                                    return _EmailChangeGeneralErrorResponse(rollback_error)
                                 except Exception as rollback_error:
                                     _log_email_change_session_failure(
                                         "rollback-replacement", rollback_error

@@ -7,6 +7,7 @@ from .types import MigrationStage
 
 class MigrationErrorReason(str, Enum):
     ROWND_USER_NOT_FOUND = "ROWND_USER_NOT_FOUND"
+    LEGACY_USER_NOT_FOUND = "LEGACY_USER_NOT_FOUND"
     PLUGIN_CONFIGURATION_INVALID = "PLUGIN_CONFIGURATION_INVALID"
     ROWND_USER_DISABLED = "ROWND_USER_DISABLED"
     TOKEN_MISSING = "TOKEN_MISSING"
@@ -42,6 +43,9 @@ class MigrationErrorDetails:
 MIGRATION_ERROR_DETAILS: Dict[MigrationErrorReason, MigrationErrorDetails] = {
     MigrationErrorReason.ROWND_USER_NOT_FOUND: MigrationErrorDetails(
         401, False, "User not found in Rownd"
+    ),
+    MigrationErrorReason.LEGACY_USER_NOT_FOUND: MigrationErrorDetails(
+        410, False, "Your previous session could not be restored. Please sign in again."
     ),
     MigrationErrorReason.PLUGIN_CONFIGURATION_INVALID: MigrationErrorDetails(
         500, False, "The Rownd plugin configuration is invalid"
@@ -148,6 +152,7 @@ class RowndPluginError(Exception):
 
 
 EmailChangeErrorCode = Literal["CONFLICT", "AMBIGUOUS", "INVALID_EMAIL", "EMAIL_CHANGE_DISABLED"]
+EmailChangePublicErrorCode = Literal["EMAIL_CHANGE_EMAIL_UNAVAILABLE"]
 
 
 class RowndEmailChangeError(Exception):
@@ -156,13 +161,18 @@ class RowndEmailChangeError(Exception):
         code: EmailChangeErrorCode,
         http_status: int,
         message: str,
+        error_code: Optional[EmailChangePublicErrorCode] = None,
     ):
         super().__init__(message)
         self.code: EmailChangeErrorCode = code
         self.http_status = http_status
+        self.error_code: Optional[EmailChangePublicErrorCode] = error_code
 
 
 EMAIL_CHANGE_COMPLETION_FAILED_MESSAGE = "email change could not be completed; try again"
+EMAIL_CHANGE_CLEANUP_INCOMPLETE_MESSAGE = (
+    "email change cleanup incomplete; account reconciliation is required"
+)
 EMAIL_CHANGE_REPLACEMENT_SESSION_FAILED_MESSAGE = (
     "email change completed; sign in again with the verified email"
 )
@@ -187,8 +197,9 @@ class RowndEmailChangeSessionsRevokedError(RowndEmailChangeError):
         user_id: str,
         step: str,
         recoverable_recipe_user_id: Optional[str],
+        error_code: Optional[EmailChangePublicErrorCode] = None,
     ):
-        super().__init__(code, http_status, message)
+        super().__init__(code, http_status, message, error_code)
         self.user_id = user_id
         self.step = step
         self.recoverable_recipe_user_id = recoverable_recipe_user_id

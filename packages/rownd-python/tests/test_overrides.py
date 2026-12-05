@@ -3769,8 +3769,9 @@ async def test_pending_verification_binding_is_checked_before_token_use(
     assert result == {"status": "INVALID_PENDING"}
 
 
+@pytest.mark.parametrize("conflict", [False, True])
 async def test_email_change_rejection_before_revoke_keeps_client_session(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, conflict: bool,
 ):
     monkeypatch.setattr(plugin.rownd_config, "get_active_rownd_config", make_config)
     monkeypatch.setattr(plugin, "clear_session_response_mutator", None)
@@ -3785,10 +3786,14 @@ async def test_email_change_rejection_before_revoke_keeps_client_session(
         }),
     )
     message = "email change session is no longer active; start the email change again"
+    error = (
+        supertokens_repository.email_ownership_conflict()
+        if conflict else RowndEmailChangeError("CONFLICT", 409, message)
+    )
     monkeypatch.setattr(
         plugin,
         "complete_pending_email_verification",
-        AsyncMock(side_effect=RowndEmailChangeError("CONFLICT", 409, message)),
+        AsyncMock(side_effect=error),
     )
     original_verify = AsyncMock(return_value=SimpleNamespace(
         status="OK", user=SimpleNamespace(recipe_user_id="recipe-id", email="target@example.com")
@@ -3813,7 +3818,10 @@ async def test_email_change_rejection_before_revoke_keeps_client_session(
     )
 
     assert isinstance(result, GeneralErrorResponse)
-    assert result.message == message
+    expected = {"status": "GENERAL_ERROR", "message": str(error)}
+    if conflict:
+        expected["error_code"] = "EMAIL_CHANGE_EMAIL_UNAVAILABLE"
+    assert result.to_json() == expected
     revoke_session.assert_not_awaited()
     assert response.get_header("front-token") is None
     assert session.response_mutators == []
@@ -5073,7 +5081,7 @@ async def test_pending_verification_changed_to_committing_preserves_record_witho
 
     with pytest.raises(
         RowndEmailChangeSessionsRevokedError,
-        match="email change cleanup incomplete; retry sign-in with the verified email",
+        match="email change cleanup incomplete; account reconciliation is required",
     ) as caught:
         await supertokens_repository.complete_pending_email_verification(
             recipe_user_id,

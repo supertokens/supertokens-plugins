@@ -35,6 +35,7 @@ from .migration_authority import (
 from .rownd_repository import (
     RowndAPIError,
     RowndAPIErrorReason,
+    RowndProfileNotFoundError,
     RowndTokenValidationError,
     RowndTokenValidationReason,
     valid_lookup_id,
@@ -71,6 +72,8 @@ _ROWND_API_REASON_MAP = {
 
 
 def migration_error_response(error: MigrationError, operation_id: str) -> JsonDict:
+    if error.reason is MigrationErrorReason.LEGACY_USER_NOT_FOUND:
+        return {"status": "ERROR", "code": error.reason.value, "message": error.public_message}
     return {
         "status": "ERROR",
         "code": error.http_status,
@@ -320,12 +323,28 @@ async def handle_migrate(
             return utils.json_response(response, {"status": "OK"})
         stage = "rownd_profile_fetch"
 
-        async def fetch_fresh_profile(profile_id: str) -> Optional[JsonDict]:
+        async def fetch_fresh_profile(profile_id: str, *, initial: bool = False) -> Optional[JsonDict]:
             try:
-                profile = await client.fetch_optional_user_info(profile_id)
+                # The built-in client's required lookup preserves the HTTP 404;
+                # optional reconciliation reads and custom clients may just return None.
+                profile = await (
+                    client.fetch_user_info(profile_id)
+                    if initial and config.rownd_client is None
+                    else client.fetch_optional_user_info(profile_id)
+                )
                 if profile is not None:
                     validate_profile_token_cutoff(profile, issued_at)
                 return profile
+            except RowndProfileNotFoundError as err:
+                if initial:
+                    utils.clear_supertokens_core_call_cache(user_context)
+                    try:
+                        existing_user = await repository.get_user(profile_id, user_context)
+                    except Exception as core_error:
+                        raise MigrationError(MigrationErrorReason.CORE_UNAVAILABLE, stage, core_error) from core_error
+                    if existing_user is None:
+                        raise MigrationError(MigrationErrorReason.LEGACY_USER_NOT_FOUND, stage, err) from err
+                return None
             except RowndTokenValidationError as err:
                 raise MigrationError(MigrationErrorReason.TOKEN_CLAIMS_INVALID, "rownd_profile_fetch", err) from err
             except RowndAPIError as err:
@@ -337,7 +356,7 @@ async def handle_migrate(
                     MigrationErrorReason.ROWND_UNAVAILABLE, "rownd_profile_fetch", err
                 ) from err
 
-        rownd_user = await fetch_fresh_profile(rownd_user_id)
+        rownd_user = await fetch_fresh_profile(rownd_user_id, initial=True)
         if rownd_user is None:
             raise MigrationError(
                 MigrationErrorReason.ROWND_USER_NOT_FOUND, "rownd_profile_fetch"
@@ -465,6 +484,13 @@ async def handle_migrate(
             migration_state,
             terminal_reason,
         )
+
+
+def _email_change_error_response(response: BaseResponse, error: RowndEmailChangeError) -> BaseResponse:
+    body = {"status": "ERROR", "code": error.http_status, "message": str(error)}
+    if error.error_code is not None:
+        body["error_code"] = error.error_code
+    return utils.json_response(response, body, error.http_status)
 
 
 def require_session(session: Optional[SessionContainer]) -> SessionContainer:
@@ -685,11 +711,7 @@ async def _handle_update_user(
                 },
             )
         except RowndEmailChangeError as error:
-            return utils.json_response(
-                response,
-                {"status": "ERROR", "code": error.http_status, "message": str(error)},
-                error.http_status,
-            )
+            return _email_change_error_response(response, error)
     if data_without_email:
         await repository.update_user_data(
             config,
@@ -855,11 +877,7 @@ async def _handle_update_user_field(
                 {"status": "OK", **user, "email_verification_pending": changes_email},
             )
         except RowndEmailChangeError as error:
-            return utils.json_response(
-                response,
-                {"status": "ERROR", "code": error.http_status, "message": str(error)},
-                error.http_status,
-            )
+            return _email_change_error_response(response, error)
     user = await repository.update_user_data(
         config,
         session.get_user_id(user_context),

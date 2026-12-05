@@ -861,6 +861,36 @@ async def _start_email_change(
     )
 
 
+@pytest.mark.parametrize("field_endpoint", [False, True])
+async def test_profile_email_change_returns_owned_email_error_code(core_url, rownd_client, field_endpoint):
+    links: list[str] = []
+    client = make_client(
+        core_url, rownd_client, enable_email_verification=True, email_verification_links=links
+    )
+    suffix = uuid4().hex
+    current_email, owned_email = f"a-{suffix}@example.com", f"b-{suffix}@example.com"
+    current = await passwordless.signinup("public", current_email, None)
+    await passwordless.signinup("public", owned_email, None)
+    session = await sessions.create_new_session_without_request_response(
+        "public", current.recipe_user_id, {}, {}, True
+    )
+
+    response = client.put(
+        "/auth/plugin/rownd/user" + ("/field?field=email" if field_endpoint else ""),
+        headers=auth_headers(session.get_access_token()),
+        json={"value": owned_email} if field_endpoint else {"data": {"email": owned_email}},
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "status": "ERROR",
+        "code": 409,
+        "error_code": "EMAIL_CHANGE_EMAIL_UNAVAILABLE",
+        "message": "email cannot be used for this account",
+    }
+    assert links == []
+
+
 @pytest.mark.parametrize("failure", ["link_rejected", "primary_user_error"])
 async def test_failed_completion_after_revoke_restores_original_session(
     core_url, rownd_client, monkeypatch, failure
@@ -884,7 +914,10 @@ async def test_failed_completion_after_revoke_restores_original_session(
     response = scenario.verify()
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"status": "GENERAL_ERROR", "message": message}
+    expected = {"status": "GENERAL_ERROR", "message": message}
+    if failure == "link_rejected":
+        expected["error_code"] = "EMAIL_CHANGE_EMAIL_UNAVAILABLE"
+    assert response.json() == expected
     assert await sessions.get_session_information(scenario.session.get_handle()) is None
     restored_access = response.headers.get("st-access-token")
     assert restored_access
@@ -933,6 +966,7 @@ async def test_failed_completion_does_not_restore_a_credential_enforce_mode_reje
     assert response.json() == {
         "status": "GENERAL_ERROR",
         "message": "email cannot be used for this account",
+        "error_code": "EMAIL_CHANGE_EMAIL_UNAVAILABLE",
     }
     assert response.headers.get("front-token") == "remove"
     assert not response.headers.get("st-access-token")
@@ -957,7 +991,7 @@ async def test_failed_completion_during_cleanup_clears_client_session(
     assert response.status_code == 200, response.text
     assert response.json() == {
         "status": "GENERAL_ERROR",
-        "message": "email change cleanup incomplete; retry sign-in with the verified email",
+        "message": "email change cleanup incomplete; account reconciliation is required",
     }
     assert response.headers.get("front-token") == "remove"
     assert not response.headers.get("st-access-token")
@@ -1090,7 +1124,7 @@ async def test_pending_verification_changed_to_committing_is_preserved_without_u
     assert response.status_code == 200, response.text
     assert response.json() == {
         "status": "GENERAL_ERROR",
-        "message": "email change cleanup incomplete; retry sign-in with the verified email",
+        "message": "email change cleanup incomplete; account reconciliation is required",
     }
     assert response.headers.get("front-token") == "remove"
     assert not response.headers.get("st-access-token")

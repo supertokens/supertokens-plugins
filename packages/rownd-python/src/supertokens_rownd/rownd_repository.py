@@ -55,6 +55,13 @@ class RowndAPIError(RowndPluginError):
         self.reason = reason
 
 
+class RowndProfileNotFoundError(RowndPluginError):
+    """The requested profile returned a definitive HTTP 404."""
+
+    def __init__(self) -> None:
+        super().__init__("User not found in Rownd")
+
+
 @dataclass(frozen=True)
 class _JwksCache:
     jwks_uri: str
@@ -417,12 +424,15 @@ class RowndClient:
         record_jwks_diagnostic(self._telemetry_client, event)
 
     async def fetch_user_info(self, user_id: str) -> JsonDict:
-        data = await self.fetch_optional_user_info(user_id)
-        if data is None:
-            raise RowndPluginError("User not found in Rownd")
-        return data
+        return await self._fetch_profile(user_id)
 
     async def fetch_optional_user_info(self, user_id: str) -> Optional[JsonDict]:
+        try:
+            return await self._fetch_profile(user_id)
+        except RowndProfileNotFoundError:
+            return None
+
+    async def _fetch_profile(self, user_id: str) -> JsonDict:
         if not valid_lookup_id(user_id):
             raise RowndAPIError(RowndAPIErrorReason.PROFILE_INVALID)
         app_id = await self._fetch_app_id()
@@ -434,7 +444,7 @@ class RowndClient:
             )
         except RowndAPIError as err:
             if err.reason is RowndAPIErrorReason.USER_NOT_FOUND:
-                return None
+                raise RowndProfileNotFoundError() from err
             if err.reason is RowndAPIErrorReason.AUTHORIZATION_REJECTED:
                 raise RowndAPIError(RowndAPIErrorReason.CREDENTIALS_REJECTED) from err
             if err.reason is RowndAPIErrorReason.INVALID_RESPONSE:

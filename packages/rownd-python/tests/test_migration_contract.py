@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any, Optional, cast
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from supertokens_python import SupertokensConfig
 
@@ -37,6 +38,7 @@ from supertokens_rownd.plugin_implementation import handle_migrate, migration_er
 from supertokens_rownd.rownd_repository import (
     RowndAPIError,
     RowndAPIErrorReason,
+    RowndClient,
     RowndTokenValidationError,
     RowndTokenValidationReason,
 )
@@ -53,6 +55,9 @@ def isolate_lifecycle_in_contract_tests(monkeypatch):
 
 ERROR_CONTRACT = {
     MigrationErrorReason.ROWND_USER_NOT_FOUND: (401, False, "User not found in Rownd"),
+    MigrationErrorReason.LEGACY_USER_NOT_FOUND: (
+        410, False, "Your previous session could not be restored. Please sign in again."
+    ),
     MigrationErrorReason.PLUGIN_CONFIGURATION_INVALID: (
         500,
         False,
@@ -393,15 +398,19 @@ def test_every_reason_has_exact_public_contract(reason: MigrationErrorReason) ->
     assert error.http_status == status
     assert error.retryable is retryable
     assert error.public_message == message
-    assert migration_error_response(error, "operation-id") == {
-        "status": "ERROR",
-        "code": status,
-        "reason": reason.value,
-        "message": message,
-        "retryable": retryable,
-        "stage": "state_inspect",
-        "operationId": "operation-id",
-    }
+    if reason is MigrationErrorReason.LEGACY_USER_NOT_FOUND:
+        expected = {"status": "ERROR", "code": reason.value, "message": message}
+    else:
+        expected = {
+            "status": "ERROR",
+            "code": status,
+            "reason": reason.value,
+            "message": message,
+            "retryable": retryable,
+            "stage": "state_inspect",
+            "operationId": "operation-id",
+        }
+    assert migration_error_response(error, "operation-id") == expected
     assert "private upstream detail" not in json.dumps(migration_error_response(error, "id"))
 
 
@@ -499,6 +508,55 @@ async def test_missing_profile_is_not_a_successful_no_op(monkeypatch: pytest.Mon
     assert response.body is not None
     assert response.body["reason"] == "ROWND_USER_NOT_FOUND"
     assert response.body["stage"] == "rownd_profile_fetch"
+
+
+@pytest.mark.parametrize(
+    ("app_status", "profile_status", "expected_status"),
+    [(404, None, 500), (200, 200, 422), (200, 403, 500), (200, 404, 410), (200, 503, 503)],
+)
+async def test_only_requested_profile_http_404_checks_core_for_absence(
+    monkeypatch, app_status, profile_status, expected_status,
+):
+    profile_reads = []
+
+    def serve(request):
+        if request.url.path == "/hub/app-config":
+            return httpx.Response(app_status, json={"app": {"id": "test-app"}})
+        profile_reads.append(request.url.path)
+        return httpx.Response(profile_status, json={"message": "404 user not found"})
+
+    context = {"_default": {"coreCallCache": {"stale": True}, "core_call_cache": {"stale": True}}}
+
+    async def get_user(user_id, user_context):
+        assert user_id == "rownd-user"
+        assert user_context == {"_default": {"coreCallCache": {}, "core_call_cache": {}}}
+        return None
+
+    lookup = AsyncMock(side_effect=get_user)
+    monkeypatch.setattr(implementation.repository, "get_user", lookup)
+    config = RowndPluginConfig(rownd_app_key="key", rownd_app_secret="secret")
+    client = RowndClient(config, transport=httpx.MockTransport(serve))
+    monkeypatch.setattr(client, "validate_migration_token", AsyncMock(return_value="rownd-user"))
+    response = FakeResponse()
+    telemetry = CapturingTelemetry()
+    await handle_migrate(
+        config, client, telemetry, SupertokensConfig("http://localhost:3567"),
+        cast(Any, FakeRequest()), cast(Any, response), context,
+    )
+
+    assert response.status_code == expected_status
+    expected_reads = ["/applications/test-app/users/rownd-user/data"] if app_status == 200 else []
+    assert profile_reads == expected_reads
+    if expected_status == 410:
+        lookup.assert_awaited_once()
+        assert response.body == {
+            "status": "ERROR",
+            "code": "LEGACY_USER_NOT_FOUND",
+            "message": "Your previous session could not be restored. Please sign in again.",
+        }
+        assert telemetry.events[0]["reason"] == "LEGACY_USER_NOT_FOUND"
+    else:
+        lookup.assert_not_awaited()
 
 
 @pytest.mark.asyncio
