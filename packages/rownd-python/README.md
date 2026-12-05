@@ -5,6 +5,43 @@ Rownd migration plugin for `supertokens_python`.
 Requires Python **3.9+** and SuperTokens Python SDK **0.31.3+**. CLI profile
 add/remove operations additionally require Unix `fcntl` file locking.
 
+## Connected sign-in methods (opt-in)
+
+Deploy enforcement to **every backend that shares a Core**, with management
+disabled, before enabling management anywhere. Then deploy a compatible Hub and
+set `connected_sign_in_methods={"enabled": True}` in the plugin config (or return
+it from `resolve_config` per tenant). Session, UserMetadata, Passwordless,
+AccountLinking, and Multitenancy must be initialized. When available,
+`GET /plugin/rownd/app-config` advertises
+`plugin_capabilities.connected_sign_in_methods.version: 1`.
+
+These routes are relative to `api_base_path`, require a database-checked session,
+and return `Cache-Control: no-store`; app config is also never cached.
+
+- `GET /plugin/rownd/user/sign-in-methods` lists the session tenant's methods with
+  opaque IDs, eligibility, and the retained email needed for reauthentication.
+  Email and phone rows are read-only. Eligible SSO rows require a verified
+  canonical Passwordless email that remains enabled in the tenant and app variant.
+- `POST /plugin/rownd/user/sign-in-methods/disconnect` takes `method_id`,
+  `expected_user_id`, and `expected_tenant_id`. Only real SSO methods scoped to
+  the current tenant can be disconnected. The initiating session must come
+  from signing in with the retained email within the last 10 minutes. The list
+  returns `reauthentication_valid_for_ms` and `reauthentication_valid_until` while
+  the proof is fresh. Success returns `{"status":"OK","signed_out":true}` and
+  revokes all account sessions across tenants without deleting the account.
+
+Errors return `status`, `code`, `error_code`, and `message`: 404 for unavailable
+management, 403 for reauthentication required, and 409 for conflicting state or
+incomplete cleanup. If removal is interrupted, sign in with the retained email
+and retry the `pending_disconnect` row. Disconnect is permanent for the
+identity on that account; neither sign-in nor linking can re-add it.
+
+Disabling management removes the capability and makes the routes return 404,
+but **disconnect policies and their enforcement persist**. Do not clear policy
+or identity-index records or roll back to a build that ignores them. Previously
+issued tokens can still pass stateless verification until expiry; use
+`check_database=True` for sensitive routes.
+
 ## Administrative reconciliation
 
 After initializing SuperTokens with this plugin, backend code can inspect or

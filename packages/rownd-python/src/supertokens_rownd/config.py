@@ -8,7 +8,7 @@ from typing import Any, Iterator, List, Optional, cast
 
 from .constants import BUILTIN_SIGN_IN_METHOD_KEYS, DEFAULT_ROWND_SCHEMA
 from .errors import RowndPluginError
-from .types import JsonDict, RowndPluginConfig
+from .types import JsonDict, RowndConnectedSignInMethodsConfig, RowndPluginConfig
 
 
 _active_config: Optional[RowndPluginConfig] = None
@@ -43,11 +43,16 @@ async def resolve_plugin_config_snapshot(
     )
     allowed = {
         "app_config", "sub_brands", "schema", "client_domains",
-        "cross_device_confirmation_bypass", "email_change",
+        "cross_device_confirmation_bypass", "email_change", "connected_sign_in_methods",
     }
     if not isinstance(dynamic, dict) or set(dynamic) - allowed:
         raise RowndPluginError("Invalid Rownd dynamic configuration")
-    overrides: dict[str, Any] = {key: value for key, value in dynamic.items() if value is not None}
+    overrides: dict[str, Any] = {}
+    if "connected_sign_in_methods" in dynamic:
+        overrides["connected_sign_in_methods"] = normalise_connected_sign_in_methods(dynamic["connected_sign_in_methods"])
+    overrides.update(
+        (key, value) for key, value in dynamic.items() if key != "connected_sign_in_methods" and value is not None
+    )
     if "email_change" in overrides:
         email_change = overrides["email_change"]
         if not isinstance(email_change, dict) or set(email_change) - {"max_session_age_seconds"}:
@@ -59,6 +64,15 @@ async def resolve_plugin_config_snapshot(
 
     _validate_config(resolved)
     return resolved
+
+
+def normalise_connected_sign_in_methods(value: object) -> RowndConnectedSignInMethodsConfig:
+    if not isinstance(value, dict):
+        raise ValueError("connected_sign_in_methods must be an object")
+    enabled = value.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError("connected_sign_in_methods.enabled must be a boolean")
+    return {"enabled": enabled}
 
 
 def set_active_rownd_config(config: RowndPluginConfig) -> None:

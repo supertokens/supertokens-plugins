@@ -66,6 +66,7 @@ def test_unknown_app_variant_returns_bad_request_and_warning(
         )
 
     assert response.status_code == 400
+    assert response.headers["cache-control"] == "no-store"
     assert response.json() == {
         "status": "ERROR",
         "reason": "UNKNOWN_APP_VARIANT",

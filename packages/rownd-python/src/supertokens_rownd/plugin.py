@@ -138,6 +138,7 @@ from .errors import (
 from .logger import log_debug, log_warning
 from .plugin_implementation import (
     handle_app_config,
+    handle_connected_sign_in_methods,
     handle_delete_user,
     handle_get_user,
     handle_get_user_field,
@@ -726,7 +727,23 @@ def init(
         session: Optional[SessionContainer],
         user_context: UserContext,
     ) -> BaseResponse:
-        return await handle_app_config(config, request, response)
+        return await handle_app_config(config, request, response, user_context)
+
+    async def list_sign_in_methods_handler(
+        request: BaseRequest,
+        response: BaseResponse,
+        session: Optional[SessionContainer],
+        user_context: UserContext,
+    ) -> BaseResponse:
+        return await handle_connected_sign_in_methods(config, request, response, session, user_context)
+
+    async def disconnect_sign_in_method_handler(
+        request: BaseRequest,
+        response: BaseResponse,
+        session: Optional[SessionContainer],
+        user_context: UserContext,
+    ) -> BaseResponse:
+        return await handle_connected_sign_in_methods(config, request, response, session, user_context, disconnect=True)
 
     async def guest_handler(
         request: BaseRequest,
@@ -928,6 +945,18 @@ def init(
             method="get",
             path=route_base + "/user",
             handler=get_user_handler,
+            verify_session_options=rownd_user_session_required,
+        ),
+        PluginRouteHandler(
+            method="get",
+            path=route_base + "/user/sign-in-methods",
+            handler=list_sign_in_methods_handler,
+            verify_session_options=rownd_user_session_required,
+        ),
+        PluginRouteHandler(
+            method="post",
+            path=route_base + "/user/sign-in-methods/disconnect",
+            handler=disconnect_sign_in_method_handler,
             verify_session_options=rownd_user_session_required,
         ),
         PluginRouteHandler(
@@ -1503,8 +1532,11 @@ def _passwordless_api_override(config: RowndPluginConfig):
             api_options: PasswordlessAPIOptions,
             user_context: UserContext,
         ):
+            request_config = await rownd_config.resolve_plugin_config_snapshot(
+                config, tenant_id, api_options.request, user_context,
+            )
             app_variant_id = get_requested_app_variant_id_from_request(api_options.request)
-            assert_app_variant_is_configured(config, app_variant_id)
+            assert_app_variant_is_configured(request_config, app_variant_id)
             issuance = PasswordlessIssuance()
             context = create_derived_user_context(user_context, {
                 "rowndAppVariantId": app_variant_id, PASSWORDLESS_ISSUANCE: issuance,
@@ -1548,10 +1580,11 @@ def _passwordless_api_override(config: RowndPluginConfig):
             options = copy(api_options)
             options.response = buffered
             try:
-                result = await consume_code_post_with_checks(
-                    pre_auth_session_id, user_input_code, device_id, link_code, session,
-                    should_try_linking_with_session_user, tenant_id, options, context,
-                )
+                with rownd_config.bind_request_config(request_config):
+                    result = await consume_code_post_with_checks(
+                        pre_auth_session_id, user_input_code, device_id, link_code, session,
+                        should_try_linking_with_session_user, tenant_id, options, context,
+                    )
                 if getattr(result, "status", None) == "OK":
                     returned_session = getattr(result, "session", None)
                     if issuance.session and (
@@ -1985,9 +2018,10 @@ def _session_function_override(config: RowndPluginConfig):
 
             authentication = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
             issuance = get_operation(user_context, PASSWORDLESS_ISSUANCE, PasswordlessIssuance)
+            request_config = rownd_config.get_request_config(config)
             if issuance and issuance.session is not None:
                 raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED")
-            evidence = claim_session_evidence(rownd_config.get_request_config(config), user_id, user_context,
+            evidence = claim_session_evidence(request_config, user_id, user_context,
                                                 recipe_user_id.get_as_string(), tenant_id)
             migration_request = bool(user_context.get(MIGRATION_REQUEST_ID))
             if evidence is None:
@@ -2028,7 +2062,7 @@ def _session_function_override(config: RowndPluginConfig):
                         authentication.policy_gate = gate
                     if issuance:
                         issuance.policy_gate = gate
-                if issuance and issuance.consumed:
+                if request_config.connected_sign_in_methods["enabled"] and issuance and issuance.consumed:
                     receipt = passwordless_session_receipt(
                         presence["user"], presence["combined_metadata"], recipe_user_id.get_as_string(),
                         tenant_id, issuance.consumed,
@@ -2038,7 +2072,7 @@ def _session_function_override(config: RowndPluginConfig):
                         database_data.update(receipt[1])
 
             rownd_claims, is_anonymous_claim = await build_rownd_session_and_anonymous_claims(
-                rownd_config.get_request_config(config), user_id, payload, app_variant_id, user_context,
+                request_config, user_id, payload, app_variant_id, user_context,
                 recipe_user_id.get_as_string(), True, inspect_policy=inspect_policy,
             )
             payload = {**payload, **rownd_claims, **is_anonymous_claim}
@@ -2492,6 +2526,8 @@ def _normalise_path(path: str) -> str:
 
 
 def _validate_config(config: RowndPluginConfig) -> None:
+    config.connected_sign_in_methods = rownd_config.normalise_connected_sign_in_methods(config.connected_sign_in_methods)
+
     app_id = config.rownd_app_id
     # RFC 3986 path-segment characters, excluding escapes and dot-segment traversal.
     if app_id is not None and (

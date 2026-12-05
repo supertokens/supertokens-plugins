@@ -81,6 +81,7 @@ async def test_shared_core_policy_denies_sso_preserves_retained_email_and_erases
 
     client = make_client(core_url, rownd_client, provider_override=provider_override, plugin_config={
         "metadata_mode": mode, "disable_rownd_user_migration": mode == "canonical",
+        "connected_sign_in_methods": {"enabled": True},
     })
     provider = await thirdparty.manually_create_or_update_user("public", "google", subject, old_email, True)
     assert isinstance(provider, ManuallyCreateOrUpdateUserOkResult)

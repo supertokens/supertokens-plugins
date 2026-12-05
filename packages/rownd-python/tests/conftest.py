@@ -286,6 +286,8 @@ def make_client(
     raise_server_exceptions: bool = False,
     api_domain: str = "http://testserver",
     configure_account_linking: bool = False,
+    enable_user_roles: bool = False,
+    enable_totp: bool = False,
 ) -> TestClientWithNoCookieJar:
     app = FastAPI()
     app.add_middleware(get_middleware())
@@ -358,6 +360,14 @@ def make_client(
         from supertokens_python.recipe import emailpassword
 
         recipes.append(emailpassword.init())
+    if enable_user_roles:
+        from supertokens_python.recipe import userroles
+
+        recipes.append(userroles.init())
+    if enable_totp:
+        from supertokens_python.recipe import multifactorauth, totp
+
+        recipes.extend([multifactorauth.init(), totp.init()])
 
     supertokens_init(
         app_info=InputAppInfo(

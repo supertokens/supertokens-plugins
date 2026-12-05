@@ -15,7 +15,7 @@ from supertokens_python.recipe.usermetadata import asyncio as metadata_api
 from supertokens_python.types import LoginMethod, RecipeUserId, User
 from supertokens_python.types.base import UserContext
 from supertokens_python.utils import get_timestamp_ms
-from typing_extensions import TypeGuard
+from typing_extensions import NotRequired, TypeGuard
 
 from .constants import GUEST_AUTH_METHOD_ID, INSTANT_AUTH_METHOD_ID
 from .errors import DisconnectedSignInMethodError
@@ -41,11 +41,15 @@ def read_only_sign_in_method_policy() -> Iterator[None]:
         _read_only_policy.reset(token)
 
 
-def sign_in_identity_hash(tenant_id: str, provider_id: str, provider_user_id: str) -> str:
-    wire = json.dumps([tenant_id, provider_id, provider_user_id], separators=(",", ":"), ensure_ascii=False)
+def hash_sign_in_identity_parts(*parts: str) -> str:
+    wire = json.dumps(parts, separators=(",", ":"), ensure_ascii=False)
     # JSON.stringify escapes isolated UTF-16 surrogates, but emits valid pairs as Unicode.
     wire = wire.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
     return sha256_node_utf8(re.sub(r"[\ud800-\udfff]", lambda match: f"\\u{ord(match[0]):04x}", wire))
+
+
+def sign_in_identity_hash(tenant_id: str, provider_id: str, provider_user_id: str) -> str:
+    return hash_sign_in_identity_parts(tenant_id, provider_id, provider_user_id)
 
 
 def _hash(value: object) -> TypeGuard[str]:
@@ -197,15 +201,12 @@ class _Identity(TypedDict):
     identityHash: str
 
 
-class _Method(_Identity):
+class DisconnectedSignInMethod(_Identity):
     version: int
     userId: str
     providerId: str
     recipeUserId: str
-
-
-class _CompletedMethod(_Method):
-    completed: bool
+    completed: NotRequired[bool]
 
 
 class _Unknown(TypedDict, total=False):
@@ -225,8 +226,8 @@ class _Fence(TypedDict):
 
 
 class _PolicyRow(TypedDict):
-    intents: list[_Method]
-    completions: list[_CompletedMethod]
+    intents: list[DisconnectedSignInMethod]
+    completions: list[DisconnectedSignInMethod]
     fences: list[_Fence]
     invalid: list[_Invalid]
     unknown: list[_Unknown]
@@ -250,8 +251,8 @@ def _identity_fields(value: JsonDict, key: str, *, unknown: bool = False) -> Opt
 
 
 def _inspect_policy_row(owner_id: str, metadata: JsonDict) -> _PolicyRow:
-    methods: dict[str, _Method] = {}
-    completions: dict[str, _CompletedMethod] = {}
+    methods: dict[str, DisconnectedSignInMethod] = {}
+    completions: dict[str, DisconnectedSignInMethod] = {}
     fences: list[_Fence] = []
     invalid: list[_Invalid] = []
     unknown: list[_Unknown] = []
@@ -285,8 +286,9 @@ def _inspect_policy_row(owner_id: str, metadata: JsonDict) -> _PolicyRow:
         elif (fields := _identity_fields(value, key)) is None:
             malformed(key, "Invalid sign-in identity hash")
         else:
-            entry: _Method = {"version": 1, "userId": owner_id, "recipeUserId": recipe,
-                              "providerId": provider, **fields}
+            entry: DisconnectedSignInMethod = {
+                "version": 1, "userId": owner_id, "recipeUserId": recipe, "providerId": provider, **fields,
+            }
             if key.startswith(_COMPLETION_PREFIX):
                 if key != _COMPLETION_PREFIX + fields["identityHash"] or value.get("completed") is not True:
                     malformed(key, "Invalid completion key or marker")
@@ -309,7 +311,7 @@ def _inspect_policy_row(owner_id: str, metadata: JsonDict) -> _PolicyRow:
 
 @dataclass(frozen=True)
 class Policy:
-    methods: list[_Method]
+    methods: list[DisconnectedSignInMethod]
     identities: list[_Identity]
     unknown: bool
 
@@ -404,7 +406,9 @@ async def _read_policy(owner: Owner, context: UserContext) -> Policy:
     return _parse_policy(owner.id, raw)
 
 
-async def get_disconnected_sign_in_methods(user_id: str, context: Optional[UserContext] = None) -> list[_Method]:
+async def get_disconnected_sign_in_methods(
+    user_id: str, context: Optional[UserContext] = None,
+) -> list[DisconnectedSignInMethod]:
     context = _fresh(context)
     return (await _read_policy(await _owner_for(user_id, context), context)).methods
 
@@ -420,7 +424,7 @@ async def _persist_owner_policy(owner: Owner, key: str, record: JsonDict, contex
         await metadata_api.update_user_metadata(id_, {key: record}, context)
 
 
-async def _write_identity_index(method: _Method, context: UserContext) -> None:
+async def _write_identity_index(method: DisconnectedSignInMethod, context: UserContext) -> None:
     owner, tenant, provider = method["userId"], method["tenantId"], method["providerId"]
     id_ = _INDEX_PREFIX + method["identityHash"]
     if any(entry == {"ownerId": owner, "tenantId": tenant, "providerId": provider}
@@ -488,8 +492,10 @@ async def record_disconnected_sign_in_method(
         or sign_in_identity_hash(tenant_id, provider_id, method.third_party.user_id) != identity_hash
     ):
         raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED")
-    record: _Method = {"version": 1, "userId": owner.id, "recipeUserId": recipe_id, "tenantId": tenant_id,
-                       "providerId": provider_id, "identityHash": identity_hash}
+    record: DisconnectedSignInMethod = {
+        "version": 1, "userId": owner.id, "recipeUserId": recipe_id, "tenantId": tenant_id,
+        "providerId": provider_id, "identityHash": identity_hash,
+    }
     if before_commit is not None:
         await before_commit()
     await _persist_owner_policy(owner, POLICY_PREFIX + identity_hash, cast(JsonDict, dict(record)), context)
@@ -520,7 +526,7 @@ async def complete_disconnected_sign_in_method(
     if not existing or existing["recipeUserId"] != recipe_id:
         raise DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID")
     if "completed" not in existing:
-        completion: _CompletedMethod = {**existing, "completed": True}
+        completion: DisconnectedSignInMethod = {**existing, "completed": True}
         await _persist_owner_policy(owner, _COMPLETION_PREFIX + identity_hash, cast(JsonDict, dict(completion)), context)
     context = _fresh(context)
     current = await _owner_for(user_id, context)

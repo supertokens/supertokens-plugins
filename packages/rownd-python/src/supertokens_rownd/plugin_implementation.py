@@ -25,7 +25,16 @@ from .admin_validation import resolve_consolidated_token_owner
 from .canonical_republish import republish_after_migration
 from .authentication_operation import MIGRATION_REQUEST_ID
 from .constants import GUEST_AUTH_METHOD_ID, INSTANT_AUTH_METHOD_ID
-from .errors import DisconnectedSignInMethodError, MigrationError, MigrationErrorReason, RowndEmailChangeError, RowndPluginError
+from .connected_sign_in_methods import (
+    assert_connected_sign_in_methods_enabled,
+    connected_sign_in_methods_are_available,
+    disconnect_connected_sign_in_method,
+    list_connected_sign_in_methods,
+)
+from .errors import (
+    DisconnectedSignInMethodError, MigrationError, MigrationErrorReason, RowndEmailChangeError,
+    RowndPluginError, RowndSignInMethodError,
+)
 from .logger import log_debug, log_warning
 from .migration import create_rownd_identity_snapshot
 from .migration_authority import (
@@ -44,6 +53,7 @@ from .rownd_repository import (
     validate_profile_token_cutoff,
 )
 from .session_authentication import proven_session_authentication
+from .sign_in_method_policy_log import log_policy_event
 from .types import JsonDict, MigrationStage, RowndClientProtocol, RowndPluginConfig, RowndTelemetryClient, RowndTokenInfo
 
 
@@ -118,8 +128,12 @@ async def handle_validate_passwordless_confirmation_bypass(
 
 
 async def handle_app_config(
-    config: RowndPluginConfig, request: BaseRequest, response: BaseResponse
+    config: RowndPluginConfig, request: BaseRequest, response: BaseResponse, user_context: UserContext,
 ) -> BaseResponse:
+    response.set_header("Cache-Control", "no-store")
+    config = await rownd_config.resolve_plugin_config_snapshot(
+        config, utils.resolve_tenant_id(request), request, user_context,
+    )
     app_variant_id = utils.get_requested_app_variant_id_from_request(request)
     app_config = rownd_config.build_app_config(config, app_variant_id)
     if app_config is None:
@@ -130,7 +144,59 @@ async def handle_app_config(
             {"status": "ERROR", "reason": "UNKNOWN_APP_VARIANT", "message": message},
             400,
         )
-    return utils.json_response(response, {"status": "OK", **app_config})
+    result = {"status": "OK", **app_config}
+    if connected_sign_in_methods_are_available(config):
+        result["plugin_capabilities"] = {"connected_sign_in_methods": {"version": 1}}
+    return utils.json_response(response, result)
+
+
+async def handle_connected_sign_in_methods(
+    config: RowndPluginConfig, request: BaseRequest, response: BaseResponse,
+    session: Optional[SessionContainer], user_context: UserContext, *, disconnect: bool = False,
+) -> BaseResponse:
+    response.set_header("Cache-Control", "no-store")
+    try:
+        if session is None:
+            raise RowndPluginError("Connected sign-in methods require a session")
+        tenant_id = session.get_tenant_id(user_context)
+        requested_tenant = request.get_query_param("tenantId")
+        if requested_tenant is not None and requested_tenant != tenant_id:
+            raise RowndSignInMethodError(
+                "SIGN_IN_METHOD_ACCOUNT_CHANGED", 409, "The requested tenant does not match your session.",
+            )
+        config = await rownd_config.resolve_plugin_config_snapshot(config, tenant_id, request, user_context)
+        assert_connected_sign_in_methods_enabled(config)
+        app_variant_id = utils.get_requested_app_variant_id_from_request(request)
+        rownd_config.assert_app_variant_is_configured(config, app_variant_id)
+        with rownd_config.bind_request_config(config):
+            if disconnect:
+                result = await disconnect_connected_sign_in_method(
+                    session, config, app_variant_id, user_context, await utils.get_json_body(request),
+                )
+            else:
+                result = await list_connected_sign_in_methods(session, config, app_variant_id, user_context)
+    except Exception as error:
+        status = 409
+        reauthentication = None
+        if isinstance(error, DisconnectedSignInMethodError):
+            code, message = error.code, str(error)
+        elif isinstance(error, RowndEmailChangeError):
+            code, message = "SIGN_IN_METHOD_EMAIL_CHANGE_PENDING", str(error)
+        elif isinstance(error, RowndSignInMethodError):
+            code, status, message = error.error_code, error.http_status, str(error)
+            reauthentication = error.reauthentication
+        else:
+            code = "SIGN_IN_METHOD_OPERATION_INCOMPLETE"
+            message = "The operation did not complete. Reload your sign-in methods and retry after signing in with email."
+        log_policy_event(
+            "rownd_sign_in_methods_request_failed", code, "disconnect" if disconnect else "list",
+            session.get_user_id(user_context) if session else None,
+        )
+        result = {"status": "ERROR", "code": status, "error_code": code, "message": message}
+        if reauthentication:
+            result["reauthentication"] = reauthentication
+        return utils.json_response(response, result, status)
+    return utils.json_response(response, result)
 
 
 async def handle_guest_login(

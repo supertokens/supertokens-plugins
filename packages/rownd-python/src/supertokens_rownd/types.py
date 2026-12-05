@@ -76,6 +76,7 @@ class RowndPluginKwargs(TypedDict, total=False):
     cross_device_confirmation_bypass: "RowndCrossDeviceConfirmationBypassConfig"
     rownd_client: Optional[RowndClientProtocol]
     email_change: "RowndEmailChangeConfig"
+    connected_sign_in_methods: "RowndConnectedSignInMethodsConfig"
     resolve_config: Optional[Callable[[Dict[str, Any]], Awaitable[JsonDict]]]
 
 
@@ -86,6 +87,10 @@ class RowndCrossDeviceConfirmationBypassConfig(TypedDict):
 class RowndEmailChangeConfig(TypedDict, total=False):
     max_session_age_seconds: Optional[float]
     retirement_mode: Literal["observe", "guard", "enforce"]
+
+
+class RowndConnectedSignInMethodsConfig(TypedDict):
+    enabled: bool
 
 
 class RowndEmailChangeRequestContext(TypedDict):
@@ -187,3 +192,6 @@ class RowndPluginConfig:
     rownd_app_id: Optional[str] = None
     resolve_config: Optional[Callable[[Dict[str, Any]], Awaitable[JsonDict]]] = None
     metadata_mode: Literal["compatibility", "canonical", "dual-write"] = "compatibility"
+    connected_sign_in_methods: RowndConnectedSignInMethodsConfig = field(
+        default_factory=lambda: {"enabled": False}
+    )
