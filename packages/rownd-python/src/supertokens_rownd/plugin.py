@@ -84,7 +84,7 @@ from supertokens_python.recipe.thirdparty.interfaces import (
 from supertokens_python.recipe.thirdparty.provider import Provider, RedirectUriInfo
 from supertokens_python.recipe.thirdparty.types import RawUserInfoFromProvider, UserInfo
 from supertokens_python.types import RecipeUserId, User
-from supertokens_python.types.base import AccountInfoInput, UserContext
+from supertokens_python.types.base import UserContext
 from supertokens_python.types.recipe import BaseAPIInterface, BaseRecipeInterface
 from supertokens_python.types.response import GeneralErrorResponse
 from supertokens_python.utils import get_timestamp_ms
@@ -112,6 +112,7 @@ from .constants import (
     ROWND_JWT_CLAIMS,
     RESERVED_SESSION_CLAIMS,
 )
+from .canonical_republish import merge_donor_metadata_into_canonical_owner, republish_after_migration
 from .config import (
     assert_app_variant_is_configured,
     set_active_rownd_config,
@@ -158,6 +159,7 @@ from .rownd_compatibility import (
     has_only_guest_login_methods,
     has_verified_matching_email_login_method,
     is_guest_account_info,
+    list_email_account_link_candidates,
     normalize_rownd_oauth_scopes,
     resolve_session_claim_name,
 )
@@ -180,7 +182,7 @@ from .supertokens_repository import (
     resolve_pending_email_verification_token,
 )
 from .telemetry.create_telemetry_client import create_telemetry_client
-from .types import RowndClientProtocol, RowndPluginConfig, RowndPluginKwargs
+from .types import JsonDict, RowndClientProtocol, RowndPluginConfig, RowndPluginKwargs
 from .utils import (
     add_hub_bootstrap_params,
     add_pending_email_verification_marker,
@@ -699,8 +701,6 @@ def init(
         raise ValueError("disable_rownd_user_migration must be a boolean in plugin config")
     if config.metadata_mode not in ("compatibility", "canonical", "dual-write"):
         raise ValueError("metadata_mode must be compatibility, canonical, or dual-write")
-    if config.metadata_mode == "canonical" and not config.disable_rownd_user_migration:
-        raise ValueError("canonical metadata_mode requires disable_rownd_user_migration=True")
     if bool(config.rownd_app_key) != bool(config.rownd_app_secret):
         raise ValueError("rownd_app_key and rownd_app_secret must be configured together")
     if (not config.disable_rownd_user_migration and config.rownd_client is None
@@ -870,7 +870,9 @@ def init(
 
     accountlinking_override = RecipePluginOverride()
     accountlinking_override.config = _accountlinking_config_override(config)
-    accountlinking_override.functions = cast(Callable[[BaseRecipeInterface], BaseRecipeInterface], _accountlinking_function_override())
+    accountlinking_override.functions = cast(
+        Callable[[BaseRecipeInterface], BaseRecipeInterface], _accountlinking_function_override(config),
+    )
     accountlinking_override.recipe_init_required = True
 
     session_override = RecipePluginOverride()
@@ -1555,7 +1557,7 @@ def _passwordless_api_override(config: RowndPluginConfig):
                 except Exception:
                     api_options.request.set_session_as_none()
                     return GeneralErrorResponse("Unable to complete passwordless authentication.")
-            session_owner = issuance.inspections.get(session.get_user_id(context)) if session is not None else None
+            session_owner = (issuance.inspections or {}).get(session.get_user_id(context)) if session is not None else None
             if session is not None and session_owner is not None:
                 try:
                     gate, _ = await check_sign_in_method_authentication(
@@ -2354,9 +2356,9 @@ def _accountlinking_config_override(config: RowndPluginConfig):
             tenant_id: str,
             user_context: UserContext,
         ):
-            from supertokens_python.asyncio import get_user, list_users_by_account_info
+            from supertokens_python.asyncio import get_user
 
-            if config.metadata_mode == "canonical" or user_context.get("rowndDisableAutomaticAccountLinking") is True:
+            if user_context.get("rowndDisableAutomaticAccountLinking") is True:
                 return ShouldNotAutomaticallyLink()
             candidate = new_account_info.third_party
             if candidate is not None and real_provider(candidate.id) and (user is not None or session_ is not None):
@@ -2394,11 +2396,8 @@ def _accountlinking_config_override(config: RowndPluginConfig):
                 matching_users = (
                     [user]
                     if user is not None
-                    else await list_users_by_account_info(
-                        tenant_id,
-                        AccountInfoInput(email=new_account_info.email),
-                        True,
-                        user_context,
+                    else await list_email_account_link_candidates(
+                        new_account_info, tenant_id, user_context, canonical=config.metadata_mode == "canonical",
                     )
                 )
                 if any(
@@ -2421,7 +2420,7 @@ def _accountlinking_config_override(config: RowndPluginConfig):
     return override
 
 
-def _accountlinking_function_override():
+def _accountlinking_function_override(config: RowndPluginConfig):
     def override(original: AccountLinkingRecipeInterface) -> AccountLinkingRecipeInterface:
         original_link = original.link_accounts
         original_delete = original.delete_user
@@ -2446,16 +2445,36 @@ def _accountlinking_function_override():
         async def link_accounts(recipe_user_id: RecipeUserId, primary_user_id: str, user_context: UserContext):
             from supertokens_python.asyncio import get_user
 
+            id_ = recipe_user_id.get_as_string()
+
+            async def consolidate(result: LinkAccountsOkResult, donor_metadata: Optional[JsonDict]) -> None:
+                mode = config.metadata_mode
+                if mode == "compatibility" or result.accounts_already_linked or id_ == result.user.id:
+                    return
+                if donor_metadata is None:
+                    donor_metadata = await supertokens_repository.get_raw_user_metadata(id_, user_context)
+                if not donor_metadata:
+                    return
+                if mode == "canonical":
+                    await merge_donor_metadata_into_canonical_owner(result.user.id, donor_metadata, user_context)
+                else:
+                    await republish_after_migration(
+                        result.user.id, user_context, rownd_config.get_request_config(config),
+                    )
+
             try:
-                id_ = recipe_user_id.get_as_string()
+                donor_metadata = None
                 issuance = get_operation(user_context, PASSWORDLESS_LINK_CANDIDATE, PasswordlessIssuance)
                 if issuance is not None:
-                    for owner, presence in issuance.inspections.items():
+                    donor_metadata = {} if issuance.inspections is not None else None
+                    for owner, presence in (issuance.inspections or {}).items():
                         candidate = presence["user"]
-                        if owner != primary_user_id and candidate and any(
+                        if candidate and any(
                             method.recipe_user_id.get_as_string() == id_ for method in candidate.login_methods
-                        ) and (await read_policy_gate(owner, user_context, presence=presence)).policy:
-                            raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
+                        ):
+                            donor_metadata = presence["combined_metadata"]
+                            if owner != primary_user_id and (await read_policy_gate(owner, user_context, presence=presence)).policy:
+                                raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
                     session = issuance.linking_session
                     if session is not None and session.get_user_id(user_context) == primary_user_id:
                         user = await get_user(primary_user_id, user_context)
@@ -2469,15 +2488,21 @@ def _accountlinking_function_override():
                             )
                             if gate.policy and not await session_asyncio.get_session_information(session.get_handle(user_context), user_context):
                                 raise UnauthorisedError("Session was revoked", True)
-                    return await original_link(recipe_user_id, primary_user_id, user_context)
-                operation = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
-                if operation and operation.automatic_link == (primary_user_id, id_):
-                    await assert_standalone_link_candidate_has_no_policy(id_, user_context)
-                    return await original_link(recipe_user_id, primary_user_id, user_context)
-                confirm = await assert_sign_in_method_link_allowed(primary_user_id, recipe_user_id, user_context)
-                result = await original_link(recipe_user_id, primary_user_id, user_context)
-                if confirm and isinstance(result, LinkAccountsOkResult):
-                    await confirm(result.user)
+                    result = await original_link(recipe_user_id, primary_user_id, user_context)
+                else:
+                    operation = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
+                    if operation and operation.automatic_link == (primary_user_id, id_):
+                        donor_metadata = await assert_standalone_link_candidate_has_no_policy(id_, user_context)
+                        result = await original_link(recipe_user_id, primary_user_id, user_context)
+                    else:
+                        policy_check = await assert_sign_in_method_link_allowed(primary_user_id, recipe_user_id, user_context)
+                        result = await original_link(recipe_user_id, primary_user_id, user_context)
+                        if policy_check:
+                            donor_metadata = policy_check.donor_metadata
+                            if policy_check.confirm and isinstance(result, LinkAccountsOkResult):
+                                await policy_check.confirm(result.user)
+                if isinstance(result, LinkAccountsOkResult):
+                    await consolidate(result, donor_metadata)
                 return result
             except DisconnectedSignInMethodError as error:
                 log_policy_event("rownd_disconnect_auth_denied", error.code, "link_accounts", primary_user_id)

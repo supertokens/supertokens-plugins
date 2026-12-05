@@ -24,6 +24,7 @@ MigrationStage = Literal[
     "account_link",
     "tenant_associate",
     "metadata_finalize",
+    "canonical_republish",
     "session_create",
 ]
 
@@ -191,6 +192,7 @@ class RowndPluginConfig:
     )
     rownd_app_id: Optional[str] = None
     resolve_config: Optional[Callable[[Dict[str, Any]], Awaitable[JsonDict]]] = None
+    # Publish existing owners before enabling canonical. New migrations publish before session issuance.
     metadata_mode: Literal["compatibility", "canonical", "dual-write"] = "compatibility"
     connected_sign_in_methods: RowndConnectedSignInMethodsConfig = field(
         default_factory=lambda: {"enabled": False}

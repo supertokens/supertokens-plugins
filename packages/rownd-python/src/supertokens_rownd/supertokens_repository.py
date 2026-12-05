@@ -475,6 +475,7 @@ async def read_fresh_migration_snapshot(
             _mapping_lookup(mapping_result),
             metadata_state,
             metadata_source_user_id,
+            "original_rownd_user" in (metadata_inspection["sdk_metadata"] or {}) if metadata_inspection else False,
         )
 
     candidates = await asyncio.gather(
@@ -482,7 +483,7 @@ async def read_fresh_migration_snapshot(
     )
     candidate_owner_entries = [
         (identity, user, method)
-        for _, user, _, _, _ in candidates
+        for _, user, _, _, _, _ in candidates
         if user is not None
         for identity in source.expected_identities
         for method in user.login_methods
@@ -490,7 +491,7 @@ async def read_fresh_migration_snapshot(
     ]
     candidate_reservation_entries = [
         (identity, user, method)
-        for _, user, _, _, _ in candidates
+        for _, user, _, _, _, _ in candidates
         if user is not None
         for identity in source.expected_identities
         for method in user.login_methods
@@ -516,17 +517,17 @@ async def read_fresh_migration_snapshot(
         reservations_by_method[key] = owner
     owners = tuple(owners_by_method.values())
     reservations = tuple(reservations_by_method.values())
-    internal_lookups = {user_id: mapping for user_id, _, mapping, _, _ in candidates}
+    internal_lookups = {user_id: mapping for user_id, _, mapping, _, _, _ in candidates}
     users = {
         user_id: MigrationUserState(user is not None, user.is_primary_user if user else False)
-        for user_id, user, _, _, _ in candidates
+        for user_id, user, _, _, _, _ in candidates
     }
     metadata: Dict[str, MigrationMetadataState] = {
-        user_id: state for user_id, _, _, state, _ in candidates
+        user_id: state for user_id, _, _, state, _, _ in candidates
     }
     metadata_source_user_ids = {
         user_id: metadata_source_user_id
-        for user_id, _, _, _, metadata_source_user_id in candidates
+        for user_id, _, _, _, metadata_source_user_id, _ in candidates
     }
     raw_metadata = metadata.get(raw_user.id) if raw_user else None
     raw_same_graph = bool(
@@ -556,9 +557,10 @@ async def read_fresh_migration_snapshot(
             Optional[MappingLookup],
             MigrationMetadataState,
             str,
+            bool,
         ],
     ) -> Tuple[str, CanonicalEmailPointerState]:
-        user_id, user, _, metadata_state, _ = candidate
+        user_id, user, _, metadata_state, _, _ = candidate
         recipe_user_id = (
             metadata_state.value.canonical_email_recipe_user_id
             if metadata_state.valid and metadata_state.value
@@ -638,6 +640,7 @@ async def read_fresh_migration_snapshot(
         immutable_mapping(metadata),
         immutable_mapping(metadata_source_user_ids),
         immutable_mapping(dict(pointer_entries)),
+        frozenset(user_id for user_id, _, _, _, _, published in candidates if published),
     )
 
 
@@ -727,6 +730,8 @@ async def migrate_rownd_user_and_create_session(
     user_context: UserContext,
     migration_state: JsonDict,
     read_fresh_source: Callable[[], Awaitable[Optional[FreshMigrationSource]]],
+    *,
+    before_session_create: Optional[Callable[[bool], Awaitable[None]]] = None,
 ) -> str:
     assert_source_authority(source)
     if source.snapshot.rownd_user_id != rownd_user_id:
@@ -738,6 +743,19 @@ async def migrate_rownd_user_and_create_session(
     capability_error: Optional[MigrationError] = None
 
     recovered_after_error = False
+    # COMPLETE covers identity topology, not ledger settlement or tenant association.
+    repairs_attempted = False
+
+    async def repair_lifecycle(target: PinnedMigrationTarget) -> None:
+        nonlocal repairs_attempted
+        try:
+            changed = await repair_provider_lifecycle(source, target, user_context, read_fresh_source)
+        except MigrationError:
+            # Repair may have committed a write before the failure.
+            repairs_attempted = True
+            raise
+        if changed:
+            repairs_attempted = True
 
     def transition_source_epoch(next_source: FreshMigrationSource) -> bool:
         nonlocal source, pinned_target, completed_target, last_error, capability_error
@@ -806,7 +824,7 @@ async def migrate_rownd_user_and_create_session(
         if disposition.target is not None and disposition.status is not MigrationDispositionStatus.BLOCKED:
             if disposition.target.source.value in {"mapping", "raw_id"}:
                 try:
-                    await repair_provider_lifecycle(source, disposition.target, user_context, read_fresh_source)
+                    await repair_lifecycle(disposition.target)
                 except MigrationError as error:
                     if not error.retryable:
                         raise
@@ -841,6 +859,7 @@ async def migrate_rownd_user_and_create_session(
             else:
                 migration_state["path"] = "identity_reconcile"
         try:
+            repairs_attempted = True
             changed_source = await apply_migration_repairs(
                 disposition,
                 source,
@@ -888,7 +907,7 @@ async def migrate_rownd_user_and_create_session(
             raise MigrationError(reason, "state_inspect", error) from error
         if final_disposition.status is MigrationDispositionStatus.COMPLETE:
             if final_disposition.target is not None:
-                await repair_provider_lifecycle(source, final_disposition.target, user_context, read_fresh_source)
+                await repair_lifecycle(final_disposition.target)
             migration_state.pop("unresolved_mutation", None)
             migration_state["path"] = "postcondition_recovery"
             completed_target = final_disposition.target
@@ -940,7 +959,7 @@ async def migrate_rownd_user_and_create_session(
         completed_target = final_disposition.target
         if completed_target is None:
             raise MigrationError(MigrationErrorReason.MIGRATION_INCOMPLETE, "state_inspect")
-        await repair_provider_lifecycle(source, completed_target, user_context, read_fresh_source)
+        await repair_lifecycle(completed_target)
         if "path" not in migration_state:
             migration_state["path"] = "already_complete"
         if tenant_id != PUBLIC_TENANT_ID:
@@ -958,10 +977,11 @@ async def migrate_rownd_user_and_create_session(
                     raise MigrationError(
                         MigrationErrorReason.MAPPING_CONFLICT, "tenant_associate"
                     )
-                await associate_user_login_methods_to_tenant(
+                if await associate_user_login_methods_to_tenant(
                     target_user, tenant_id, user_context, source.snapshot
-                )
-                await repair_provider_lifecycle(source, completed_target, user_context, read_fresh_source)
+                ):
+                    repairs_attempted = True
+                await repair_lifecycle(completed_target)
             except (DisconnectedSignInMethodError, MigrationError):
                 raise
             except Exception as error:
@@ -979,6 +999,10 @@ async def migrate_rownd_user_and_create_session(
             ) if not source.snapshot.expected_identities else None,
         )
         supertokens_user_id = completed_target.user_id
+        if before_session_create is not None:
+            await before_session_create(
+                not repairs_attempted and supertokens_user_id in final_snapshot.canonical_presentation_published,
+            )
         await record_rownd_app_variant_for_user(
             config, supertokens_user_id, app_variant_id, user_context, tenant_id=tenant_id,
         )
@@ -1069,7 +1093,8 @@ def _is_recognizable_core_outage(error: Optional[BaseException]) -> bool:
 async def associate_user_login_methods_to_tenant(
     user: User, tenant_id: str, user_context: UserContext,
     source: Optional[RowndIdentitySnapshot] = None,
-) -> None:
+) -> bool:
+    associated = False
     for login_method in user.login_methods:
         if source is not None and not (
             any(_migration_method_matches_identity(login_method, identity) for identity in source.expected_identities)
@@ -1086,6 +1111,8 @@ async def associate_user_login_methods_to_tenant(
                 "Failed to associate migrated user with tenant: %s"
                 % getattr(association, "status", "ERROR")
             )
+        associated = True
+    return associated
 
 
 async def revoke_all_user_sessions(session: SessionContainer, user_context: UserContext) -> None:
@@ -5178,7 +5205,9 @@ async def authorize_passwordless_email(
         if issuance:
             for candidate in owners_by_id.values():
                 if _has_passwordless_email(candidate, tenant_id, normalized_email):
-                    issuance.inspections[candidate.id] = await inspect_linked_user_metadata(candidate.id, user_context, candidate)
+                    issuance.remember_inspection(
+                        candidate.id, await inspect_linked_user_metadata(candidate.id, user_context, candidate),
+                    )
         return EmailCredentialAuthorization(
             EmailCredentialState.AMBIGUOUS, EmailCredentialReason.MULTIPLE_OWNERS
         )
@@ -5199,7 +5228,7 @@ async def authorize_passwordless_email(
                 owner = refreshed_owner
     inspection = await inspect_linked_user_metadata(owner.id, user_context, owner)
     if issuance and _has_passwordless_email(owner, tenant_id, normalized_email):
-        issuance.inspections[owner.id] = inspection
+        issuance.remember_inspection(owner.id, inspection)
     inspected_user = cast(Optional[User], inspection["user"])
     primary_user_id = cast(str, inspection["primary_user_id"])
     expected_primary_user_id = expected_owner_user_id

@@ -241,6 +241,13 @@ class CompletedMigration:
     recipe_user_id: RecipeUserId
     ordinary: _OrdinarySnapshot
 
+    def has_published_presentation(self) -> bool:
+        sdk_id = self.ordinary.user().id
+        return any(
+            "original_rownd_user" in json.loads(record)
+            for identifier, record in self.ordinary.records if identifier == sdk_id
+        )
+
 
 async def read_completed_migration(
     config: RowndPluginConfig, source: FreshMigrationSource, context: UserContext,

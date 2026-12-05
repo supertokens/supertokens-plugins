@@ -137,7 +137,7 @@ async def confirm_introduction(metadata: JsonDict, method, context: UserContext)
 async def _repair_provider_lifecycle(
     source: FreshMigrationSource, target: PinnedMigrationTarget, context: UserContext,
     read_fresh_source: Callable[[], Awaitable[Optional[FreshMigrationSource]]],
-) -> None:
+) -> bool:
     from . import supertokens_repository as repo
     from .migration_authority import assert_source_authority
 
@@ -153,6 +153,13 @@ async def _repair_provider_lifecycle(
         identity.provider_id: identity for identity in source.snapshot.expected_identities
         if identity.provider_id in {"google", "apple"}
     }
+    repaired = False
+
+    async def write_checkpoint(tenant_id: str, key: str, value: Optional[JsonDict]) -> None:
+        nonlocal repaired
+        repaired = True
+        await _write(target_id, tenant_id, key, value, context)
+
     if isinstance(original, dict) and original_data.get("user_id") == rownd_id:
         for method in user.login_methods:
             provider, subject = repo.rownd_compatibility.get_third_party_info(method)
@@ -169,14 +176,14 @@ async def _repair_provider_lifecycle(
                 "internal_recipe": await repo.resolve_supertokens_user_id(recipe, context),
                 "joined": method.time_joined, "kind": "retirement", "state": "prepared"}
             key = str(uuid.uuid4())
-            await _write(target_id, tenant, key, entry, context)
+            await write_checkpoint(tenant, key, entry)
             entries[key] = entry
             for other_tenant in method.tenant_ids:
                 if other_tenant == tenant:
                     continue
                 history = await _entries(target_id, rownd_id, other_tenant, context)
                 if not any(value.get("recipe") == recipe and value.get("kind") == "retirement" for value in history.values()):
-                    await _write(target_id, other_tenant, str(uuid.uuid4()), {**entry, "tenant": other_tenant}, context)
+                    await write_checkpoint(other_tenant, str(uuid.uuid4()), {**entry, "tenant": other_tenant})
 
     for key, entry in entries.items():
         provider, subject = entry["provider"], entry["subject"]
@@ -214,7 +221,7 @@ async def _repair_provider_lifecycle(
                          "joined": method.time_joined, "tenants": sorted(method.tenant_ids),
                          "email": method.email, "phone": method.phone_number,
                          "internal_recipe": await repo.resolve_supertokens_user_id(recipe, context)}
-                await _write(target_id, tenant, key, entry, context)
+                await write_checkpoint(tenant, key, entry)
             if entry.get("recipe") != recipe or entry.get("joined") != method.time_joined or (
                 entry.get("internal_recipe") != await repo.resolve_supertokens_user_id(recipe, context)
             ) or entry.get("email") != method.email or entry.get("phone") != method.phone_number:
@@ -245,11 +252,11 @@ async def _repair_provider_lifecycle(
                         raise _invalid()
                     if published and isinstance(receipt, dict) and receipt.get("checkpoint") == key:
                         await repo.usermetadata_asyncio.update_user_metadata(recipe, {"rownd_migration_provider_introduction": None}, context)
-                    await _write(target_id, tenant, key, None if published else {**entry, "state": "complete"}, context)
+                    await write_checkpoint(tenant, key, None if published else {**entry, "state": "complete"})
                 continue
             if owner.is_primary_user and owner.id != user.id:
                 raise MigrationError(MigrationErrorReason.PRIMARY_ACCOUNT_MERGE_REQUIRED, "account_link")
-            await _write(target_id, tenant, key, {**entry, "state": "removing", "recipe": recipe}, context)
+            await write_checkpoint(tenant, key, {**entry, "state": "removing", "recipe": recipe})
             preserve_anchor = owner.id == user.id and (
                 len(owner.login_methods) == 1 or entry.get("internal_recipe") == target_id
             )
@@ -268,7 +275,7 @@ async def _repair_provider_lifecycle(
                           or (not entry.get("created") and not entry.get("membership") and not preserve_anchor and after.id == user.id)):
                 raise _invalid()
             # Quarantine retains the anchor and receipt for recovery in other tenants.
-            await _write(target_id, tenant, key, None, context)
+            await write_checkpoint(tenant, key, None)
             continue
 
         if await repo.resolve_supertokens_user_id(entry["recipe"], context) != entry.get("internal_recipe"):
@@ -286,13 +293,13 @@ async def _repair_provider_lifecycle(
                 if fresh is None or fresh.snapshot != source.snapshot:
                     raise _invalid()
                 await assert_source_binding(target_id, rownd_id, context)
-                await _write(target_id, tenant, key, {**entry, "state": "removing"}, context)
+                await write_checkpoint(tenant, key, {**entry, "state": "removing"})
                 await repo.delete_user(entry["recipe"], remove_all_linked_accounts=False, user_context=context)
                 deleted = True
             if entry["state"] == "removing" or deleted:
                 await repo.session_asyncio.revoke_all_sessions_for_user(target_id, True, tenant, context)
                 await assert_source_binding(target_id, rownd_id, context)
-                await _write(target_id, tenant, key, {**entry, "state": "complete"}, context)
+                await write_checkpoint(tenant, key, {**entry, "state": "complete"})
             continue
         if replacement is None or replacement.provider_user_id == subject:
             continue
@@ -311,7 +318,7 @@ async def _repair_provider_lifecycle(
         ):
             raise _invalid()
         # Debt is durable before removal, including when Core commits then loses its response.
-        await _write(target_id, tenant, key, {**entry, "state": "removing"}, context)
+        await write_checkpoint(tenant, key, {**entry, "state": "removing"})
         result = await repo.multitenancy_asyncio.disassociate_user_from_tenant(tenant, RecipeUserId(entry["recipe"]), context)
         if getattr(result, "status", None) != "OK":
             raise _invalid()
@@ -330,18 +337,20 @@ async def _repair_provider_lifecycle(
         after = await assert_source_binding(target_id, rownd_id, context)
         if not any(repo._migration_method_matches_identity(method, replacement) and tenant in method.tenant_ids for method in after.login_methods):
             raise _invalid()
-        await _write(target_id, tenant, key, {**entry, "state": "complete"}, context)
+        await write_checkpoint(tenant, key, {**entry, "state": "complete"})
+    return repaired
 
 
 async def repair_provider_lifecycle(
     source: FreshMigrationSource, target: PinnedMigrationTarget, context: UserContext,
     read_fresh_source: Callable[[], Awaitable[Optional[FreshMigrationSource]]],
-) -> None:
+) -> bool:
     from . import supertokens_repository as repo
     try:
         from .migration_email import repair_current_email
-        await repair_current_email(source, target, context, read_fresh_source)
-        await _repair_provider_lifecycle(source, target, context, read_fresh_source)
+        email_changed = await repair_current_email(source, target, context, read_fresh_source)
+        provider_changed = await _repair_provider_lifecycle(source, target, context, read_fresh_source)
+        return email_changed or provider_changed
     except MigrationError:
         raise
     except Exception as error:

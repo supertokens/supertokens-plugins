@@ -781,7 +781,7 @@ async def _republish_reconciled_owner(
 ) -> None:
     owner = result.get("rownd_user_id")
     if (
-        operation.config.metadata_mode == "dual-write" and not dry_run and isinstance(owner, str)
+        operation.config.metadata_mode in ("dual-write", "canonical") and not dry_run and isinstance(owner, str)
         and (result.get("changed") is not False or result.get("partialProgress") is True)
     ):
         await republish_after_migration(owner, operation.context, operation.config)

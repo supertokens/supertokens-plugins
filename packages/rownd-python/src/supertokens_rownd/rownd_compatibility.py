@@ -5,8 +5,10 @@ from hashlib import sha256
 from types import SimpleNamespace
 from typing import AbstractSet, Any, Dict, List, Literal, Optional, Tuple, Union, cast
 
+from supertokens_python.asyncio import list_users_by_account_info
 from supertokens_python.recipe.accountlinking.types import AccountInfoWithRecipeId
 from supertokens_python.types import LoginMethod, User
+from supertokens_python.types.base import AccountInfoInput, UserContext
 from typing_extensions import TypedDict
 
 from .config import as_json_dict, get_metadata_mode
@@ -983,3 +985,28 @@ def has_verified_matching_email_login_method(
             ):
                 return True
     return False
+
+
+async def list_email_account_link_candidates(
+    account_info: AccountInfoWithRecipeId, tenant_id: str, user_context: UserContext, *, canonical: bool,
+) -> List[User]:
+    third_party = account_info.third_party if canonical else None
+    users = await list_users_by_account_info(
+        tenant_id,
+        AccountInfoInput(
+            email=account_info.email,
+            third_party=third_party,
+        ),
+        True,
+        user_context,
+    )
+    if third_party is None or account_info.email is None:
+        return users
+    # Match the SDK union query to reuse its request cache, then keep the email-only candidates.
+    email = account_info.email.strip().lower()
+    return [
+        user for user in users if any(
+            tenant_id in method.tenant_ids and method.email and method.email.strip().lower() == email
+            for method in user.login_methods
+        )
+    ]

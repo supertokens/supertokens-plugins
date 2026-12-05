@@ -227,6 +227,27 @@ async def test_mapping_rejects_inconsistent_reverse_before_session(monkeypatch):
     create.assert_not_awaited()
 
 
+async def test_mapped_session_does_not_issue_when_required_publication_fails(monkeypatch):
+    from supertokens_rownd import supertokens_repository as repo
+
+    publish = AsyncMock(side_effect=RuntimeError("Could not publish owner"))
+    claims = AsyncMock()
+    create = AsyncMock()
+    monkeypatch.setattr(mapped_session, "_owner", AsyncMock(return_value=("native", "rownd", "recipe", True)))
+    monkeypatch.setattr(repo, "build_rownd_session_claims", claims)
+    monkeypatch.setattr(mapped_session.session_asyncio, "create_new_session", create)
+    with pytest.raises(MigrationError) as error:
+        await mapped_session.create_mapped_session(
+            RowndPluginConfig(metadata_mode="canonical"), "rownd", "public", None,
+            object(), object(), {},  # type: ignore[arg-type]
+            before_session_create=publish,
+        )
+    assert isinstance(error.value.__cause__, RuntimeError)
+    publish.assert_awaited_once_with()
+    claims.assert_not_awaited()
+    create.assert_not_awaited()
+
+
 @pytest.mark.parametrize("target_complete,source_complete", [
     (None, None), (False, False), (True, False), (False, True), (True, True),
 ])

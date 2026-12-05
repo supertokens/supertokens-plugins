@@ -7,12 +7,15 @@ from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
+from supertokens_python.recipe.thirdparty.types import ThirdPartyInfo
 from supertokens_python.types import RecipeUserId
 
 from supertokens_rownd import init
 from supertokens_rownd import rownd_compatibility as compatibility
 from supertokens_rownd import supertokens_repository as repo
 from supertokens_rownd.canonical_republish import (
+    CanonicalRepublishRefusal,
+    merge_donor_metadata_into_canonical_owner,
     project_presentation,
     republish_after_migration,
     republish_canonical_presentation,
@@ -96,17 +99,13 @@ def core(monkeypatch):
     return SimpleNamespace(store=store, reads=reads, writes=writes, user=user, mapping=mapping, fail=fail)
 
 
-def test_canonical_mode_requires_migration_disabled():
-    with pytest.raises(ValueError, match="requires disable_rownd_user_migration=True"):
-        init(metadata_mode="canonical")
-
-
-def test_dual_write_allows_migration(monkeypatch):
+@pytest.mark.parametrize("mode", ["canonical", "dual-write"])
+def test_metadata_mode_allows_migration(monkeypatch, mode):
     import supertokens_rownd.config as config_module
 
     monkeypatch.setattr(config_module, "_active_config", None)
-    init(metadata_mode="dual-write", rownd_app_id="app")
-    assert get_metadata_mode() == "dual-write"
+    init(metadata_mode=mode, rownd_app_id="app")
+    assert get_metadata_mode() == mode
 
 
 def original_profile(user_id=SDK, first_name="Original first"):
@@ -355,22 +354,158 @@ async def test_metadata_mode_is_startup_only(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["canonical", "dual-write", "compatibility"])
-async def test_automatic_linking_only_disabled_in_canonical(mode):
-    original = AsyncMock(return_value=object())
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_automatic_linking_defers_to_app_unless_explicitly_disabled(mode, disabled):
+    from supertokens_python.recipe.accountlinking.types import ShouldNotAutomaticallyLink
+
+    app_decision = object()
+    original = AsyncMock(return_value=app_decision)
     config = cast(Any, SimpleNamespace(should_do_automatic_account_linking=original))
     override = _accountlinking_config_override(settings(mode))(config)
     account_info = cast(Any, SimpleNamespace(email=None, third_party=None))
     should_link = override.should_do_automatic_account_linking
     assert should_link is not None
-    result = await should_link(account_info, None, None, "public", {})
-    assert result is not None
-    if mode == "canonical":
-        from supertokens_python.recipe.accountlinking.types import ShouldNotAutomaticallyLink
-
+    context = {"rowndDisableAutomaticAccountLinking": True} if disabled else {}
+    result = await should_link(account_info, None, None, "public", context)
+    if disabled:
         assert isinstance(result, ShouldNotAutomaticallyLink)
-        original.assert_not_called()
+        original.assert_not_awaited()
     else:
-        original.assert_awaited_once()
+        assert result is app_decision
+        original.assert_awaited_once_with(account_info, None, None, "public", context)
+
+
+@pytest.mark.parametrize("canonical", [False, True])
+async def test_canonical_reuses_thirdparty_union_query_without_including_non_email_matches(monkeypatch, canonical):
+    email = "owner@example.org"
+    info = cast(Any, SimpleNamespace(
+        email=email, third_party=ThirdPartyInfo("google", "subject"),
+    ))
+    match = SimpleNamespace(login_methods=[SimpleNamespace(email="OWNER@example.org", tenant_ids=["public"])])
+    different_email = SimpleNamespace(login_methods=[SimpleNamespace(email="other@example.org", tenant_ids=["public"])])
+    wrong_tenant = SimpleNamespace(login_methods=[SimpleNamespace(email=email, tenant_ids=["private"])])
+    lookup = AsyncMock(return_value=[match, different_email, wrong_tenant] if canonical else [match])
+    monkeypatch.setattr(compatibility, "list_users_by_account_info", lookup)
+    context = {"cache": {}}
+    assert await compatibility.list_email_account_link_candidates(
+        info, "public", context, canonical=canonical,
+    ) == [match]
+    assert lookup.await_args is not None
+    tenant, selector, union, passed_context = lookup.await_args.args
+    assert tenant == "public" and union is True and passed_context is context
+    assert selector.email == email
+    assert selector.third_party is (info.third_party if canonical else None)
+    assert selector.phone_number is None
+
+
+async def test_canonical_republish_preserves_authority_and_unions_variants(core):
+    core.store[INTERNAL] = {
+        "original_rownd_user": original_profile(),
+        "first_name": "Live", MARKER + "first_name": True, VARIANTS: {"public": ["blue"]},
+        "rownd_email_recipe_user_id": INTERNAL,
+    }
+    core.store[SDK] = {VARIANTS: {"public": ["green", "blue"], "private": []}}
+    result = await republish_after_migration(SDK, {}, settings("canonical"))
+    assert result is not None and result["status"] == "PUBLISHED"
+    assert core.store[SDK]["first_name"] == "Live"
+    assert core.store[SDK][MARKER + "first_name"] is True
+    assert core.store[SDK][VARIANTS] == {"public": ["blue", "green"], "private": []}
+
+
+class CanonicalAuthorityOnMappedRecord(AssertionError):
+    pass
+
+
+@pytest.mark.xfail(
+    strict=True, raises=CanonicalAuthorityOnMappedRecord,
+    reason="Python and Node republish do not preserve SDK-only authority on mapped owners",
+)
+async def test_canonical_republish_preserves_mapped_sdk_authoritative_edit(core):
+    core.store[INTERNAL] = {
+        "original_rownd_user": original_profile(),
+        "first_name": "Legacy", "rownd_email_recipe_user_id": INTERNAL,
+    }
+    core.store[SDK] = {"first_name": "Canonical edit", MARKER + "first_name": True}
+    result = await republish_canonical_presentation(SDK, {}, settings("canonical"))
+    if result == {"status": "SKIPPED", "reason": "conflicting-authority"}:
+        raise CanonicalAuthorityOnMappedRecord(result)
+    assert result["status"] == "PUBLISHED", result
+    assert core.store[SDK]["first_name"] == "Canonical edit"
+    assert core.store[SDK][MARKER + "first_name"] is True
+
+
+@pytest.mark.parametrize(("key", "value", "reason"), [
+    (VARIANTS, {"public": "blue"}, "reserved-metadata-collision"),
+    (VARIANTS, {"public": [""]}, "reserved-metadata-collision"),
+    (MARKER + "email", True, "invalid-authority"),
+    (MARKER + "first_name", False, "invalid-authority"),
+    (MARKER, True, "invalid-authority"),
+    ("rownd_migration_complete", False, "migration-incomplete"),
+])
+async def test_canonical_republish_fails_closed_on_unsafe_owner(core, key, value, reason, caplog):
+    core.store[INTERNAL] = {"original_rownd_user": original_profile(), key: value}
+    with pytest.raises(CanonicalRepublishRefusal, match=reason):
+        await republish_after_migration(SDK, {}, settings("canonical"))
+    assert not core.writes
+    assert f"canonical_republish_skipped:{reason}" in caplog.text
+
+
+async def test_canonical_republish_rethrows_write_failure(core, monkeypatch, caplog):
+    core.store[INTERNAL] = {
+        "original_rownd_user": original_profile(), "rownd_email_recipe_user_id": INTERNAL,
+    }
+    # Fail the write only, after reading the destination successfully.
+    core.store[SDK] = {}
+    put = repo.usermetadata_asyncio.update_user_metadata
+
+    async def failing_put(selector, patch, context=None):
+        core.fail.add(selector)
+        return await put(selector, patch, context)
+
+    monkeypatch.setattr(repo.usermetadata_asyncio, "update_user_metadata", failing_put)
+    with pytest.raises(RuntimeError, match="Core write failed"):
+        await republish_after_migration(SDK, {}, settings("canonical"))
+    assert "canonical_republish_failed (RuntimeError)" in caplog.text
+    assert "Core write failed" not in caplog.text
+
+
+async def test_canonical_donor_merge_only_adds_missing_presentation_fields(core):
+    core.store[SDK] = {
+        "first_name": "Primary", MARKER + "first_name": True, MARKER + "deleted": True,
+        VARIANTS: {"public": ["blue"]}, "custom": {"keep": True},
+    }
+    assert await merge_donor_metadata_into_canonical_owner(
+        SDK, {"rownd_pending_verification": []}, {},
+    ) == {"status": "UNCHANGED"}
+    assert core.reads == core.writes == []
+    assert await merge_donor_metadata_into_canonical_owner(SDK, {
+        "first_name": "Donor", "deleted": "Do not restore", "last_name": "DonorLast",
+        "custom": {"keep": False, "added": "from-donor"}, "missing_null": None,
+        MARKER + "last_name": True, VARIANTS: {"public": ["blue", "green"]},
+        "rownd_migration_complete": True,
+        "original_rownd_user": original_profile(LINKED),
+    }, {}) == {"status": "PUBLISHED", "keys": ["custom", "last_name", "original_rownd_user", VARIANTS]}
+    assert core.reads == [("metadata", SDK)]
+    assert core.store[SDK] == {
+        "first_name": "Primary", MARKER + "first_name": True, MARKER + "deleted": True,
+        "last_name": "DonorLast", VARIANTS: {"public": ["blue", "green"]},
+        "custom": {"keep": True, "added": "from-donor"},
+        "original_rownd_user": compatibility.canonical_original_rownd_user(original_profile(LINKED)),
+    }
+
+
+async def test_canonical_donor_original_must_not_fill_a_selected_owner_with_another_rownd_profile(core):
+    original = {"data": {"user_id": SDK, "first_name": "Primary"}}
+    core.store[SDK] = {"original_rownd_user": original}
+    assert await merge_donor_metadata_into_canonical_owner(
+        SDK, {"original_rownd_user": original_profile(LINKED)}, {},
+    ) == {"status": "UNCHANGED"}
+    assert not core.writes
+    assert await merge_donor_metadata_into_canonical_owner(
+        SDK, {"original_rownd_user": original_profile(SDK)}, {},
+    ) == {"status": "PUBLISHED", "keys": ["original_rownd_user"]}
+    assert core.store[SDK]["original_rownd_user"]["data"]["first_name"] == "Primary"
+    assert "meta" not in core.store[SDK]["original_rownd_user"]
 
 
 async def test_canonical_reads_literal_sdk_metadata_without_fallback(core):
@@ -534,12 +669,14 @@ async def test_canonical_pending_email_refreshes_without_undoing_delivery(core, 
         return SimpleNamespace(status="OK")
 
     monkeypatch.setattr(verification, "send_email_verification_email", deliver)
-    if read_fails:
-        with pytest.raises(RuntimeError, match="Core read failed"):
-            await repo.start_pending_email_verification(settings("canonical"), session, "new@example.org", {})
-    else:
-        profile = await repo.start_pending_email_verification(settings("canonical"), session, "new@example.org", {})
-        assert cast(JsonDict, profile["data"])["first_name"] == "Edited during delivery"
+    config = settings("canonical")
+    with bind_request_config(config):
+        if read_fails:
+            with pytest.raises(RuntimeError, match="Core read failed"):
+                await repo.start_pending_email_verification(config, session, "new@example.org", {})
+        else:
+            profile = await repo.start_pending_email_verification(config, session, "new@example.org", {})
+            assert cast(JsonDict, profile["data"])["first_name"] == "Edited during delivery"
     assert len(core.writes) == 1
     pending = cast(list[JsonDict], core.store[INTERNAL]["rownd_pending_verification"])
     assert pending[0]["value"] == "new@example.org"

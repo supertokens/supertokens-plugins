@@ -147,6 +147,7 @@ class MigrationSnapshot:
     metadata: Mapping[str, MigrationMetadataState]
     metadata_source_user_ids: Mapping[str, str]
     canonical_email_pointers: Mapping[str, CanonicalEmailPointerState]
+    canonical_presentation_published: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

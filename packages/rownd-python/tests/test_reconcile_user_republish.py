@@ -26,6 +26,8 @@ def republish(monkeypatch):
     "mode,dry_run,result,should_republish",
     [
         ("dual-write", False, {"changed": True, "rownd_user_id": OWNER}, True),
+        ("canonical", False, {"changed": True, "rownd_user_id": OWNER}, True),
+        ("canonical", True, {"changed": True, "rownd_user_id": OWNER}, False),
         ("dual-write", False, {"changed": None, "rownd_user_id": OWNER}, True),
         ("dual-write", False, {"changed": False, "partialProgress": True, "rownd_user_id": OWNER}, True),
         ("dual-write", False, {"changed": False, "rownd_user_id": OWNER}, False),
@@ -82,3 +84,12 @@ async def test_reconciliation_failure_before_writing_does_not_republish(monkeypa
     assert result["status"] == "BLOCKED"
     assert result["changed"] is False and result["partialProgress"] is False
     republish.assert_not_awaited()
+
+
+async def test_canonical_reconciliation_propagates_republish_failure(monkeypatch, republish):
+    config = RowndPluginConfig(metadata_mode="canonical", rownd_client=MockRowndClient())
+    monkeypatch.setattr(reconciliation, "get_active_rownd_config", lambda: config)
+    monkeypatch.setattr(reconciliation.Reconciliation, "run", AsyncMock(return_value={"rownd_user_id": OWNER}))
+    republish.side_effect = RuntimeError("Core write failed")
+    with pytest.raises(RuntimeError, match="Core write failed"):
+        await reconciliation.reconcile_user(rownd_user_id=OWNER)

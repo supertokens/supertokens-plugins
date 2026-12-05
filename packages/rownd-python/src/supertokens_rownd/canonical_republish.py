@@ -14,6 +14,7 @@ from . import rownd_compatibility as compatibility
 from . import supertokens_repository as repository
 from .admin_orphan import ORPHAN_KEY
 from .admin_planning import OWNER_PLAN_KEY, AdministrativePolicyError, read_owner_plan
+from .constants import ROWND_APP_VARIANTS_KEY, ROWND_PROFILE_AUTHORITY_PREFIX
 from .types import JsonDict, RowndPluginConfig
 from .utils import clear_supertokens_core_call_cache
 
@@ -22,9 +23,13 @@ _MAX_SAFE_INTEGER = 2 ** 53 - 1
 
 
 class CanonicalRepublishResult(TypedDict):
-    status: Literal["UNCHANGED", "PUBLISHED", "SKIPPED", "FAILED"]
+    status: Literal["UNCHANGED", "PUBLISHED", "FAILED"]
     keys: NotRequired[list[str]]
-    reason: NotRequired[str]
+
+
+class CanonicalRepublishSkipped(TypedDict):
+    status: Literal["SKIPPED"]
+    reason: str
 
 
 class CanonicalRepublishRefusal(Exception):
@@ -62,13 +67,50 @@ def _assert_safe_json(value: object) -> None:
     _refuse("unsupported-json")
 
 
-def _validate_record(metadata: JsonDict, primary_user_id: str) -> None:
+def _merge_app_variant_overlays(base: object, extra: object) -> Optional[JsonDict]:
+    if not isinstance(base, dict) and not isinstance(extra, dict):
+        return None
+    base = base if isinstance(base, dict) else {}
+    extra = extra if isinstance(extra, dict) else {}
+    return {
+        tenant: list(dict.fromkeys([
+            *compatibility.get_string_list(base.get(tenant)),
+            *compatibility.get_string_list(extra.get(tenant)),
+        ]))
+        for tenant in dict.fromkeys([*base, *extra])
+    }
+
+
+def _valid_authority_field(key: object, *, canonical: bool) -> bool:
+    return (
+        isinstance(key, str) and bool(key.strip())
+        and not key.startswith(("rownd_migration_", "rownd_pending_"))
+        and not compatibility.is_internal_metadata_field(key, canonical=canonical)
+        and not compatibility.is_canonical_reserved_metadata_key(key)
+        and not compatibility.is_identity_field(key)
+    )
+
+
+def _validate_record(metadata: JsonDict, primary_user_id: str, *, canonical: bool) -> None:
     try:
         _assert_safe_json(metadata)
     except RecursionError:
         _refuse("unsupported-json")
-    if any(map(compatibility.is_canonical_reserved_metadata_key, metadata)):
-        _refuse("reserved-metadata-collision")
+    for key, value in metadata.items():
+        if not compatibility.is_canonical_reserved_metadata_key(key):
+            continue
+        if not canonical:
+            _refuse("reserved-metadata-collision")
+        if key == ROWND_APP_VARIANTS_KEY:
+            if not isinstance(value, dict) or any(
+                not isinstance(entry, list) or any(not isinstance(item, str) or not item.strip() for item in entry)
+                for entry in value.values()
+            ):
+                _refuse("reserved-metadata-collision")
+        elif value is not True or not _valid_authority_field(
+            key[len(ROWND_PROFILE_AUTHORITY_PREFIX):], canonical=canonical,
+        ):
+            _refuse("invalid-authority")
     plan = metadata.get(OWNER_PLAN_KEY)
     if (
         isinstance(plan, dict) and "retiredAliases" in plan
@@ -79,9 +121,7 @@ def _validate_record(metadata: JsonDict, primary_user_id: str) -> None:
     if "rownd_profile_authoritative_fields" in metadata:
         fields = metadata["rownd_profile_authoritative_fields"]
         if not isinstance(fields, list) or any(
-            not isinstance(key, str) or not key or key.startswith(("rownd_migration_", "rownd_pending_"))
-            or compatibility.is_internal_metadata_field(key, canonical=True)
-            or compatibility.is_identity_field(key)
+            not _valid_authority_field(key, canonical=canonical)
             for key in fields
         ) or len(set(fields)) != len(fields):
             _refuse("invalid-authority")
@@ -129,7 +169,9 @@ def _validate_record(metadata: JsonDict, primary_user_id: str) -> None:
         _refuse("migration-incomplete")
 
 
-def _validate_owner(inspection: repository.LinkedMetadataInspection, destination: JsonDict) -> None:
+def _validate_owner(
+    inspection: repository.LinkedMetadataInspection, destination: JsonDict, *, canonical: bool,
+) -> None:
     user = inspection["user"]
     if user is None:
         _refuse("owner-not-found")
@@ -155,8 +197,8 @@ def _validate_owner(inspection: repository.LinkedMetadataInspection, destination
 
     combined = inspection["combined_metadata"]
     for _, metadata in records:
-        _validate_record(metadata, primary)
-    _validate_record(combined, primary)
+        _validate_record(metadata, primary, canonical=canonical)
+    _validate_record(combined, primary, canonical=canonical)
 
     def owns_email_method(pointer: object, tenant: Optional[str] = None) -> bool:
         return isinstance(pointer, str) and bool(pointer) and any(
@@ -184,9 +226,9 @@ def _validate_owner(inspection: repository.LinkedMetadataInspection, destination
     if any(not repository.json_values_equal(original, selected[0]) for original in selected[1:]):
         _refuse("ambiguous-original")
 
-    combined_authority = set(compatibility.get_authoritative_profile_fields(combined))
+    combined_authority = set(compatibility.get_authoritative_profile_fields(combined, canonical=canonical))
     for _, metadata in records:
-        for key in compatibility.get_authoritative_profile_fields(metadata):
+        for key in compatibility.get_authoritative_profile_fields(metadata, canonical=canonical):
             if (
                 key not in combined_authority or (key in metadata) != (key in combined)
                 or not repository.json_values_equal(metadata.get(key), combined.get(key))
@@ -200,13 +242,21 @@ def _validate_owner(inspection: repository.LinkedMetadataInspection, destination
 
 def plan_canonical_republish(
     inspection: repository.LinkedMetadataInspection, destination: JsonDict,
+    config: Optional[RowndPluginConfig] = None,
 ) -> JsonDict:
     from .disconnected_sign_in_identities import merge_sign_in_method_policy, sign_in_method_policy_fields
     from .errors import DisconnectedSignInMethodError
 
-    _validate_owner(inspection, destination)
+    canonical = config is not None and config.metadata_mode == "canonical"
+    _validate_owner(inspection, destination, canonical=canonical)
     user = cast(User, inspection["user"])
     presentation = compatibility.get_canonical_presentation_metadata(inspection["combined_metadata"])
+    if canonical:
+        merged_variants = _merge_app_variant_overlays(
+            inspection["primary_metadata"].get(ROWND_APP_VARIANTS_KEY), destination.get(ROWND_APP_VARIANTS_KEY),
+        )
+        if merged_variants is not None:
+            presentation[ROWND_APP_VARIANTS_KEY] = merged_variants
     existing = compatibility.get_canonical_presentation_metadata(destination)
     patch: JsonDict = {}
     for id_, raw in inspection["linked_metadata"]:
@@ -252,7 +302,7 @@ def plan_canonical_republish(
             patch["original_rownd_user"] = {**original, **desired}
 
     for key, value in list(patch.items()):
-        if compatibility.is_canonical_reserved_metadata_key(key):
+        if not canonical and compatibility.is_canonical_reserved_metadata_key(key):
             _refuse("reserved-metadata-collision")
         unchanged = key not in destination if value is None else repository.json_values_equal(destination.get(key), value)
         if unchanged:
@@ -287,9 +337,10 @@ def project_presentation(
 
 async def republish_canonical_presentation(
     user_id: str, user_context: UserContext, config: RowndPluginConfig,
-) -> CanonicalRepublishResult:
+) -> CanonicalRepublishResult | CanonicalRepublishSkipped:
     clear_supertokens_core_call_cache(user_context)
-    scoped = replace(config, metadata_mode="compatibility")
+    canonical = config.metadata_mode == "canonical"
+    scoped = config if canonical else replace(config, metadata_mode="compatibility")
     try:
         user = await repository.get_user(user_id, user_context)
         if user is None:
@@ -298,7 +349,7 @@ async def republish_canonical_presentation(
         destination = inspection["sdk_metadata"]
         if destination is None:
             destination = await repository.get_raw_user_metadata(user.id, user_context)
-        patch = plan_canonical_republish(inspection, destination)
+        patch = plan_canonical_republish(inspection, destination, config)
         expected = {key: value for key, value in destination.items() if key not in patch}
         expected.update({key: value for key, value in patch.items() if value is not None})
 
@@ -311,12 +362,21 @@ async def republish_canonical_presentation(
             [(key, expected if key == user.id else values) for key, values in inspection["linked_metadata"]],
             expected if mapping else None, config=scoped,
         )
-        _validate_owner(replay, expected)
-        current = project_presentation(user, inspection["combined_metadata"], config, "compatibility")
-        if not repository.json_values_equal(
-            project_presentation(user, replay["combined_metadata"], config, "compatibility"), current,
-        ):
-            _refuse("compatibility-drift")
+        _validate_owner(replay, expected, canonical=canonical)
+        combined = inspection["combined_metadata"]
+        if canonical:
+            variants = _merge_app_variant_overlays(
+                inspection["primary_metadata"].get(ROWND_APP_VARIANTS_KEY), destination.get(ROWND_APP_VARIANTS_KEY),
+            )
+            if variants is not None:
+                combined = {**combined, ROWND_APP_VARIANTS_KEY: variants}
+            current = project_presentation(user, combined, config, "canonical")
+        else:
+            current = project_presentation(user, combined, config, "compatibility")
+            if not repository.json_values_equal(
+                project_presentation(user, replay["combined_metadata"], config, "compatibility"), current,
+            ):
+                _refuse("compatibility-drift")
         if not repository.json_values_equal(project_presentation(user, expected, config, "canonical"), current):
             _refuse("projection-mismatch")
         if not patch:
@@ -327,9 +387,60 @@ async def republish_canonical_presentation(
         return {"status": "SKIPPED", "reason": error.reason}
 
 
+async def merge_donor_metadata_into_canonical_owner(
+    primary_user_id: str, donor_metadata: JsonDict, user_context: UserContext,
+) -> CanonicalRepublishResult:
+    entries = {
+        key: value for key, value in donor_metadata.items()
+        if (
+            isinstance(value, dict) if key in {ROWND_APP_VARIANTS_KEY, "original_rownd_user"} else
+            not compatibility.is_internal_metadata_field(key, canonical=True)
+        )
+    }
+    if not entries:
+        return {"status": "UNCHANGED"}
+    primary = await repository.get_raw_user_metadata(primary_user_id, user_context)
+    authority = set(compatibility.get_authoritative_profile_fields(primary, canonical=True))
+    patch: JsonDict = {}
+    for key, value in entries.items():
+        current = primary.get(key)
+        if key == ROWND_APP_VARIANTS_KEY:
+            merged = _merge_app_variant_overlays(current, value)
+            if merged is not None and not repository.json_values_equal(merged, current):
+                patch[key] = merged
+            continue
+        if key in authority:
+            continue
+        if key == "original_rownd_user":
+            value = compatibility.canonical_original_rownd_user(cast(JsonDict, value))
+            if isinstance(current, dict) and repository.get_original_rownd_user_id(primary) == primary_user_id:
+                if repository.get_original_rownd_user_id({key: value}) != primary_user_id:
+                    continue
+        if key not in primary and value is not None:
+            patch[key] = value
+        elif isinstance(current, dict) and isinstance(value, dict):
+            merged = repository.merge_missing_values(current, value)
+            if not repository.json_values_equal(merged, current):
+                patch[key] = merged
+    if not patch:
+        return {"status": "UNCHANGED"}
+    await repository.usermetadata_asyncio.update_user_metadata(primary_user_id, patch, user_context)
+    return {"status": "PUBLISHED", "keys": sorted(patch)}
+
+
 async def republish_after_migration(
     user_id: str, user_context: UserContext, config: RowndPluginConfig,
-) -> Optional[CanonicalRepublishResult]:
+) -> CanonicalRepublishResult | CanonicalRepublishSkipped | None:
+    if config.metadata_mode == "canonical":
+        try:
+            result = await republish_canonical_presentation(user_id, user_context, config)
+        except Exception as error:
+            _logger.warning("RowndMigrationPlugin: canonical_republish_failed (%s)", type(error).__name__)
+            raise
+        if result["status"] == "SKIPPED":
+            _logger.warning("RowndMigrationPlugin: canonical_republish_skipped:%s", result["reason"])
+            raise CanonicalRepublishRefusal(result["reason"])
+        return result
     if config.metadata_mode != "dual-write":
         return None
     try:

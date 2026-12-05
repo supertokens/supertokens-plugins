@@ -47,4 +47,9 @@ class PasswordlessIssuance:
     consumed: Optional[PasswordlessAuthentication] = None
     session: Optional[SessionContainer] = None
     policy_gate: Optional[PolicyGate] = None
-    inspections: dict[str, PolicyPresence] = field(default_factory=dict)
+    inspections: Optional[dict[str, PolicyPresence]] = None
+
+    def remember_inspection(self, user_id: str, presence: PolicyPresence) -> None:
+        if self.inspections is None:
+            self.inspections = {}
+        self.inspections[user_id] = presence

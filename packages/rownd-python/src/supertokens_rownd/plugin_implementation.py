@@ -22,7 +22,7 @@ from . import supertokens_repository as repository
 from . import utils
 from .admin_planning import AdministrativePolicyError
 from .admin_validation import resolve_consolidated_token_owner
-from .canonical_republish import republish_after_migration
+from .canonical_republish import CanonicalRepublishRefusal, republish_after_migration
 from .authentication_operation import MIGRATION_REQUEST_ID
 from .constants import GUEST_AUTH_METHOD_ID, INSTANT_AUTH_METHOD_ID
 from .connected_sign_in_methods import (
@@ -279,6 +279,8 @@ async def _create_consolidated_alias_session(
     migration_state: JsonDict,
     read_fresh_source: Callable[[], Awaitable[Optional[repository.FreshMigrationSource]]],
     fetch_fresh_profile: Callable[[str], Awaitable[Optional[JsonDict]]],
+    *,
+    before_session_create: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> None:
     async def validated_profile(rownd_id: str) -> Optional[JsonDict]:
         if rownd_id != source.snapshot.rownd_user_id:
@@ -305,6 +307,8 @@ async def _create_consolidated_alias_session(
         raise MigrationError(MigrationErrorReason.SOURCE_IDENTITY_INVALID, "state_inspect")
     assert_source_authority(source)
     canonical_id = owner["canonical_rownd_id"]
+    if before_session_create is not None:
+        await before_session_create()
     await repository.record_rownd_app_variant_for_user(
         config, canonical_id, app_variant_id, user_context, tenant_id=tenant_id,
     )
@@ -349,12 +353,30 @@ async def handle_migrate(
     tenant_id: Optional[str] = None
     rownd_user_id = None
     republish_owner: Optional[str] = None
+    republish_attempted = False
     migration_state: JsonDict = {}
     migration_error: Optional[MigrationError] = None
     terminal_outcome = "error"
     terminal_http_status = 500
     terminal_retryable = True
     terminal_reason: Optional[MigrationErrorReason] = MigrationErrorReason.INTERNAL_ERROR
+
+    async def publish_before_session(owner_id: str, already_published: bool = False) -> None:
+        nonlocal republish_attempted
+        republish_attempted = True
+        if already_published:
+            return
+        try:
+            await republish_after_migration(owner_id, user_context, config)
+        except CanonicalRepublishRefusal as error:
+            raise MigrationError(MigrationErrorReason.MIGRATION_STATE_INVALID, "canonical_republish", error) from error
+        except Exception as error:
+            reason = (
+                MigrationErrorReason.CORE_UNAVAILABLE if repository._is_recognizable_core_outage(error)
+                else MigrationErrorReason.INTERNAL_ERROR
+            )
+            raise MigrationError(reason, "canonical_republish", error) from error
+
     try:
         token = utils.parse_migration_authorization_header(request)
         stage = "configuration"
@@ -472,18 +494,28 @@ async def handle_migrate(
             owner = await _resolve_consolidated_owner(
                 rownd_user_id, tenant_id, user_context, fetch_fresh_profile,
             )
-        republish_owner = owner["canonical_rownd_id"] if owner is not None else rownd_user_id
+        owner_id: str = owner["canonical_rownd_id"] if owner is not None else rownd_user_id
+        republish_owner = owner_id
+        canonical = config.metadata_mode == "canonical"
+
+        async def publish_owner(already_published: bool = False) -> None:
+            await publish_before_session(owner_id, already_published)
+
+        session_hooks = {"before_session_create": publish_owner} if canonical else {}
         if plan is not None:
+            if canonical:
+                await publish_owner(plan.has_published_presentation())
             result = await create_completed_session(config, source, plan, request, response, user_context)
             migration_state.update(path="already_complete", target_source="mapping", supertokens_user_id=result)
         elif owner is not None:
             await _create_consolidated_alias_session(
                 config, source, owner, request, response, tenant_id, app_variant_id,
-                user_context, migration_state, read_fresh_source, fetch_fresh_profile,
+                user_context, migration_state, read_fresh_source, fetch_fresh_profile, **session_hooks,
             )
         elif await has_mapped_disconnect_policy(rownd_user_id, user_context):
             result = await create_mapped_session(
                 config, rownd_user_id, tenant_id, app_variant_id, request, response, user_context,
+                **session_hooks,
             )
             migration_state.update(path="already_complete", target_source="mapping", supertokens_user_id=result)
         else:
@@ -499,6 +531,7 @@ async def handle_migrate(
                 user_context,
                 migration_state,
                 read_fresh_source,
+                **session_hooks,
             )
         stage = "session_create"
         result = utils.json_response(response, {"status": "OK"})
@@ -544,8 +577,16 @@ async def handle_migrate(
             terminal_reason = None
             raise
     finally:
-        if republish_owner is not None and terminal_outcome != "cancelled":
-            await republish_after_migration(republish_owner, user_context, config)
+        if republish_owner is not None and not republish_attempted and terminal_outcome != "cancelled":
+            if config.metadata_mode == "dual-write":
+                await republish_after_migration(republish_owner, user_context, config)
+            elif config.metadata_mode == "canonical" and terminal_outcome == "error":
+                try:
+                    await republish_after_migration(republish_owner, user_context, config)
+                except Exception as error:
+                    _logger.warning(
+                        "RowndMigrationPlugin: fallback canonical republish failed (%s)", type(error).__name__,
+                    )
         terminal_stage = migration_error.stage if migration_error is not None else stage
         # Reject custom string rendering as well as values outside the closed stage set.
         if type(terminal_stage) is not str or terminal_stage not in get_args(MigrationStage):

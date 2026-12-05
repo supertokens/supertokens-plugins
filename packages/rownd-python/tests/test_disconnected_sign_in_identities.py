@@ -291,13 +291,15 @@ async def test_link_confirmation_reloads_a_policy_committed_after_discovery(stor
     rows, users, _ = store
     candidate = _method(RECIPE, "google")
     users[RECIPE] = cast(User, SimpleNamespace(id=RECIPE, login_methods=[candidate], is_primary_user=False))
+    rows[RECIPE] = {"first_name": "Donor"}
     user = users[OWNER] = _user(OWNER, _method(OWNER))
     monkeypatch.setattr(repo, "inspect_user_presentation_metadata", AsyncMock(return_value=_presence(user, {})))
-    confirm = await policy.assert_sign_in_method_link_allowed(OWNER, RecipeUserId(RECIPE), {})
-    assert confirm is not None
+    result = await policy.assert_sign_in_method_link_allowed(OWNER, RecipeUserId(RECIPE), {})
+    assert result is not None and result.confirm is not None
+    assert result.donor_metadata == {"first_name": "Donor"}
     rows[OWNER] = {NODE_INTENT_KEY: NODE_INTENT}
     with pytest.raises(DisconnectedSignInMethodError) as error:
-        await confirm(_user(OWNER, candidate, _method(OWNER)))
+        await result.confirm(_user(OWNER, candidate, _method(OWNER)))
     assert error.value.code == "SIGN_IN_METHOD_DISCONNECTED"
 
 

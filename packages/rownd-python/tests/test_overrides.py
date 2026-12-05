@@ -10,6 +10,7 @@ import pytest
 from starlette.responses import Response
 from supertokens_python.framework.fastapi.fastapi_response import FastApiResponse
 from supertokens_python.types.response import GeneralErrorResponse
+from supertokens_python.recipe.accountlinking.interfaces import LinkAccountsOkResult
 from supertokens_python.recipe.accountlinking.types import (
     AccountInfoWithRecipeId,
     ShouldNotAutomaticallyLink,
@@ -20,7 +21,9 @@ from supertokens_python.recipe.session.session_class import Session
 from supertokens_python.types import LoginMethod, RecipeUserId, User
 
 from supertokens_rownd import plugin
-from supertokens_rownd.authentication_operation import THIRD_PARTY_AUTHENTICATION, ThirdPartyAuthentication
+from supertokens_rownd.authentication_operation import (
+    PASSWORDLESS_LINK_CANDIDATE, THIRD_PARTY_AUTHENTICATION, PasswordlessIssuance, ThirdPartyAuthentication,
+)
 from supertokens_rownd.disconnected_sign_in_identities import Owner, PolicyGate
 import supertokens_rownd.config as rownd_config
 import supertokens_rownd.migration as migration
@@ -4001,7 +4004,7 @@ async def test_accountlinking_does_not_link_without_session(monkeypatch: pytest.
         return []
 
     monkeypatch.setattr(
-        "supertokens_python.asyncio.list_users_by_account_info", list_users_by_account_info
+        "supertokens_rownd.rownd_compatibility.list_users_by_account_info", list_users_by_account_info
     )
     original_config = SimpleNamespace(should_do_automatic_account_linking=None)
     overridden = cast(Any, plugin._accountlinking_config_override(make_config())(cast(Any, original_config)))
@@ -4015,6 +4018,27 @@ async def test_accountlinking_does_not_link_without_session(monkeypatch: pytest.
     )
 
     assert isinstance(result, ShouldNotAutomaticallyLink)
+
+
+@pytest.mark.parametrize("inspections", [None, {}])
+async def test_passwordless_link_reuses_an_explicitly_empty_candidate_inspection(monkeypatch, inspections):
+    owner = cast(User, SimpleNamespace(id="owner"))
+    result = LinkAccountsOkResult(False, owner)
+    original = cast(Any, SimpleNamespace(link_accounts=AsyncMock(return_value=result), delete_user=None, get_user=None))
+    lookup = AsyncMock(return_value={"name": "Donor"})
+    merge = AsyncMock()
+    monkeypatch.setattr(supertokens_repository, "get_raw_user_metadata", lookup)
+    monkeypatch.setattr(plugin, "merge_donor_metadata_into_canonical_owner", merge)
+    config = RowndPluginConfig(metadata_mode="canonical")
+    wrapped = plugin._accountlinking_function_override(config)(original)
+    context = {PASSWORDLESS_LINK_CANDIDATE: PasswordlessIssuance(inspections=inspections)}
+    assert await wrapped.link_accounts(RecipeUserId("donor"), owner.id, context) is result
+    if inspections is None:
+        lookup.assert_awaited_once_with("donor", context)
+        merge.assert_awaited_once_with(owner.id, {"name": "Donor"}, context)
+    else:
+        lookup.assert_not_awaited()
+        merge.assert_not_awaited()
 
 
 async def test_accountlinking_reconciliation_context_disables_linking():

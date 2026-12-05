@@ -735,27 +735,34 @@ Set `metadata_mode` at plugin startup. It cannot be overridden by `resolve_confi
 | `"dual-write"` | Same as compatibility. | Also mirror changes to the SDK-visible `user.id` when different from the legacy write target. |
 | `"canonical"` | Read only the literal SDK-visible `user.id` record; missing data does not trigger a fallback. | Write presentation at `user.id`. |
 
-Canonical requires `disable_rownd_user_migration=True` and disables automatic
-account linking. The plugin's explicit verified-email linking still runs.
-Direct SDK account-linking and writes outside the plugin are not mirrored.
+Automatic account linking works in all modes. In canonical mode, a successful
+SDK link copies missing presentation fields from the donor into the primary
+owner's record without overwriting primary authoritative edits or deletions. An
+unmarked deletion can be filled from the donor. In dual-write,
+a successful link with donor metadata triggers republish. Metadata writes
+outside the plugin are not mirrored.
 
-Migration can stay enabled in dual-write. After a credentialed
-`/plugin/rownd/migrate` or `/plugin/migrate-session` reaches owner processing, the
-plugin republishes the owner, even if the request later failed. Non-dry-run
+Migration can stay enabled in both modes. Credentialed `/plugin/rownd/migrate`
+and `/plugin/migrate-session` publish presentation on the SDK-visible `user.id`.
+In canonical mode, republish must succeed before session creation. An already
+published owner on a no-op migration is left alone. In dual-write, republish
+runs after owner processing, even if the request later failed. Non-dry-run
 `reconcile_user` also attempts republish when the owner changed or the run made
-partial progress. Republish re-reads the compatibility view and patches only
-the presentation keys on the SDK-visible `user.id`, deleting stale keys.
-Credential-free session exchange does not write metadata or republish.
+partial progress. Credential-free session exchange does not write metadata
+or republish.
 
 Republish leaves migration and credential state untouched. It refuses owners
 with unsupported checkpoints, retirement or orphan state, pending verification,
 conflicting targets, ambiguous originals or email selection, reserved-key
-collisions, or JSON that cannot round-trip in Core. This includes owners that
-`reconcile_user` has changed: its `rownd_migration_admin_*` receipts are not
-supported by either publisher, so those owners cannot move to canonical yet. A refusal or
-write failure is logged and does not change the migration outcome. A later
-credentialed migration retries republish. The final drained verification is
-still required: runtime republish does not verify the full ownership graph.
+collisions, or JSON that cannot round-trip in Core. A refusal or write failure
+is logged without changing the migration outcome in dual-write, but fails the
+request in canonical. Retrying cannot clear a refusal caused by persisted state.
+Owners with unsupported `rownd_migration_admin_*` receipts, or with a canonical
+authority marker on the mapped SDK record whose value differs from the internal
+primary, fail migration and `reconcile_user` when republish is required. Resolve
+the conflicting state and publish those owners offline. The final drained
+verification is still required: runtime republish does not verify the full
+ownership graph.
 
 Canonical writes use `rownd_profile_authority:<field>` markers for independent
 profile edits and deletions. The `rownd_app_variants` object stores variant lists
@@ -774,7 +781,7 @@ To switch an existing deployment:
    migration checkpoints, pending verification, or credential authority.
 3. Pause and drain writers, including migration. Compare both modes' profiles per tenant, configured
    session claims, OAuth claims, and email selection. Republish mismatches.
-4. Restart in canonical mode with `disable_rownd_user_migration=True`.
+4. Restart in canonical mode. Migration and automatic linking may stay enabled.
 
 Dual-write mirrors profile fields, the legacy authority list, email selectors
 and the presentation fields of `original_rownd_user`. It does not write

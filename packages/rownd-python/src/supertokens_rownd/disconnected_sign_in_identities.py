@@ -684,32 +684,40 @@ async def assert_not_retired_primary_recipe(recipe_id: str, user: User, context:
         raise DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", gate.owner.id)
 
 
-async def assert_standalone_link_candidate_has_no_policy(recipe_id: str, context: Optional[UserContext]) -> None:
+async def assert_standalone_link_candidate_has_no_policy(recipe_id: str, context: Optional[UserContext]) -> JsonDict:
     raw, mapping = await asyncio.gather(_raw(recipe_id, context), core.get_user_id_mapping(recipe_id, "EXTERNAL", context))
     if has_sign_in_method_policy(raw) or (
         isinstance(mapping, GetUserIdMappingOkResult) and mapping.supertokens_user_id != recipe_id
         and has_sign_in_method_policy(await _raw(mapping.supertokens_user_id, context))
     ):
         raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
+    return raw
+
+
+@dataclass(frozen=True)
+class LinkPolicyCheck:
+    donor_metadata: Optional[JsonDict] = None
+    confirm: Optional[Callable[[User], Awaitable[None]]] = None
 
 
 async def assert_sign_in_method_link_allowed(
     primary_user_id: str, recipe_user_id: RecipeUserId, context: Optional[UserContext] = None,
-) -> Optional[Callable[[User], Awaitable[None]]]:
+) -> Optional[LinkPolicyCheck]:
     from .supertokens_repository import inspect_user_presentation_metadata
 
     recipe_id = recipe_user_id.get_as_string()
     candidate = await core.get_user(recipe_id, context)
     if candidate is None:
         return None
-    if not candidate.is_primary_user:
-        await assert_standalone_link_candidate_has_no_policy(candidate.id, context)
+    donor_metadata = (
+        None if candidate.is_primary_user else await assert_standalone_link_candidate_has_no_policy(candidate.id, context)
+    )
     methods = [
         method for method in candidate.login_methods
         if method.recipe_id == "thirdparty" and method.third_party and real_provider(method.third_party.id)
     ]
     if not methods and not candidate.is_primary_user:
-        return None
+        return LinkPolicyCheck(donor_metadata)
     presence = await inspect_user_presentation_metadata(primary_user_id, context)
     gate = await read_policy_gate(primary_user_id, context, presence=presence)
     sdk_id = presence["user"].id if presence["user"] else None
@@ -725,7 +733,7 @@ async def assert_sign_in_method_link_allowed(
             if not same_owner:
                 await _assert_method_not_indexed(method, tenant_id, context)
     if not gate.policy and not methods:
-        return None
+        return LinkPolicyCheck(donor_metadata) if donor_metadata is not None else None
 
     async def confirm(user: User) -> None:
         if user.id != sdk_id:
@@ -740,7 +748,7 @@ async def assert_sign_in_method_link_allowed(
                 for tenant in method.tenant_ids:
                     _assert_method_allowed(method, tenant, updated)
 
-    return confirm
+    return LinkPolicyCheck(donor_metadata, confirm)
 
 
 async def assert_sign_in_method_tenant_association_allowed(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
+from typing import Awaitable, Callable, Optional
 from uuid import uuid4
 
 from supertokens_python.interfaces import GetUserIdMappingOkResult
@@ -122,10 +123,13 @@ async def _owner(source: str, tenant: str, context: UserContext) -> tuple[str, s
 
 async def create_mapped_session(config: RowndPluginConfig, source: str, tenant: str,
                                 app_variant: str | None, request: BaseRequest,
-                                response: BaseResponse, context: UserContext) -> str:
+                                response: BaseResponse, context: UserContext, *,
+                                before_session_create: Optional[Callable[[], Awaitable[None]]] = None) -> str:
     context = repo.create_derived_user_context(context, {MIGRATION_REQUEST_ID: context.get(MIGRATION_REQUEST_ID) or str(uuid4())})
     try:
         owner = await _owner(source, tenant, context)
+        if before_session_create is not None:
+            await before_session_create()
         claims = await repo.build_rownd_session_claims(config, owner[1], {}, app_variant, context)
         if await _owner(source, tenant, context) != owner:
             raise MigrationError(MigrationErrorReason.MIGRATION_INCOMPLETE, "session_create")

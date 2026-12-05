@@ -234,6 +234,7 @@ async def invoke_migration(
     response: Optional[FakeResponse] = None,
     use_real_repository: bool = False,
     enable_debug_logs: bool = False,
+    canonical: bool = False,
 ) -> tuple[FakeResponse, CapturingTelemetry]:
     from supertokens_rownd import mapped_session, migration_plan
 
@@ -259,7 +260,7 @@ async def invoke_migration(
     await handle_migrate(
         RowndPluginConfig(
             rownd_app_key="key", rownd_app_secret="secret", enable_debug_logs=enable_debug_logs,
-            rownd_client=client,
+            rownd_client=client, metadata_mode="canonical" if canonical else "compatibility",
         ),
         client,
         telemetry,
@@ -269,6 +270,19 @@ async def invoke_migration(
         {},
     )
     return response, telemetry
+
+
+async def test_failed_fallback_canonical_publication_does_not_replace_migration_failure(monkeypatch, caplog):
+    republish = AsyncMock(side_effect=RuntimeError("Private fallback failure"))
+    monkeypatch.setattr(implementation, "republish_after_migration", republish)
+    response, _ = await invoke_migration(
+        monkeypatch, canonical=True, repository_error=MigrationError(MigrationErrorReason.MAPPING_CONFLICT, "mapping"),
+    )
+    assert response.status_code == 422 and response.body is not None
+    assert response.body["reason"] == "MAPPING_CONFLICT"
+    republish.assert_awaited_once()
+    assert "fallback canonical republish failed (RuntimeError)" in caplog.text
+    assert "Private fallback failure" not in caplog.text
 
 
 @pytest.mark.asyncio
