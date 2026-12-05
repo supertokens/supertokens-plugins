@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+
 import math
 import re
 from contextlib import suppress
 import warnings
 from collections.abc import Callable
+from copy import copy
 from dataclasses import replace
-from typing import Any, Generic, Literal, NamedTuple, Optional, TypeVar, cast
+from typing import Any, Awaitable, Generic, Literal, NamedTuple, Optional, TypeVar, cast
 from typing_extensions import Unpack
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
@@ -31,13 +34,20 @@ from supertokens_python.recipe.accountlinking.types import (
     ShouldAutomaticallyLink,
     ShouldNotAutomaticallyLink,
 )
+from supertokens_python.recipe.accountlinking.interfaces import (
+    RecipeInterface as AccountLinkingRecipeInterface, LinkAccountsOkResult,
+)
 from supertokens_python.recipe.emailverification import EmailVerificationClaim
 from supertokens_python.recipe.emailverification.interfaces import (
     APIInterface as EmailVerificationAPIInterface,
     APIOptions as EmailVerificationAPIOptions,
+    UnknownUserIdError,
 )
 from supertokens_python.recipe.emailverification.types import EmailTemplateVars
 from supertokens_python.recipe.emailverification.utils import EmailVerificationOverrideableConfig
+from supertokens_python.recipe.multitenancy.interfaces import (
+    RecipeInterface as MultitenancyRecipeInterface, AssociateUserToTenantOkResult,
+)
 from supertokens_python.recipe.oauth2provider.interfaces import (
     APIInterface as OAuth2ProviderAPIInterface,
     RecipeInterface as OAuth2ProviderRecipeInterface,
@@ -50,6 +60,7 @@ from supertokens_python.recipe.passwordless.interfaces import (
     ConsumeCodeRestartFlowError,
     RecipeInterface as PasswordlessRecipeInterface,
     ResendCodePostRestartFlowError,
+    SignInUpPostNotAllowedResponse,
 )
 from supertokens_python.recipe.passwordless import asyncio as passwordless_asyncio
 from supertokens_python.recipe.passwordless.types import (
@@ -60,26 +71,39 @@ from supertokens_python.recipe.passwordless.utils import PasswordlessOverrideabl
 from supertokens_python.recipe.session import SessionContainer
 from supertokens_python.recipe.session import asyncio as session_asyncio
 from supertokens_python.recipe.session.claims import BooleanClaim
+from supertokens_python.recipe.session.exceptions import UnauthorisedError
 from supertokens_python.recipe.session.interfaces import RecipeInterface as SessionRecipeInterface
 from supertokens_python.recipe.thirdparty.interfaces import (
     APIInterface as ThirdPartyAPIInterface,
     APIOptions as ThirdPartyAPIOptions,
+    RecipeInterface as ThirdPartyRecipeInterface,
+    SignInUpNotAllowed,
+    SignInUpOkResult,
+    SignInUpPostOkResult,
 )
 from supertokens_python.recipe.thirdparty.provider import Provider, RedirectUriInfo
+from supertokens_python.recipe.thirdparty.types import RawUserInfoFromProvider, UserInfo
 from supertokens_python.types import RecipeUserId, User
 from supertokens_python.types.base import AccountInfoInput, UserContext
 from supertokens_python.types.recipe import BaseAPIInterface, BaseRecipeInterface
 from supertokens_python.types.response import GeneralErrorResponse
+from supertokens_python.utils import get_timestamp_ms
 
 from . import config as rownd_config
 from . import supertokens_repository
 from . import utils
 from .apple_jwks_retry import with_apple_jwks_retry
+from .authentication_operation import (
+    MIGRATION_REQUEST_ID, PASSWORDLESS_ISSUANCE, PASSWORDLESS_LINK_CANDIDATE, THIRD_PARTY_AUTHENTICATION, PasswordlessIssuance,
+    ThirdPartyAuthentication, ThirdPartyOperation, get_operation,
+)
+from .authentication_response import BufferedAuthenticationResponse
 from .constants import (
     GUEST_AUTH_METHOD_ID,
     HANDLE_BASE_PATH,
     INSTANT_AUTH_METHOD_ID,
     PASSWORDLESS_BYPASS_DEVICE_CONFIRMATION_PARAM,
+    PASSWORDLESS_RECEIPT_BINDING,
     PENDING_EMAIL_VERIFICATION_QUERY_PARAM,
     PLUGIN_ID,
     PLUGIN_SDK_VERSION,
@@ -93,12 +117,23 @@ from .config import (
     set_active_rownd_config,
 )
 from .email_change_session_recovery import restore_session_after_failed_email_change
+from .disconnected_sign_in_identities import (
+    PolicyPresence,
+    assert_identity_allowed_by_owner, assert_not_retired_primary_recipe,
+    assert_sign_in_identity_not_indexed, assert_sign_in_method_link_allowed,
+    assert_sign_in_method_tenant_association_allowed,
+    assert_standalone_link_candidate_has_no_policy,
+    check_sign_in_method_authentication, delete_user_and_sign_in_method_policy, read_policy_gate, real_provider,
+)
 from .errors import (
+    DisconnectedSignInMethodError,
     EMAIL_CHANGE_COMPLETION_FAILED_MESSAGE,
     EMAIL_CHANGE_REPLACEMENT_SESSION_FAILED_MESSAGE,
+    MigrationError,
     RowndEmailChangeError,
     RowndEmailChangeSessionsRevokedError,
     RowndPluginError,
+    RowndSignInMethodError,
 )
 from .logger import log_debug, log_warning
 from .plugin_implementation import (
@@ -126,8 +161,12 @@ from .rownd_compatibility import (
     resolve_session_claim_name,
 )
 from .rownd_repository import RowndClient
+from .sign_in_method_policy_log import log_policy_event
 from .session_authentication import (
+    PASSWORDLESS_AUTHENTICATION_RECEIPT,
+    PasswordlessAuthentication,
     is_verified_email_change_destination,
+    passwordless_session_receipt,
     proven_session_authentication,
     session_authentication_origin,
 )
@@ -145,6 +184,7 @@ from .utils import (
     add_hub_bootstrap_params,
     add_pending_email_verification_marker,
     create_derived_user_context,
+    create_uncached_user_context,
     get_pending_email_verification_id_from_user_context,
     get_requested_app_variant_id_from_request,
     get_requested_client_domain_from_request,
@@ -167,6 +207,57 @@ class _PasswordlessConsumePostcheck(NamedTuple):
 class _PasswordlessSessionCleanup(NamedTuple):
     revocation: Literal["removed", "absent", "unknown"]
     clear_queued: bool
+
+
+def _detach_unpublished_session(request: BaseRequest) -> Optional[SessionContainer]:
+    # Python's middleware applies queued SDK mutators after the recipe API returns.
+    # Detach rejected issuance so those writes cannot bypass the response buffer.
+    try:
+        attached = request.get_session()
+    except AttributeError:
+        # FastAPI has no request.state.supertokens before a session is attached.
+        attached = None
+    request.set_session_as_none()
+    return attached
+
+
+async def _revoke_unpublished_sessions(
+    sessions: list[SessionContainer], linking_session: Optional[SessionContainer], context: UserContext,
+    attached: Optional[SessionContainer],
+) -> None:
+    if attached is not None:
+        sessions = [*sessions, attached]
+    retained_handle = linking_session.get_handle(context) if linking_session is not None else None
+    revoked = set()
+    for session in sessions:
+        handle = session.get_handle(context)
+        if handle != retained_handle and handle not in revoked:
+            revoked.add(handle)
+            try:
+                await session.revoke_session(context)
+            except Exception:
+                log_policy_event("rownd_disconnect_session_revocation_failed", "SIGN_IN_METHOD_OPERATION_INCOMPLETE", "revoke_unpublished_session")
+
+
+_cancelled_authentication_cleanup: set[asyncio.Task[None]] = set()
+
+
+def _finish_cancelled_authentication(task: asyncio.Task[None]) -> None:
+    _cancelled_authentication_cleanup.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        log_policy_event("rownd_disconnect_session_revocation_failed", "SIGN_IN_METHOD_OPERATION_INCOMPLETE", "cancelled_issuance")
+
+
+def _cleanup_cancelled_authentication(
+    sessions: list[SessionContainer], linking_session: Optional[SessionContainer], context: UserContext,
+    request: BaseRequest,
+) -> None:
+    attached = _detach_unpublished_session(request)
+    if not sessions and attached is None:
+        return
+    task = asyncio.create_task(_revoke_unpublished_sessions(sessions, linking_session, context, attached))
+    _cancelled_authentication_cleanup.add(task)
+    task.add_done_callback(_finish_cancelled_authentication)
 
 
 def _log_passwordless_authorization_diagnostic(
@@ -316,6 +407,7 @@ async def refresh_rownd_session_claims(
     proven_authentication: bool = False,
     *,
     user_snapshot: Optional[User] = None,
+    inspect_policy: Optional[Callable[[PolicyPresence], Awaitable[None]]] = None,
 ) -> None:
     current_payload = session.get_access_token_payload(user_context)
 
@@ -324,6 +416,7 @@ async def refresh_rownd_session_claims(
             config, user_id, current_payload, app_variant_id, user_context,
             session.get_recipe_user_id(user_context).get_as_string(), proven_authentication,
             user_snapshot=user_snapshot,
+            inspect_policy=inspect_policy,
         )
 
     if proven_authentication:
@@ -357,11 +450,13 @@ async def _refresh_rownd_session_claims_or_revoke(
     proven_authentication: bool = False,
     *,
     user_snapshot: Optional[User] = None,
+    inspect_policy: Optional[Callable[[PolicyPresence], Awaitable[None]]] = None,
 ) -> None:
     try:
         await refresh_rownd_session_claims(
             config, session, user_id, app_variant_id, user_context, proven_authentication,
             user_snapshot=user_snapshot,
+            inspect_policy=inspect_policy,
         )
     except Exception:
         try:
@@ -754,9 +849,11 @@ def init(
     thirdparty_override.apis = cast(
         Callable[[BaseAPIInterface], BaseAPIInterface], _thirdparty_api_override(config)
     )
+    thirdparty_override.functions = cast(Callable[[BaseRecipeInterface], BaseRecipeInterface], _thirdparty_function_override())
 
     accountlinking_override = RecipePluginOverride()
     accountlinking_override.config = _accountlinking_config_override(config)
+    accountlinking_override.functions = cast(Callable[[BaseRecipeInterface], BaseRecipeInterface], _accountlinking_function_override())
     accountlinking_override.recipe_init_required = True
 
     session_override = RecipePluginOverride()
@@ -771,6 +868,9 @@ def init(
         Callable[[BaseAPIInterface], BaseAPIInterface], _emailverification_api_override()
     )
     emailverification_override.recipe_init_required = True
+
+    multitenancy_override = RecipePluginOverride()
+    multitenancy_override.functions = cast(Callable[[BaseRecipeInterface], BaseRecipeInterface], _multitenancy_function_override())
 
     oauth2provider_override = RecipePluginOverride()
     oauth2provider_override.functions = cast(
@@ -789,6 +889,7 @@ def init(
         "accountlinking": accountlinking_override,
         "session": session_override,
         "emailverification": emailverification_override,
+        "multitenancy": multitenancy_override,
     }
 
     if config.disable_rownd_user_migration:
@@ -1229,7 +1330,7 @@ def _passwordless_api_override(config: RowndPluginConfig):
                 context,
             )
 
-        async def consume_code_post(
+        async def consume_code_post_with_checks(
             pre_auth_session_id: str,
             user_input_code: Optional[str],
             device_id: Optional[str],
@@ -1240,11 +1341,8 @@ def _passwordless_api_override(config: RowndPluginConfig):
             api_options: PasswordlessAPIOptions,
             user_context: UserContext,
         ):
+            context = user_context
             app_variant_id = get_requested_app_variant_id_from_request(api_options.request)
-            assert_app_variant_is_configured(config, app_variant_id)
-            context = create_derived_user_context(
-                user_context, {"rowndAppVariantId": app_variant_id}
-            )
             context.pop("rowndPasswordlessConsumePostcheck", None)
             result = await original_consume_code_post(
                 pre_auth_session_id,
@@ -1375,11 +1473,110 @@ def _passwordless_api_override(config: RowndPluginConfig):
                         user_snapshot=user_snapshot, tenant_id=tenant_id,
                     )
                     if returned_session is not None:
+                        async def inspect_policy(presence: PolicyPresence) -> None:
+                            issuance = get_operation(context, PASSWORDLESS_ISSUANCE, PasswordlessIssuance)
+                            actual_recipe = returned_session.get_recipe_user_id(context)
+                            gate, _ = await check_sign_in_method_authentication(
+                                user_id, actual_recipe, tenant_id, context, presence=presence,
+                                previous=issuance.policy_gate if issuance else None,
+                            )
+                            if issuance and issuance.consumed and issuance.consumed.recipe_user_id != actual_recipe.get_as_string():
+                                await check_sign_in_method_authentication(
+                                    user_id, RecipeUserId(issuance.consumed.recipe_user_id), tenant_id,
+                                    context, presence=presence, previous=gate,
+                                )
+
                         await _refresh_rownd_session_claims_or_revoke(
                             config, returned_session, user_id, app_variant_id, context, True,
-                            user_snapshot=user_snapshot,
+                            user_snapshot=user_snapshot, inspect_policy=inspect_policy,
                         )
             return result
+
+        async def consume_code_post(
+            pre_auth_session_id: str,
+            user_input_code: Optional[str],
+            device_id: Optional[str],
+            link_code: Optional[str],
+            session: Optional[SessionContainer],
+            should_try_linking_with_session_user: Optional[bool],
+            tenant_id: str,
+            api_options: PasswordlessAPIOptions,
+            user_context: UserContext,
+        ):
+            app_variant_id = get_requested_app_variant_id_from_request(api_options.request)
+            assert_app_variant_is_configured(config, app_variant_id)
+            issuance = PasswordlessIssuance()
+            context = create_derived_user_context(user_context, {
+                "rowndAppVariantId": app_variant_id, PASSWORDLESS_ISSUANCE: issuance,
+            })
+            if should_try_linking_with_session_user is False:
+                session = None
+            if session is not None:
+                try:
+                    email = await supertokens_repository.resolve_passwordless_device_email(
+                        tenant_id, pre_auth_session_id, context, device_id,
+                    )
+                    if email:
+                        issuance.inspections = await supertokens_repository.inspect_passwordless_authentication_candidates(
+                            tenant_id, email, context,
+                        )
+                except Exception:
+                    api_options.request.set_session_as_none()
+                    return GeneralErrorResponse("Unable to complete passwordless authentication.")
+            session_owner = issuance.inspections.get(session.get_user_id(context)) if session is not None else None
+            if session is not None and session_owner is not None:
+                try:
+                    gate, _ = await check_sign_in_method_authentication(
+                        session.get_user_id(context), session.get_recipe_user_id(context), tenant_id, context,
+                        presence=session_owner,
+                    )
+                    if gate.policy and not await session_asyncio.get_session_information(session.get_handle(context), context):
+                        if should_try_linking_with_session_user is True:
+                            api_options.request.set_session_as_none()
+                            raise UnauthorisedError("Session was revoked", True)
+                        session = None
+                except DisconnectedSignInMethodError as error:
+                    if should_try_linking_with_session_user is True or error.code != "SIGN_IN_METHOD_DISCONNECTED":
+                        log_policy_event("rownd_disconnect_auth_denied", error.code, "passwordless_existing_session", error.owner_id)
+                        api_options.request.set_session_as_none()
+                        return SignInUpPostNotAllowedResponse(error.code)
+                    session = None
+            if session is None:
+                api_options.request.set_session_as_none()
+            issuance.linking_session = session
+            buffered = BufferedAuthenticationResponse(api_options.response)
+            options = copy(api_options)
+            options.response = buffered
+            try:
+                result = await consume_code_post_with_checks(
+                    pre_auth_session_id, user_input_code, device_id, link_code, session,
+                    should_try_linking_with_session_user, tenant_id, options, context,
+                )
+                if getattr(result, "status", None) == "OK":
+                    returned_session = getattr(result, "session", None)
+                    if issuance.session and (
+                        returned_session is None or returned_session.get_handle(context) != issuance.session.get_handle(context)
+                    ):
+                        sessions = [issuance.session, returned_session] if returned_session is not None else [issuance.session]
+                        await _revoke_unpublished_sessions(sessions, session, context, _detach_unpublished_session(api_options.request))
+                        return ConsumeCodePostRestartFlowError()
+                    buffered.publish()
+                else:
+                    await _revoke_unpublished_sessions(
+                        [issuance.session] if issuance.session else [], session, context, _detach_unpublished_session(api_options.request),
+                    )
+                return result
+            except asyncio.CancelledError:
+                _cleanup_cancelled_authentication([issuance.session] if issuance.session else [], session, context, api_options.request)
+                raise
+            except Exception as error:
+                await _revoke_unpublished_sessions(
+                    [issuance.session] if issuance.session else [], session, context, _detach_unpublished_session(api_options.request),
+                )
+                if isinstance(error, DisconnectedSignInMethodError):
+                    log_policy_event("rownd_disconnect_auth_denied", error.code, "passwordless", error.owner_id)
+                    return SignInUpPostNotAllowedResponse(error.code)
+                raise
 
         original.create_code_post = create_code_post
         original.resend_code_post = resend_code_post
@@ -1403,6 +1600,11 @@ def _passwordless_function_override(config: RowndPluginConfig):
             tenant_id: str,
             user_context: UserContext,
         ):
+            issuance = get_operation(user_context, PASSWORDLESS_ISSUANCE, PasswordlessIssuance)
+            recipe_context = (
+                create_derived_user_context(user_context, {PASSWORDLESS_LINK_CANDIDATE: issuance})
+                if issuance else user_context
+            )
             guard_mode = config.email_change.get("retirement_mode", "enforce") in {
                 "guard",
                 "enforce",
@@ -1426,7 +1628,7 @@ def _passwordless_function_override(config: RowndPluginConfig):
                     session,
                     should_try_linking_with_session_user,
                     tenant_id,
-                    user_context,
+                    recipe_context,
                 )
             if not guard_mode:
                 if stored_email is None:
@@ -1446,7 +1648,7 @@ def _passwordless_function_override(config: RowndPluginConfig):
                         _log_passwordless_authorization_diagnostic(
                             config, "consume", authorization
                         )
-                return await original_consume_code(
+                result = await original_consume_code(
                     pre_auth_session_id,
                     user_input_code,
                     device_id,
@@ -1454,8 +1656,14 @@ def _passwordless_function_override(config: RowndPluginConfig):
                     session,
                     should_try_linking_with_session_user,
                     tenant_id,
-                    user_context,
+                    recipe_context,
                 )
+                issuance = get_operation(user_context, PASSWORDLESS_ISSUANCE, PasswordlessIssuance)
+                if issuance and isinstance(result, ConsumeCodeOkResult) and result.consumed_device.email:
+                    issuance.consumed = PasswordlessAuthentication(
+                        result.recipe_user_id.get_as_string(), result.consumed_device.email, get_timestamp_ms(),
+                    )
+                return result
             if stored_email is None:
                 return ConsumeCodeRestartFlowError()
             if (
@@ -1471,7 +1679,7 @@ def _passwordless_function_override(config: RowndPluginConfig):
                     session,
                     should_try_linking_with_session_user,
                     tenant_id,
-                    user_context,
+                    recipe_context,
                 )
             if not stored_email:
                 result = await original_consume_code(
@@ -1482,7 +1690,7 @@ def _passwordless_function_override(config: RowndPluginConfig):
                     session,
                     should_try_linking_with_session_user,
                     tenant_id,
-                    user_context,
+                    recipe_context,
                 )
                 if isinstance(result, ConsumeCodeOkResult):
                     user_context["rowndPasswordlessConsumePostcheck"] = (
@@ -1508,7 +1716,7 @@ def _passwordless_function_override(config: RowndPluginConfig):
                     session,
                     should_try_linking_with_session_user,
                     tenant_id,
-                    user_context,
+                    recipe_context,
                 )
             except Exception:
                 raise
@@ -1532,9 +1740,84 @@ def _passwordless_function_override(config: RowndPluginConfig):
                 tenant_id,
                 stored_email,
             )
+            issuance = get_operation(user_context, PASSWORDLESS_ISSUANCE, PasswordlessIssuance)
+            if issuance and result.consumed_device.email:
+                issuance.consumed = PasswordlessAuthentication(
+                    result.recipe_user_id.get_as_string(), result.consumed_device.email, get_timestamp_ms(),
+                )
             return result
 
         original.consume_code = consume_code
+        return original
+
+    return override
+
+
+async def _assert_thirdparty_identity_allowed(
+    identity: tuple[str, str, str], session: Optional[SessionContainer],
+    context: UserContext,
+) -> None:
+    if not real_provider(identity[1]):
+        return
+    await assert_sign_in_identity_not_indexed(*identity, context)
+    if session is not None:
+        owner_id = session.get_user_id(context)
+        gate = await read_policy_gate(owner_id, context)
+        if gate.policy:
+            assert_identity_allowed_by_owner(*identity, gate.policy, gate.owner.id)
+
+
+def _thirdparty_function_override():
+    def override(original: ThirdPartyRecipeInterface) -> ThirdPartyRecipeInterface:
+        original_sign_in_up = original.sign_in_up
+
+        async def sign_in_up(
+            third_party_id: str,
+            third_party_user_id: str,
+            email: str,
+            is_verified: bool,
+            oauth_tokens: UserContext,
+            raw_user_info_from_provider: RawUserInfoFromProvider,
+            session: Optional[SessionContainer],
+            should_try_linking_with_session_user: Optional[bool],
+            tenant_id: str,
+            user_context: UserContext,
+        ):
+            operation = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
+            identity = (tenant_id, third_party_id, third_party_user_id)
+            try:
+                await _assert_thirdparty_identity_allowed(identity, session, user_context)
+                if operation is not None:
+                    operation.checked_identity = identity
+                    if operation.actual is not None:
+                        raise RowndSignInMethodError(
+                            "SIGN_IN_METHOD_AUTHENTICATION_UNPROVEN", 403, "The authenticated sign-in method changed.",
+                        )
+                result = await original_sign_in_up(
+                    third_party_id, third_party_user_id, email, is_verified, oauth_tokens,
+                    raw_user_info_from_provider, session, should_try_linking_with_session_user,
+                    tenant_id, user_context,
+                )
+                if isinstance(result, SignInUpOkResult):
+                    if result.created_new_recipe_user:
+                        await assert_sign_in_identity_not_indexed(*identity, user_context)
+                    if operation is None:
+                        await check_sign_in_method_authentication(
+                            result.user.id, result.recipe_user_id, tenant_id, user_context, user=result.user,
+                        )
+                    else:
+                        operation.actual = ThirdPartyAuthentication(result.user, result.recipe_user_id, *identity)
+                return result
+            except DisconnectedSignInMethodError as error:
+                log_policy_event("rownd_disconnect_auth_denied", error.code, "thirdparty", error.owner_id)
+                return SignInUpNotAllowed(error.code)
+            finally:
+                if operation:
+                    operation.checked_identity = None
+                    operation.automatic_link = None
+                    operation.standalone_candidate = None
+
+        original.sign_in_up = sign_in_up
         return original
 
     return override
@@ -1556,35 +1839,93 @@ def _thirdparty_api_override(config: RowndPluginConfig):
         ):
             app_variant_id = get_requested_app_variant_id_from_request(api_options.request)
             assert_app_variant_is_configured(config, app_variant_id)
-            context = create_derived_user_context(
-                user_context, {"rowndAppVariantId": app_variant_id}
-            )
-            result = await original_sign_in_up_post(
-                with_apple_jwks_retry(provider, config),
-                redirect_uri_info,
-                oauth_tokens,
-                session,
-                should_try_linking_with_session_user,
-                tenant_id,
-                api_options,
-                context,
-            )
-            if getattr(result, "status", None) == "OK":
-                user_snapshot = getattr(result, "user", None)
-                user_id = getattr(user_snapshot, "id", None)
-                if isinstance(user_id, str):
+            operation = ThirdPartyOperation()
+            context = create_derived_user_context(user_context, {
+                "rowndAppVariantId": app_variant_id, THIRD_PARTY_AUTHENTICATION: operation,
+            })
+            wrapped = with_apple_jwks_retry(provider, config)
+            if (
+                session is not None and should_try_linking_with_session_user is not False
+                and real_provider(provider.id) and provider.provider_type == "oauth2"
+            ):
+                wrapped = copy(wrapped)
+                original_get_user_info = wrapped.get_user_info
+
+                async def get_user_info(oauth_tokens: UserContext, user_context: UserContext) -> UserInfo:
+                    info = await original_get_user_info(oauth_tokens, user_context)
+                    identity = (tenant_id, provider.id, info.third_party_user_id)
+                    # Check before the SDK translates preflight link failures into generic messages.
+                    await assert_sign_in_identity_not_indexed(*identity, user_context)
+                    return info
+
+                wrapped.get_user_info = get_user_info
+            buffered = BufferedAuthenticationResponse(api_options.response)
+            options = copy(api_options)
+            options.response = buffered
+            try:
+                result = await original_sign_in_up_post(
+                    wrapped, redirect_uri_info, oauth_tokens, session,
+                    should_try_linking_with_session_user, tenant_id, options, context,
+                )
+                if isinstance(result, SignInUpPostOkResult):
+                    user_snapshot = result.user
+                    user_id = user_snapshot.id
+                    returned_session = result.session
+                    operation.sessions.append(returned_session)
+                    actual = operation.actual
+                    if real_provider(provider.id) and (
+                        actual is None or actual.tenant_id != tenant_id or actual.provider_id != provider.id
+                        or actual.user.id != user_id or returned_session.get_user_id(context) != user_id
+                        or returned_session.get_tenant_id(context) != tenant_id
+                    ):
+                        raise RowndSignInMethodError(
+                            "SIGN_IN_METHOD_AUTHENTICATION_UNPROVEN", 403, "The authenticated sign-in method changed.",
+                        )
                     await record_rownd_app_variant_for_user(
                         config, user_id, app_variant_id, context,
                         user_snapshot=user_snapshot, tenant_id=tenant_id,
                     )
-                    returned_session = getattr(result, "session", None)
-                    if returned_session is not None:
-                        await _refresh_rownd_session_claims_or_revoke(
-                            config, returned_session, user_id, app_variant_id, context,
-                            provider.id not in {"instant", "guest"},
-                            user_snapshot=user_snapshot,
+
+                    async def inspect_policy(presence: PolicyPresence) -> None:
+                        if actual is None:
+                            return
+                        gate, method = await check_sign_in_method_authentication(
+                            user_id, actual.recipe_user_id, tenant_id, context,
+                            presence=presence, previous=operation.policy_gate,
                         )
-            return result
+                        if method and (
+                            method.recipe_id != "thirdparty" or method.third_party is None
+                            or method.third_party.id != actual.provider_id
+                            or method.third_party.user_id != actual.provider_user_id
+                        ):
+                            raise RowndSignInMethodError(
+                                "SIGN_IN_METHOD_AUTHENTICATION_UNPROVEN", 403, "The authenticated sign-in method changed.",
+                            )
+                        session_recipe = returned_session.get_recipe_user_id(context)
+                        if session_recipe.get_as_string() != actual.recipe_user_id.get_as_string():
+                            await check_sign_in_method_authentication(
+                                user_id, session_recipe, tenant_id, context, presence=presence, previous=gate,
+                            )
+
+                    await refresh_rownd_session_claims(
+                        config, returned_session, user_id, app_variant_id, context, real_provider(provider.id),
+                        user_snapshot=user_snapshot, inspect_policy=inspect_policy,
+                    )
+                    buffered.publish()
+                else:
+                    await _revoke_unpublished_sessions(operation.sessions, session, context, _detach_unpublished_session(api_options.request))
+                return result
+            except asyncio.CancelledError:
+                _cleanup_cancelled_authentication(operation.sessions, session, context, api_options.request)
+                raise
+            except Exception as error:
+                await _revoke_unpublished_sessions(operation.sessions, session, context, _detach_unpublished_session(api_options.request))
+                if isinstance(error, DisconnectedSignInMethodError):
+                    log_policy_event("rownd_disconnect_auth_denied", error.code, "thirdparty_post", error.owner_id)
+                    return SignInUpNotAllowed(error.code)
+                if isinstance(error, RowndSignInMethodError):
+                    return SignInUpNotAllowed(error.error_code)
+                raise
 
         original.sign_in_up_post = sign_in_up_post
         return original
@@ -1642,28 +1983,70 @@ def _session_function_override(config: RowndPluginConfig):
             from .provider_session import assert_provider_session_membership
             from .migration_plan import claim_session_evidence, finish_coordinated_session
 
+            authentication = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
+            issuance = get_operation(user_context, PASSWORDLESS_ISSUANCE, PasswordlessIssuance)
+            if issuance and issuance.session is not None:
+                raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED")
             evidence = claim_session_evidence(rownd_config.get_request_config(config), user_id, user_context,
                                                 recipe_user_id.get_as_string(), tenant_id)
+            migration_request = bool(user_context.get(MIGRATION_REQUEST_ID))
             if evidence is None:
                 await _assert_native_session_publication(user_id, recipe_user_id.get_as_string(), user_context)
-                await assert_provider_session_membership(user_id, recipe_user_id.get_as_string(), tenant_id, user_context)
+                try:
+                    await assert_provider_session_membership(user_id, recipe_user_id.get_as_string(), tenant_id, user_context)
+                except MigrationError:
+                    # The immutable primary can survive without its retired credential.
+                    try:
+                        await check_sign_in_method_authentication(user_id, recipe_user_id, tenant_id, user_context)
+                    except DisconnectedSignInMethodError as error:
+                        if authentication or issuance or migration_request:
+                            raise
+                        raise UnauthorisedError(error.code, True) from error
+                    raise
             payload = dict(access_token_payload or {})
             payload.pop("rownd_session_authentication", None)
+            payload.pop(PASSWORDLESS_RECEIPT_BINDING, None)
+            database_data = dict(session_data_in_database or {})
+            database_data.pop(PASSWORDLESS_AUTHENTICATION_RECEIPT, None)
             app_variant_id = (
                 user_context.get("rowndAppVariantId")
                 if isinstance(user_context.get("rowndAppVariantId"), str)
                 else None
             )
+            async def inspect_policy(presence: PolicyPresence) -> None:
+                try:
+                    gate, _ = await check_sign_in_method_authentication(
+                        user_id, recipe_user_id, tenant_id, user_context, presence=presence,
+                    )
+                except DisconnectedSignInMethodError as error:
+                    if authentication or issuance or evidence is not None or migration_request:
+                        raise
+                    log_policy_event("rownd_disconnect_auth_denied", error.code, "create_session", user_id)
+                    raise UnauthorisedError(error.code, True) from error
+                if gate.policy:
+                    if authentication:
+                        authentication.policy_gate = gate
+                    if issuance:
+                        issuance.policy_gate = gate
+                if issuance and issuance.consumed:
+                    receipt = passwordless_session_receipt(
+                        presence["user"], presence["combined_metadata"], recipe_user_id.get_as_string(),
+                        tenant_id, issuance.consumed,
+                    )
+                    if receipt:
+                        payload.update(receipt[0])
+                        database_data.update(receipt[1])
+
             rownd_claims, is_anonymous_claim = await build_rownd_session_and_anonymous_claims(
                 rownd_config.get_request_config(config), user_id, payload, app_variant_id, user_context,
-                recipe_user_id.get_as_string(), True,
+                recipe_user_id.get_as_string(), True, inspect_policy=inspect_policy,
             )
             payload = {**payload, **rownd_claims, **is_anonymous_claim}
             session = await original_create_new_session(
                 user_id,
                 recipe_user_id,
                 payload,
-                session_data_in_database,
+                database_data if database_data or session_data_in_database is not None else None,
                 disable_anti_csrf,
                 tenant_id,
                 user_context,
@@ -1680,6 +2063,10 @@ def _session_function_override(config: RowndPluginConfig):
                 with suppress(Exception):
                     await session.revoke_session(user_context)
                 raise
+            if authentication:
+                authentication.sessions.append(session)
+            if issuance:
+                issuance.session = session
             return session
 
         original.create_new_session = create_new_session_override
@@ -1717,6 +2104,25 @@ def _emailverification_config_override(config: RowndPluginConfig):
         original_config: EmailVerificationOverrideableConfig,
     ) -> EmailVerificationOverrideableConfig:
         original_email_delivery = original_config.email_delivery
+        original_get_email = original_config.get_email_for_recipe_user_id
+
+        async def get_email_for_recipe_user_id(recipe_user_id: RecipeUserId, user_context: UserContext):
+            from supertokens_python.asyncio import get_user
+
+            if original_get_email is not None:
+                supplied = await original_get_email(recipe_user_id, user_context)
+                if not isinstance(supplied, UnknownUserIdError):
+                    return supplied
+            id_ = recipe_user_id.get_as_string()
+            user = await get_user(id_, user_context)
+            if user and not any(method.recipe_user_id.get_as_string() == id_ for method in user.login_methods):
+                try:
+                    await assert_not_retired_primary_recipe(id_, user, user_context)
+                except DisconnectedSignInMethodError as error:
+                    if error.code == "SIGN_IN_METHOD_DISCONNECTED":
+                        raise UnauthorisedError(error.code, True) from error
+                    raise
+            return UnknownUserIdError()
 
         def email_override(
             original: EmailDeliveryInterface[EmailTemplateVars],
@@ -1734,6 +2140,7 @@ def _emailverification_config_override(config: RowndPluginConfig):
             service=original_email_delivery.service if original_email_delivery else None,
             override=email_override,
         )
+        original_config.get_email_for_recipe_user_id = get_email_for_recipe_user_id
         return original_config
 
     return override
@@ -1917,6 +2324,29 @@ def _accountlinking_config_override(config: RowndPluginConfig):
 
             if config.metadata_mode == "canonical" or user_context.get("rowndDisableAutomaticAccountLinking") is True:
                 return ShouldNotAutomaticallyLink()
+            candidate = new_account_info.third_party
+            if candidate is not None and real_provider(candidate.id) and (user is not None or session_ is not None):
+                owner_id = user.id if user is not None else cast(SessionContainer, session_).get_user_id(user_context)
+                try:
+                    gate = await read_policy_gate(owner_id, user_context, user=user)
+                    if gate.policy:
+                        assert_identity_allowed_by_owner(tenant_id, candidate.id, candidate.user_id, gate.policy, gate.owner.id)
+                    operation = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
+                    if operation and operation.checked_identity == (tenant_id, candidate.id, candidate.user_id) and user is not None:
+                        recipe = operation.standalone_candidate
+                        supplied = new_account_info.recipe_user_id
+                        if supplied is not None and supplied.get_as_string() != recipe:
+                            await get_user(supplied.get_as_string(), user_context)
+                            recipe = operation.standalone_candidate
+                            if recipe != supplied.get_as_string():
+                                recipe = None
+                        if recipe is not None:
+                            operation.automatic_link = (owner_id, recipe)
+                except DisconnectedSignInMethodError as error:
+                    log_policy_event("rownd_disconnect_auth_denied", error.code, "automatic_link", owner_id)
+                    if error.code == "SIGN_IN_METHOD_DISCONNECTED":
+                        return ShouldNotAutomaticallyLink()
+                    raise
             if session_:
                 current_user = await get_user(session_.get_user_id(user_context), user_context)
                 if has_only_guest_login_methods(current_user):
@@ -1953,6 +2383,104 @@ def _accountlinking_config_override(config: RowndPluginConfig):
 
         original_config.should_do_automatic_account_linking = should_do_automatic_account_linking
         return original_config
+
+    return override
+
+
+def _accountlinking_function_override():
+    def override(original: AccountLinkingRecipeInterface) -> AccountLinkingRecipeInterface:
+        original_link = original.link_accounts
+        original_delete = original.delete_user
+        original_get_user = original.get_user
+
+        async def get_user_snapshot(user_id: str, user_context: UserContext):
+            user = await original_get_user(user_id, user_context)
+            operation = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
+            if operation and operation.checked_identity and user and not user.is_primary_user and len(user.login_methods) == 1:
+                # The SDK drops tenant membership (and, for session linking, the
+                # recipe ID) from its hook input. Keep the matching Core snapshot.
+                tenant, provider, subject = operation.checked_identity
+                method = user.login_methods[0]
+                if (
+                    method.recipe_id == "thirdparty" and method.tenant_ids == [tenant] and method.third_party is not None
+                    and (method.third_party.id, method.third_party.user_id) == (provider, subject)
+                    and user_id == method.recipe_user_id.get_as_string()
+                ):
+                    operation.standalone_candidate = user_id
+            return user
+
+        async def link_accounts(recipe_user_id: RecipeUserId, primary_user_id: str, user_context: UserContext):
+            from supertokens_python.asyncio import get_user
+
+            try:
+                id_ = recipe_user_id.get_as_string()
+                issuance = get_operation(user_context, PASSWORDLESS_LINK_CANDIDATE, PasswordlessIssuance)
+                if issuance is not None:
+                    for owner, presence in issuance.inspections.items():
+                        candidate = presence["user"]
+                        if owner != primary_user_id and candidate and any(
+                            method.recipe_user_id.get_as_string() == id_ for method in candidate.login_methods
+                        ) and (await read_policy_gate(owner, user_context, presence=presence)).policy:
+                            raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
+                    session = issuance.linking_session
+                    if session is not None and session.get_user_id(user_context) == primary_user_id:
+                        user = await get_user(primary_user_id, user_context)
+                        recipe = session.get_recipe_user_id(user_context)
+                        method = next((
+                            method for method in user.login_methods if method.recipe_user_id.get_as_string() == recipe.get_as_string()
+                        ), None) if user else None
+                        if not method or not method.third_party or method.third_party.id not in (GUEST_AUTH_METHOD_ID, INSTANT_AUTH_METHOD_ID):
+                            gate, _ = await check_sign_in_method_authentication(
+                                primary_user_id, recipe, session.get_tenant_id(user_context), user_context, user=user,
+                            )
+                            if gate.policy and not await session_asyncio.get_session_information(session.get_handle(user_context), user_context):
+                                raise UnauthorisedError("Session was revoked", True)
+                    return await original_link(recipe_user_id, primary_user_id, user_context)
+                operation = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
+                if operation and operation.automatic_link == (primary_user_id, id_):
+                    await assert_standalone_link_candidate_has_no_policy(id_, user_context)
+                    return await original_link(recipe_user_id, primary_user_id, user_context)
+                confirm = await assert_sign_in_method_link_allowed(primary_user_id, recipe_user_id, user_context)
+                result = await original_link(recipe_user_id, primary_user_id, user_context)
+                if confirm and isinstance(result, LinkAccountsOkResult):
+                    await confirm(result.user)
+                return result
+            except DisconnectedSignInMethodError as error:
+                log_policy_event("rownd_disconnect_auth_denied", error.code, "link_accounts", primary_user_id)
+                raise
+
+        async def delete_user(user_id: str, remove_all_linked_accounts: bool, user_context: UserContext):
+            return await delete_user_and_sign_in_method_policy(
+                user_id, remove_all_linked_accounts, user_context, original_delete,
+            )
+
+        original.link_accounts = link_accounts
+        original.delete_user = delete_user
+        original.get_user = get_user_snapshot
+        return original
+
+    return override
+
+
+def _multitenancy_function_override():
+    def override(original: MultitenancyRecipeInterface) -> MultitenancyRecipeInterface:
+        original_associate = original.associate_user_to_tenant
+
+        async def associate_user_to_tenant(tenant_id: str, recipe_user_id: RecipeUserId, user_context: UserContext):
+            try:
+                await assert_sign_in_method_tenant_association_allowed(recipe_user_id, tenant_id, user_context)
+                result = await original_associate(tenant_id, recipe_user_id, user_context)
+                if isinstance(result, AssociateUserToTenantOkResult):
+                    await assert_sign_in_method_tenant_association_allowed(
+                        recipe_user_id, tenant_id, create_uncached_user_context(user_context),
+                    )
+                return result
+            except DisconnectedSignInMethodError as error:
+                log_policy_event("rownd_disconnect_auth_denied", error.code, "associate_tenant", recipe_user_id.get_as_string())
+                raise
+
+        original.associate_user_to_tenant = associate_user_to_tenant
+        return original
 
     return override
 

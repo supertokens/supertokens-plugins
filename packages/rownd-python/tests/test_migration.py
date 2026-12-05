@@ -837,6 +837,9 @@ async def test_raw_provider_overlap_requires_exact_positive_provenance(monkeypat
     monkeypatch.setattr(repository, "get_raw_user_metadata", AsyncMock(return_value=metadata))
     monkeypatch.setattr(repository, "inspect_linked_user_metadata", AsyncMock(return_value={
         "rownd_metadata_source_user_id": "rownd-1",
+        "primary_user_id": "rownd-1",
+        "linked_metadata": [],
+        "sdk_metadata": metadata,
     }))
     state = await repository.read_fresh_migration_snapshot(identity_source, {})
     assert state.mapping.raw_id_inspection.same_identity_graph is (provenance == "rownd-1")

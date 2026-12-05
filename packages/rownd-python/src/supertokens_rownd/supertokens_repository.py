@@ -82,6 +82,7 @@ from .config import (
     get_metadata_mode,
 )
 from .errors import (
+    DisconnectedSignInMethodError,
     EMAIL_CHANGE_CLEANUP_INCOMPLETE_MESSAGE,
     EMAIL_CHANGE_COMPLETION_FAILED_MESSAGE,
     MigrationError,
@@ -89,6 +90,10 @@ from .errors import (
     RowndEmailChangeError,
     RowndEmailChangeSessionsRevokedError,
     RowndPluginError,
+)
+from .disconnected_sign_in_identities import (
+    PolicyPresence, assert_no_disconnected_sign_in_methods, assert_no_disconnected_sign_in_methods_at_internal_owner,
+    assert_no_policy_in_metadata, assert_sign_in_identity_not_indexed, is_disconnected_sign_in_method_metadata_key,
 )
 from .logger import log_debug, log_warning
 from .profile_read import ProfileReadOperation
@@ -425,6 +430,12 @@ async def read_fresh_migration_snapshot(
         metadata_inspection = (
             await inspect_linked_user_metadata(user_id, inspection_context, user) if user else None
         )
+        literal_metadata = await get_raw_user_metadata(user_id, inspection_context) if user else {}
+        assert_no_policy_in_metadata(user_id, literal_metadata)
+        if metadata_inspection is not None and user is not None:
+            for id_, row in metadata_inspection["linked_metadata"]:
+                assert_no_policy_in_metadata(metadata_inspection["primary_user_id"] if id_ == user.id else id_, row)
+            assert_no_policy_in_metadata(metadata_inspection["primary_user_id"], metadata_inspection["sdk_metadata"] or {})
         metadata_source_user_id = cast(
             str,
             metadata_inspection.get("rownd_metadata_source_user_id")
@@ -432,7 +443,7 @@ async def read_fresh_migration_snapshot(
             else user_id,
         ) or user_id
         target_metadata = validate_migration_metadata(
-            await get_raw_user_metadata(user_id, inspection_context) if user else {},
+            literal_metadata,
             source.tenant_id,
         )
         source_metadata = (
@@ -778,6 +789,8 @@ async def migrate_rownd_user_and_create_session(
             durable = await read_fresh_migration_snapshot(
                 source.snapshot, user_context, pinned_target
             )
+        except DisconnectedSignInMethodError:
+            raise
         except Exception as error:
             if (
                 isinstance(error, MigrationError)
@@ -839,6 +852,8 @@ async def migrate_rownd_user_and_create_session(
             )
             if changed_source is not None:
                 transition_source_epoch(changed_source)
+        except DisconnectedSignInMethodError:
+            raise
         except Exception as error:
             if (
                 isinstance(error, MigrationError)
@@ -862,6 +877,8 @@ async def migrate_rownd_user_and_create_session(
             )
             final_disposition = classify_migration_snapshot(final_snapshot, pinned_target)
             record_disposition(final_disposition)
+        except DisconnectedSignInMethodError:
+            raise
         except Exception as error:
             reason = (
                 MigrationErrorReason.CORE_UNAVAILABLE
@@ -945,7 +962,7 @@ async def migrate_rownd_user_and_create_session(
                     target_user, tenant_id, user_context, source.snapshot
                 )
                 await repair_provider_lifecycle(source, completed_target, user_context, read_fresh_source)
-            except MigrationError:
+            except (DisconnectedSignInMethodError, MigrationError):
                 raise
             except Exception as error:
                 reason = (
@@ -990,7 +1007,7 @@ async def migrate_rownd_user_and_create_session(
                 {},
                 create_derived_user_context(user_context, {"rowndAppVariantId": app_variant_id}),
             )
-    except MigrationError:
+    except (DisconnectedSignInMethodError, MigrationError):
         scrub_migration_session_response(response, request)
         raise
     except Exception as err:
@@ -1140,11 +1157,6 @@ class LinkedMetadataInspection(LinkedMetadataProjection):
     sdk_metadata: Optional[JsonDict]
 
 
-class PresentationMetadataInspection(TypedDict):
-    user: Optional[User]
-    combined_metadata: JsonDict
-
-
 def combine_linked_metadata(
     primary_user_id: str,
     primary_metadata: JsonDict,
@@ -1185,6 +1197,7 @@ def combine_linked_metadata(
         for key, value in metadata.items():
             if (
                 key in _LINKED_OPERATIONAL_METADATA_FIELDS
+                or is_disconnected_sign_in_method_metadata_key(key)
                 or (canonical and rownd_compatibility.is_canonical_reserved_metadata_key(key))
                 or key == "original_rownd_user"
                 or key in authoritative_fields
@@ -1474,7 +1487,7 @@ async def inspect_user_presentation_metadata(
     *,
     operation: Optional[ProfileReadOperation] = None,
     config: Optional[RowndPluginConfig] = None,
-) -> PresentationMetadataInspection:
+) -> PolicyPresence:
     if get_metadata_mode(config) != "canonical":
         return await inspect_linked_user_metadata(
             user_id, user_context, user_override=user_override, operation=operation,
@@ -1486,7 +1499,8 @@ async def inspect_user_presentation_metadata(
             await operation.read("user", user_id, lambda: get_user(user_id, user_context))
         )
     if user is None:
-        return {"user": None, "combined_metadata": {}}
+        return {"user": None, "primary_user_id": user_id, "primary_metadata": {}, "combined_metadata": {},
+                "linked_metadata": [], "sdk_metadata": None}
     sdk_user_id = user.id
     metadata = (
         await get_raw_user_metadata(sdk_user_id, user_context) if operation is None else
@@ -1494,7 +1508,8 @@ async def inspect_user_presentation_metadata(
             "metadata", sdk_user_id, lambda: get_raw_user_metadata(sdk_user_id, user_context)
         )
     )
-    return {"user": user, "combined_metadata": metadata}
+    return {"user": user, "primary_user_id": sdk_user_id, "primary_metadata": metadata, "combined_metadata": metadata,
+            "linked_metadata": [], "sdk_metadata": metadata}
 
 
 async def mirror_compatibility_presentation_write(
@@ -1586,7 +1601,7 @@ async def update_primary_user_metadata(
     updates = {
         key: value
         for key, value in metadata_update.items()
-        if key != "rownd_profile_authoritative_fields"
+        if key != "rownd_profile_authoritative_fields" and not is_disconnected_sign_in_method_metadata_key(key)
     }
     profile_fields = (
         [
@@ -1640,9 +1655,14 @@ async def replace_primary_user_metadata(
 ) -> None:
     mapping = await get_primary_user_mapping(user_id, user_context)
     primary_user_id = mapping.supertokens_user_id if mapping else user_id
-    await usermetadata_asyncio.clear_user_metadata(primary_user_id, user_context)
-    if metadata:
-        await usermetadata_asyncio.update_user_metadata(primary_user_id, metadata, user_context)
+    current = await get_raw_user_metadata(primary_user_id, create_uncached_user_context(user_context or {}))
+    # Clearing the row would also erase independently published disconnect intent.
+    patch = {
+        key: metadata.get(key) for key in current.keys() | metadata.keys()
+        if not is_disconnected_sign_in_method_metadata_key(key) and current.get(key) != metadata.get(key)
+    }
+    if patch:
+        await usermetadata_asyncio.update_user_metadata(primary_user_id, patch, user_context)
 
 
 async def update_user_metadata(
@@ -1821,6 +1841,7 @@ async def build_rownd_session_and_anonymous_claims(
     creating: bool = False,
     *,
     user_snapshot: Optional[User] = None,
+    inspect_policy: Optional[Callable[[PolicyPresence], Awaitable[None]]] = None,
 ) -> Tuple[JsonDict, JsonDict]:
     from .session_authentication import session_authentication_origin
     from .migration_plan import current_session_evidence
@@ -1832,12 +1853,24 @@ async def build_rownd_session_and_anonymous_claims(
     if evidence is not None:
         user = evidence.user()
         metadata = json.loads(evidence.metadata_json)
+        if inspect_policy is not None:
+            rows = {id_: json.loads(raw) for id_, raw in evidence.records}
+            await inspect_policy({
+                "user": user, "primary_user_id": evidence.target, "primary_metadata": rows[evidence.target],
+                "combined_metadata": metadata, "linked_metadata": [
+                    (id_, rows[id_]) for id_ in dict.fromkeys((
+                        evidence.source_id, *(method.recipe_user_id.get_as_string() for method in user.login_methods),
+                    )) if id_ != evidence.target
+                ], "sdk_metadata": rows[user.id],
+            })
     else:
         inspection = await inspect_user_presentation_metadata(
             user_id, user_context, user_snapshot, config=config,
         )
         user = cast(Optional[User], inspection["user"])
         metadata = cast(JsonDict, inspection["combined_metadata"]) if user else {}
+        if inspect_policy is not None:
+            await inspect_policy(inspection)
     origin = await session_authentication_origin(
         user, recipe_user_id, current_payload, user_context, creating
     )
@@ -2038,6 +2071,30 @@ async def import_user(
     supertokens_config: SupertokensConfig,
     user_context: UserContext,
 ) -> JsonDict:
+    imported_metadata = as_json_dict(user_import.get("userMetadata"))
+    if any(is_disconnected_sign_in_method_metadata_key(key) for key in imported_metadata):
+        raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
+    selectors = {
+        id_ for id_ in (optional_string(user_import.get("externalUserId")), get_original_rownd_user_id(imported_metadata))
+        if id_ is not None
+    }
+    for selector in selectors:
+        await assert_no_disconnected_sign_in_methods(selector, user_context)
+    methods = as_json_list(user_import.get("loginMethods"))
+    owners: set[str] = set()
+    for raw_method in methods:
+        method = as_json_dict(raw_method)
+        for tenant_id in as_json_list(method.get("tenantIds", [PUBLIC_TENANT_ID])):
+            if not isinstance(tenant_id, str):
+                continue
+            provider, subject = optional_string(method.get("thirdPartyId")), optional_string(method.get("thirdPartyUserId"))
+            if method.get("recipeId") == "thirdparty" and provider and subject:
+                await assert_sign_in_identity_not_indexed(tenant_id, provider, subject, user_context)
+            for account_info in import_method_account_infos(method):
+                clear_supertokens_core_call_cache(user_context)
+                owners.update(user.id for user in await list_users_by_account_info(tenant_id, account_info, False, user_context))
+    for owner in owners:
+        await assert_no_disconnected_sign_in_methods(owner, user_context)
     headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
     if supertokens_config.api_key:
         headers["api-key"] = supertokens_config.api_key
@@ -2086,7 +2143,13 @@ async def import_user(
 
     try:
         # No transport retries: a timed-out write may have committed. Reconciliation must inspect.
-        return await asyncio.wait_for(perform_request(), timeout=_BULK_IMPORT_TOTAL_TIMEOUT_SECONDS)
+        imported = await asyncio.wait_for(perform_request(), timeout=_BULK_IMPORT_TOTAL_TIMEOUT_SECONDS)
+        clear_supertokens_core_call_cache(user_context)
+        if id_ := optional_string(imported.get("id")):
+            selectors.add(id_)
+        for id_ in selectors | owners:
+            await assert_no_disconnected_sign_in_methods(id_, user_context)
+        return imported
     except (httpx.RequestError, asyncio.TimeoutError):
         raise MigrationError(MigrationErrorReason.CORE_UNAVAILABLE, "bulk_import") from None
     finally:
@@ -2236,6 +2299,7 @@ async def create_missing_login_method(
         email = optional_string(method_import.get("email"))
         if not third_party_id or not third_party_user_id or not email:
             raise RuntimeError("Migrated third-party login method is incomplete")
+        await assert_sign_in_identity_not_indexed(tenant_id, third_party_id, third_party_user_id, reconciliation_context)
         result = await thirdparty_asyncio.manually_create_or_update_user(
             tenant_id=tenant_id,
             third_party_id=third_party_id,
@@ -3373,6 +3437,8 @@ async def reconcile_rownd_user_with_existing_login_methods(
     foreign_owners = [
         owner_info for owner_info in inspected_owners if owner_info[3] != target_supertokens_user_id
     ]
+    for owner_id in {target_supertokens_user_id, *(entry[3] for entry in foreign_owners)}:
+        await assert_no_disconnected_sign_in_methods_at_internal_owner(owner_id, user_context, fresh=True)
     can_link_verified_email_owners = (
         bool(third_party_matches)
         and all(
@@ -5058,6 +5124,28 @@ def classify_email_credential(
     )
 
 
+def _has_passwordless_email(user: User, tenant_id: str, email: str) -> bool:
+    return any(
+        method.recipe_id == "passwordless" and tenant_id in method.tenant_ids and method.has_same_email_as(email)
+        for method in user.login_methods
+    )
+
+
+async def inspect_passwordless_authentication_candidates(
+    tenant_id: str, email: str, user_context: UserContext,
+) -> dict[str, PolicyPresence]:
+    normalized = normalize_email(email)
+    if not normalized:
+        return {}
+    # Match the SDK's pre-auth lookup so it can reuse this request's Core result.
+    users = await list_users_by_account_info(tenant_id, AccountInfoInput(email=normalized), True, user_context)
+    candidates: dict[str, PolicyPresence] = {}
+    for user in users:
+        if _has_passwordless_email(user, tenant_id, normalized):
+            candidates[user.id] = await inspect_linked_user_metadata(user.id, user_context, user)
+    return candidates
+
+
 async def authorize_passwordless_email(
     tenant_id: str,
     email: str,
@@ -5065,6 +5153,8 @@ async def authorize_passwordless_email(
     consumed_recipe_user_id: Optional[str] = None,
     expected_owner_user_id: Optional[str] = None,
 ) -> EmailCredentialAuthorization:
+    from .authentication_operation import PASSWORDLESS_ISSUANCE, PasswordlessIssuance, get_operation
+
     clear_supertokens_core_call_cache(user_context)
     normalized_email = normalize_email(email)
     if not normalized_email:
@@ -5075,6 +5165,7 @@ async def authorize_passwordless_email(
         tenant_id, AccountInfoInput(email=normalized_email), False, user_context
     )
     owners_by_id = {owner.id: owner for owner in owners}
+    issuance = get_operation(user_context, PASSWORDLESS_ISSUANCE, PasswordlessIssuance)
     if not owners_by_id:
         if consumed_recipe_user_id is not None:
             return EmailCredentialAuthorization(
@@ -5084,6 +5175,10 @@ async def authorize_passwordless_email(
             EmailCredentialState.ALLOW, EmailCredentialReason.NO_OWNER
         )
     if len(owners_by_id) != 1:
+        if issuance:
+            for candidate in owners_by_id.values():
+                if _has_passwordless_email(candidate, tenant_id, normalized_email):
+                    issuance.inspections[candidate.id] = await inspect_linked_user_metadata(candidate.id, user_context, candidate)
         return EmailCredentialAuthorization(
             EmailCredentialState.AMBIGUOUS, EmailCredentialReason.MULTIPLE_OWNERS
         )
@@ -5103,6 +5198,8 @@ async def authorize_passwordless_email(
                     raise email_ownership_conflict()
                 owner = refreshed_owner
     inspection = await inspect_linked_user_metadata(owner.id, user_context, owner)
+    if issuance and _has_passwordless_email(owner, tenant_id, normalized_email):
+        issuance.inspections[owner.id] = inspection
     inspected_user = cast(Optional[User], inspection["user"])
     primary_user_id = cast(str, inspection["primary_user_id"])
     expected_primary_user_id = expected_owner_user_id

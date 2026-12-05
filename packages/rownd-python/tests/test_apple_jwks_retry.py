@@ -58,7 +58,9 @@ async def test_thirdparty_api_retries_only_user_info_with_same_tokens_and_contex
     api = _thirdparty_api_override(RowndPluginConfig())(
         cast(Any, SimpleNamespace(sign_in_up_post=sign_in_up_post))
     )
-    options = cast(Any, SimpleNamespace(request=SimpleNamespace(get_query_param=lambda _: None)))
+    options = cast(Any, SimpleNamespace(request=SimpleNamespace(
+        get_query_param=lambda _: None, get_session=lambda: None, set_session_as_none=lambda: None,
+    ), response=object()))
     assert await api.sign_in_up_post(provider, None, None, None, None, "public", options, {}) is user_info
     exchange.assert_awaited_once()
     assert get_user_info.await_count == 3

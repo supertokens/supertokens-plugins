@@ -201,11 +201,29 @@ def _validate_owner(inspection: repository.LinkedMetadataInspection, destination
 def plan_canonical_republish(
     inspection: repository.LinkedMetadataInspection, destination: JsonDict,
 ) -> JsonDict:
+    from .disconnected_sign_in_identities import merge_sign_in_method_policy, sign_in_method_policy_fields
+    from .errors import DisconnectedSignInMethodError
+
     _validate_owner(inspection, destination)
     user = cast(User, inspection["user"])
     presentation = compatibility.get_canonical_presentation_metadata(inspection["combined_metadata"])
     existing = compatibility.get_canonical_presentation_metadata(destination)
     patch: JsonDict = {}
+    for id_, raw in inspection["linked_metadata"]:
+        if id_ != user.id and any(
+            isinstance(value, dict) and isinstance(value.get("userId"), str)
+            and value["userId"] != inspection["primary_user_id"]
+            for value in sign_in_method_policy_fields(raw).values()
+        ):
+            _refuse("linked-sign-in-method-policy")
+    try:
+        policy = merge_sign_in_method_policy(inspection["primary_user_id"], inspection["primary_metadata"], destination)
+    except DisconnectedSignInMethodError:
+        _refuse("conflicting-sign-in-method-policy")
+    for key, value in policy.items():
+        if value is None or isinstance(value, dict) and "providerUserId" in value:
+            _refuse("unrepresentable-sign-in-method-policy")
+        patch[key] = value
     for key, value in presentation.items():
         if value is None:
             # Core deletes a top-level key written as null; it cannot create a literal null.

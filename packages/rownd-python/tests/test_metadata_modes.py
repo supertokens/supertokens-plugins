@@ -359,7 +359,7 @@ async def test_automatic_linking_only_disabled_in_canonical(mode):
     original = AsyncMock(return_value=object())
     config = cast(Any, SimpleNamespace(should_do_automatic_account_linking=original))
     override = _accountlinking_config_override(settings(mode))(config)
-    account_info = cast(Any, SimpleNamespace(email=None))
+    account_info = cast(Any, SimpleNamespace(email=None, third_party=None))
     should_link = override.should_do_automatic_account_linking
     assert should_link is not None
     result = await should_link(account_info, None, None, "public", {})

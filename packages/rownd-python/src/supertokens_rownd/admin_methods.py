@@ -154,6 +154,8 @@ async def validate_method_recovery(store: AdministrativeCore, plan: dict[str, An
 
 async def plan_methods(store: AdministrativeCore, target: str, source: dict[str, Any],
                        profile: dict[str, Any], users: list[Any]) -> list[dict[str, Any]]:
+    from .disconnected_sign_in_identities import assert_no_policy_in_metadata
+
     methods = {}
     histories = []
     for user in users:
@@ -162,6 +164,7 @@ async def plan_methods(store: AdministrativeCore, target: str, source: dict[str,
             methods[recipe_id] = method
             for literal in {recipe_id, method.recipe_user_id.get_as_string()}:
                 raw = await store.raw(literal)
+                assert_no_policy_in_metadata(recipe_id, raw)
                 if raw.get("rownd_pending_verification") not in (None, []):
                     raise AdministrativePolicyError("CANONICAL_EMAIL_POLICY")
                 if isinstance(raw.get("original_rownd_user"), dict):
@@ -171,6 +174,7 @@ async def plan_methods(store: AdministrativeCore, target: str, source: dict[str,
     desired = source["loginMethods"]
     contact = profile["data"].get("email", "").lower()
     target_metadata = await store.raw(target)
+    assert_no_policy_in_metadata(target, target_metadata)
     histories.extend(successful_profiles(target_metadata, store.tenant_id, source["externalUserId"]))
     previous = target_metadata.get(METHOD_KEY)
     finalization = target_metadata.get("rownd_migration_admin_finalization")

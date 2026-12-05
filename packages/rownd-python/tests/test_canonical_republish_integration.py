@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from importlib import import_module
+from typing import cast
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -15,7 +16,9 @@ from conftest import auth_headers, make_client, reset_st
 from supertokens_rownd import reconcile_user
 from supertokens_rownd import supertokens_repository as repo
 from supertokens_rownd.admin_finalization import FINAL_KEY
-from supertokens_rownd.canonical_republish import project_presentation
+from supertokens_rownd.canonical_republish import (
+    CanonicalRepublishRefusal, plan_canonical_republish, project_presentation, republish_canonical_presentation,
+)
 from supertokens_rownd.config import get_active_rownd_config
 from test_profile_read_integration import METADATA, PROFILE, core_calls as core_calls
 
@@ -56,6 +59,38 @@ async def assert_session(response, user_id: str):
     session = await sessions.get_session_without_request_response(access_token)
     assert session is not None and session.get_user_id() == user_id
     return access_token
+
+
+async def test_republish_copies_literal_disconnect_policy_and_refuses_unsafe_rows(core_url, rownd_client):
+    from supertokens_rownd.disconnected_sign_in_identities import POLICY_PREFIX, sign_in_identity_hash
+
+    client = make_client(core_url, rownd_client, plugin_config={"metadata_mode": "dual-write"})
+    user_id, _ = rownd_profile(rownd_client)
+    await assert_session(client.post(MIGRATE, headers=auth_headers("rownd-jwt")), user_id)
+    mapping = await get_user_id_mapping(user_id, "EXTERNAL")
+    assert isinstance(mapping, GetUserIdMappingOkResult)
+    owner = mapping.supertokens_user_id
+    hash_ = sign_in_identity_hash("public", "google", "subject")
+    key = POLICY_PREFIX + hash_
+    record = {"version": 1, "userId": owner, "recipeUserId": "retired-recipe", "tenantId": "public",
+              "providerId": "google", "identityHash": hash_}
+    await metadata.update_user_metadata(owner, {key: record})
+    result = await republish_canonical_presentation(user_id, {}, get_active_rownd_config())
+    assert result["status"] == "PUBLISHED", result
+    assert (await metadata.get_user_metadata(user_id)).metadata[key] == record
+    inspection = await repo.inspect_linked_user_metadata(user_id)
+    destination = (await metadata.get_user_metadata(user_id)).metadata
+    for reason, changes in (
+        ("linked-sign-in-method-policy", {"linked_metadata": [*inspection["linked_metadata"], ("donor", {key: {**record, "userId": "donor"}})]}),
+        ("unrepresentable-sign-in-method-policy", {"primary_metadata": {**inspection["primary_metadata"], POLICY_PREFIX + "null": None}}),
+        ("unrepresentable-sign-in-method-policy", {"primary_metadata": {**inspection["primary_metadata"], POLICY_PREFIX + "legacy": {"providerUserId": "raw-subject"}}}),
+        ("conflicting-sign-in-method-policy", {"primary_metadata": {**inspection["primary_metadata"], key: {**record, "tenantId": "other"}}}),
+    ):
+        candidate = cast(repo.LinkedMetadataInspection, {**inspection, **changes})
+        if "primary_metadata" in changes and candidate["rownd_metadata_source_user_id"] == owner:
+            candidate["rownd_metadata_source_metadata"] = candidate["primary_metadata"]
+        with pytest.raises(CanonicalRepublishRefusal, match=reason):
+            plan_canonical_republish(candidate, destination)
 
 
 @pytest.mark.parametrize("existing", [False, True])

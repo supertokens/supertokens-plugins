@@ -1,26 +1,146 @@
 from __future__ import annotations
 
 import json
+import math
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Awaitable, Callable, Iterator, Optional, cast
+from uuid import uuid4
 
+from supertokens_python import asyncio as core
+from supertokens_python.interfaces import GetUserIdMappingOkResult
 from supertokens_python.recipe.emailverification import EmailVerificationClaim
+from supertokens_python.recipe.session import SessionContainer
 from supertokens_python.recipe.session import asyncio as session_asyncio
 from supertokens_python.recipe.session.interfaces import ClaimsValidationResult
 from supertokens_python.types import LoginMethod, User
 from supertokens_python.types.base import UserContext
+from supertokens_python.utils import get_timestamp_ms
 
-from .errors import RowndEmailChangeError, RowndPluginError
+from .constants import PASSWORDLESS_RECEIPT_BINDING
+from .errors import RowndEmailChangeError, RowndPluginError, RowndSignInMethodError
 from .types import JsonDict
 
 SESSION_AUTHENTICATION_KEY = "rownd_session_authentication"
+PASSWORDLESS_AUTHENTICATION_RECEIPT = "rownd_passwordless_authentication_receipt"
+SIGN_IN_METHOD_AUTHENTICATION_MAX_AGE_MS = 600_000
 _proven_authentication: ContextVar[bool] = ContextVar("rownd_proven_authentication", default=False)
 _owner_plan_validator: Optional[Callable[[JsonDict, UserContext], Awaitable[None]]] = None
 _owner_plan_reader: Optional[Callable[[JsonDict], Optional[JsonDict]]] = None
 _verified_email_destination: ContextVar[Optional[tuple[str, str]]] = ContextVar(
     "rownd_verified_email_destination", default=None
 )
+
+
+@dataclass(frozen=True)
+class PasswordlessAuthentication:
+    recipe_user_id: str
+    email: str
+    authenticated_at: int
+
+
+@dataclass(frozen=True)
+class ValidatedPasswordlessAuthentication:
+    user_id: str
+    tenant_id: str
+    recipe_user_id: str
+    session_handle: str
+    email: str
+    authenticated_at: int | float
+    session_expires_at: int
+
+
+def _retained_authentication_required(email: str) -> RowndSignInMethodError:
+    return RowndSignInMethodError(
+        "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED", 403,
+        "Sign out and sign in with the retained email before disconnecting this method.",
+        {"method": "email", "identifier": email},
+    )
+
+
+def assert_retained_passwordless_authentication_fresh(proof: ValidatedPasswordlessAuthentication) -> None:
+    now = get_timestamp_ms()
+    if (
+        not math.isfinite(proof.authenticated_at) or proof.authenticated_at > now
+        or now - proof.authenticated_at >= SIGN_IN_METHOD_AUTHENTICATION_MAX_AGE_MS
+        or not math.isfinite(proof.session_expires_at) or proof.session_expires_at <= now
+    ):
+        raise _retained_authentication_required(proof.email)
+
+
+async def immutable_recipe_user_id(id_: str, context: UserContext) -> str:
+    mapping = await core.get_user_id_mapping(id_, "EXTERNAL", context)
+    return mapping.supertokens_user_id if isinstance(mapping, GetUserIdMappingOkResult) else id_
+
+
+def passwordless_session_receipt(
+    user: Optional[User], metadata: JsonDict, session_recipe_id: str,
+    tenant_id: str, consumed: PasswordlessAuthentication,
+) -> Optional[tuple[JsonDict, JsonDict]]:
+    from .rownd_compatibility import resolve_canonical_email_for_tenant
+
+    recipe_id = consumed.recipe_user_id
+    if not user or recipe_id != session_recipe_id:
+        return None
+    email = consumed.email.strip().lower()
+    method = next((method for method in user.login_methods if
+                   method.recipe_id == "passwordless" and method.recipe_user_id.get_as_string() == recipe_id
+                   and tenant_id in method.tenant_ids), None)
+    if not method or not method.verified or not method.email or method.email.strip().lower() != email:
+        return None
+    canonical = resolve_canonical_email_for_tenant(user, metadata, tenant_id, passwordless_only=True)
+    if canonical["status"] != "SELECTED" or canonical["recipe_user_ids"] != [recipe_id]:
+        return None
+    # Core assigns the handle on creation. Bind the receipt to the signed token instead.
+    binding = str(uuid4())
+    return {PASSWORDLESS_RECEIPT_BINDING: binding}, {PASSWORDLESS_AUTHENTICATION_RECEIPT: {
+        "version": 2, "userId": user.id, "tenantId": tenant_id, "recipeUserId": recipe_id,
+        "email": email, "authenticatedAt": consumed.authenticated_at, "binding": binding,
+    }}
+
+
+async def assert_retained_passwordless_authentication(
+    session: SessionContainer, user_id: str, tenant_id: str, recipe_user_id: str, email: str, context: UserContext,
+) -> ValidatedPasswordlessAuthentication:
+    from .utils import clear_supertokens_core_call_cache
+
+    clear_supertokens_core_call_cache(context)
+    sdk_recipe = session.get_recipe_user_id(context).get_as_string()
+    live_recipe = await immutable_recipe_user_id(sdk_recipe, context)
+    session_owner = session.get_user_id(context)
+    immutable_owner = await immutable_recipe_user_id(session_owner, context)
+    owner = await core.get_user(session_owner, context)
+    expected_owner = owner if user_id == session_owner else await core.get_user(user_id, context)
+    handle = session.get_handle(context)
+    # The database is read after the graph to verify the initiating session still exists.
+    information = await session_asyncio.get_session_information(handle, context)
+    receipt = information.session_data_in_database.get(PASSWORDLESS_AUTHENTICATION_RECEIPT) if information else None
+    if (
+        not information or information.user_id not in (session_owner, immutable_owner)
+        or information.tenant_id != tenant_id or information.session_handle != handle
+        or information.recipe_user_id.get_as_string() != sdk_recipe
+        or not owner or not expected_owner or owner.id != expected_owner.id
+        or not isinstance(receipt, dict) or receipt.get("tenantId") != tenant_id
+        or receipt.get("email") != email.strip().lower()
+        or type(receipt.get("authenticatedAt")) not in (int, float)
+        or session.get_tenant_id(context) != tenant_id or live_recipe != recipe_user_id
+    ):
+        raise _retained_authentication_required(email)
+    version = receipt.get("version")
+    if type(version) is not int or not (
+        version == 1 and receipt.get("userId") == user_id and receipt.get("recipeUserId") == recipe_user_id
+        and receipt.get("sessionHandle") == handle
+        or version == 2 and receipt.get("userId") == owner.id and receipt.get("recipeUserId") == sdk_recipe
+        and isinstance(receipt.get("binding"), str)
+        and receipt["binding"] == session.get_access_token_payload(context).get(PASSWORDLESS_RECEIPT_BINDING)
+    ):
+        raise _retained_authentication_required(email)
+    proof = ValidatedPasswordlessAuthentication(
+        user_id, tenant_id, recipe_user_id, handle, email, receipt["authenticatedAt"], information.expiry,
+    )
+    assert_retained_passwordless_authentication_fresh(proof)
+    return proof
 
 
 @contextmanager

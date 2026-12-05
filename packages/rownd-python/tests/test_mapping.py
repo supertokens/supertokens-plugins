@@ -1618,6 +1618,8 @@ def test_clear_supertokens_core_call_cache_handles_known_cache_keys():
 async def test_existing_thirdparty_owner_is_compared_in_internal_id_space(
     monkeypatch: pytest.MonkeyPatch,
 ):
+    from unittest.mock import AsyncMock
+
     recipe_user_id = RecipeUserId("thirdparty-recipe-user")
     user_context = {"_default": {"coreCallCache": {"mapping": "UNKNOWN_MAPPING_ERROR"}}}
 
@@ -1635,6 +1637,8 @@ async def test_existing_thirdparty_owner_is_compared_in_internal_id_space(
 
     monkeypatch.setattr(impl.thirdparty_asyncio, "manually_create_or_update_user", create_or_update)
     monkeypatch.setattr(impl, "get_user_id_mapping", get_mapping)
+    index_check = AsyncMock()
+    monkeypatch.setattr(impl, "assert_sign_in_identity_not_indexed", index_check)
 
     result = await impl.create_missing_login_method(
         {
@@ -1649,6 +1653,8 @@ async def test_existing_thirdparty_owner_is_compared_in_internal_id_space(
     )
 
     assert result == (recipe_user_id, False)
+    assert index_check.await_args is not None
+    assert index_check.await_args.args[:3] == ("public", "google", "google-user-id")
 
 
 async def test_ensure_primary_user_rejects_concurrent_link_to_foreign_primary(

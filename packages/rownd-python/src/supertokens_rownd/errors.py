@@ -29,6 +29,7 @@ class MigrationErrorReason(str, Enum):
     CORE_UNAVAILABLE = "CORE_UNAVAILABLE"
     CORE_CAPABILITY_REQUIRED = "CORE_CAPABILITY_REQUIRED"
     MIGRATION_INCOMPLETE = "MIGRATION_INCOMPLETE"
+    DISCONNECT_RESTORATION_BLOCKED = "DISCONNECT_RESTORATION_BLOCKED"
     SESSION_CREATION_FAILED = "SESSION_CREATION_FAILED"
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
@@ -41,6 +42,9 @@ class MigrationErrorDetails:
 
 
 MIGRATION_ERROR_DETAILS: Dict[MigrationErrorReason, MigrationErrorDetails] = {
+    MigrationErrorReason.DISCONNECT_RESTORATION_BLOCKED: MigrationErrorDetails(
+        409, False, "Migration and reconciliation are unavailable for accounts with disconnected sign-in methods"
+    ),
     MigrationErrorReason.ROWND_USER_NOT_FOUND: MigrationErrorDetails(
         401, False, "User not found in Rownd"
     ),
@@ -118,6 +122,36 @@ MIGRATION_ERROR_DETAILS: Dict[MigrationErrorReason, MigrationErrorDetails] = {
         500, True, "Migration failed due to an internal error"
     ),
 }
+
+
+class RowndSignInMethodError(Exception):
+    def __init__(
+        self, error_code: str, http_status: Literal[403, 409, 404], message: str,
+        reauthentication: Optional[dict[str, str]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.http_status = http_status
+        self.reauthentication = reauthentication
+
+
+class DisconnectedSignInMethodError(Exception):
+    def __init__(
+        self,
+        code: Literal[
+            "SIGN_IN_METHOD_DISCONNECTED", "DISCONNECT_POLICY_INVALID",
+            "DISCONNECT_OWNER_CHANGED", "DISCONNECT_RESTORATION_BLOCKED",
+        ],
+        owner_id: Optional[str] = None,
+    ) -> None:
+        super().__init__({
+            "SIGN_IN_METHOD_DISCONNECTED": "This sign-in method is disconnected from this account",
+            "DISCONNECT_POLICY_INVALID": "Sign-in method policy requires account review",
+            "DISCONNECT_OWNER_CHANGED": "Sign-in method ownership changed; retry after account review",
+            "DISCONNECT_RESTORATION_BLOCKED": "Migration and reconciliation are unavailable for accounts with disconnected sign-in methods",
+        }[code])
+        self.code = code
+        self.owner_id = owner_id
 
 
 class MigrationError(Exception):

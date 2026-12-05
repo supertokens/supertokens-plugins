@@ -32,12 +32,15 @@ ROWND_JWT_CLAIMS: Mapping[str, str] = MappingProxyType(
 
 JWT_REGISTERED_CLAIMS = frozenset({"iss", "sub", "aud", "exp", "nbf", "iat", "jti"})
 
+PASSWORDLESS_RECEIPT_BINDING = "rownd_passwordless_binding"
+
 RESERVED_SESSION_CLAIMS = frozenset(
     {
         *JWT_REGISTERED_CLAIMS,
         "app_user_id",
         "auth_level",
         "rownd_session_authentication",
+        PASSWORDLESS_RECEIPT_BINDING,
         "is_verified_user",
         "is_anonymous",
         "anonymous_id",

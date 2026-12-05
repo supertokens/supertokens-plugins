@@ -54,6 +54,9 @@ def isolate_lifecycle_in_contract_tests(monkeypatch):
 
 
 ERROR_CONTRACT = {
+    MigrationErrorReason.DISCONNECT_RESTORATION_BLOCKED: (
+        409, False, "Migration and reconciliation are unavailable for accounts with disconnected sign-in methods",
+    ),
     MigrationErrorReason.ROWND_USER_NOT_FOUND: (401, False, "User not found in Rownd"),
     MigrationErrorReason.LEGACY_USER_NOT_FOUND: (
         410, False, "Your previous session could not be restored. Please sign in again."
@@ -232,9 +235,10 @@ async def invoke_migration(
     use_real_repository: bool = False,
     enable_debug_logs: bool = False,
 ) -> tuple[FakeResponse, CapturingTelemetry]:
-    from supertokens_rownd import migration_plan
+    from supertokens_rownd import mapped_session, migration_plan
 
     monkeypatch.setattr(migration_plan, "read_completed_migration", AsyncMock(return_value=None))
+    monkeypatch.setattr(mapped_session, "has_mapped_disconnect_policy", AsyncMock(return_value=False))
     monkeypatch.setattr(implementation, "assert_source_not_superseded_in_phase", AsyncMock())
     monkeypatch.setattr(implementation, "resolve_consolidated_token_owner", AsyncMock(return_value=None))
 

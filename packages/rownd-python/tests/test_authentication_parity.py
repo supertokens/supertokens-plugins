@@ -61,6 +61,10 @@ def linked_user(monkeypatch):
             return_value={
                 "user": user,
                 "combined_metadata": {},
+                "primary_user_id": user.id,
+                "primary_metadata": {},
+                "linked_metadata": [],
+                "sdk_metadata": None,
             }
         ),
     )
@@ -490,19 +494,26 @@ def test_provenance_is_reserved_from_profile_and_configured_claims(linked_user):
 @pytest.mark.parametrize("status", ["GENERAL_ERROR", "OK"])
 @pytest.mark.parametrize("provider", ["google", "instant", "guest"])
 async def test_only_successful_real_provider_attests_authentication(monkeypatch, status, provider):
-    original = SimpleNamespace(
-        sign_in_up_post=AsyncMock(
-            return_value=SimpleNamespace(
-                status=status,
-                user=SimpleNamespace(id="owner"),
-                session=SimpleNamespace(),
+    from supertokens_python.recipe.thirdparty.interfaces import SignInUpPostOkResult
+    from supertokens_rownd.authentication_operation import THIRD_PARTY_AUTHENTICATION, ThirdPartyAuthentication
+
+    user = cast(Any, SimpleNamespace(id="owner"))
+    session = cast(Any, SimpleNamespace(get_user_id=Mock(return_value="owner"), get_tenant_id=Mock(return_value="public")))
+
+    async def sign_in(*args):
+        if status != "OK":
+            return SimpleNamespace(status=status)
+        if provider == "google":
+            args[-1][THIRD_PARTY_AUTHENTICATION].actual = ThirdPartyAuthentication(
+                user, RecipeUserId("recipe"), "public", provider, "subject",
             )
-        )
-    )
+        return SignInUpPostOkResult(user, False, session, {}, cast(Any, {}))
+
+    original = SimpleNamespace(sign_in_up_post=sign_in)
     record = AsyncMock()
     refresh = AsyncMock()
     monkeypatch.setattr(plugin, "record_rownd_app_variant_for_user", record)
-    monkeypatch.setattr(plugin, "_refresh_rownd_session_claims_or_revoke", refresh)
+    monkeypatch.setattr(plugin, "refresh_rownd_session_claims", refresh)
     api = plugin._thirdparty_api_override(RowndPluginConfig())(cast(Any, original))
     await api.sign_in_up_post(
         cast(Any, SimpleNamespace(id=provider)),
@@ -514,7 +525,8 @@ async def test_only_successful_real_provider_attests_authentication(monkeypatch,
         cast(
             Any,
             SimpleNamespace(
-                request=SimpleNamespace(get_query_param=lambda key: None),
+                request=SimpleNamespace(get_query_param=lambda key: None, get_session=lambda: None, set_session_as_none=lambda: None),
+                response=Mock(),
             ),
         ),
         {"provenAuthentication": True},

@@ -28,6 +28,25 @@ def source_for(rownd):
     ))
 
 
+async def test_coordinated_session_runs_policy_gate_with_evidence_rows(core_url, monkeypatch):
+    from supertokens_rownd.authentication_operation import MIGRATION_REQUEST_ID
+    from supertokens_rownd.errors import DisconnectedSignInMethodError
+
+    client, rownd = migrated(core_url)
+    gate = AsyncMock(side_effect=DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED"))
+    monkeypatch.setattr(plugin, "check_sign_in_method_authentication", gate)
+    response = client.post("/auth/plugin/rownd/migrate", headers=auth_headers("synthetic"))
+    assert response.json()["error_code"] == "SIGN_IN_METHOD_DISCONNECTED", response.text
+    assert "st-access-token" not in response.headers
+    assert gate.await_count == 1 and gate.await_args is not None
+    context = gate.await_args.args[3]
+    presence = gate.await_args.kwargs["presence"]
+    assert context[MIGRATION_REQUEST_ID]
+    assert presence["user"].id == rownd.user_id
+    assert presence["primary_metadata"]["rownd_migration_complete"] is True
+    assert presence["sdk_metadata"] is not None
+
+
 async def account_state(rownd_id):
     mapping = await repo.get_user_id_mapping(rownd_id, "EXTERNAL", {})
     assert isinstance(mapping, GetUserIdMappingOkResult)

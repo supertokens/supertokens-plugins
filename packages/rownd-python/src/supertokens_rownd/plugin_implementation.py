@@ -23,8 +23,9 @@ from . import utils
 from .admin_planning import AdministrativePolicyError
 from .admin_validation import resolve_consolidated_token_owner
 from .canonical_republish import republish_after_migration
+from .authentication_operation import MIGRATION_REQUEST_ID
 from .constants import GUEST_AUTH_METHOD_ID, INSTANT_AUTH_METHOD_ID
-from .errors import MigrationError, MigrationErrorReason, RowndEmailChangeError, RowndPluginError
+from .errors import DisconnectedSignInMethodError, MigrationError, MigrationErrorReason, RowndEmailChangeError, RowndPluginError
 from .logger import log_debug, log_warning
 from .migration import create_rownd_identity_snapshot
 from .migration_authority import (
@@ -191,7 +192,7 @@ async def _resolve_consolidated_owner(
         return await resolve_consolidated_token_owner(
             rownd_user_id, tenant_id, user_context, fetch_fresh_profile,
         )
-    except (MigrationError, AdministrativePolicyError):
+    except (DisconnectedSignInMethodError, MigrationError, AdministrativePolicyError):
         raise
     except Exception as error:
         reason = (MigrationErrorReason.CORE_UNAVAILABLE
@@ -261,7 +262,7 @@ async def _create_consolidated_alias_session(
             with suppress(Exception):
                 await session.revoke_session(user_context)
         repository.scrub_migration_session_response(response, request)
-        if isinstance(error, (MigrationError, AdministrativePolicyError)):
+        if isinstance(error, (DisconnectedSignInMethodError, MigrationError, AdministrativePolicyError)):
             raise
         raise MigrationError(MigrationErrorReason.SESSION_CREATION_FAILED, "session_create", error) from error
     migration_state.update(path="consolidated_alias", supertokens_user_id=canonical_id)
@@ -391,10 +392,13 @@ async def handle_migrate(
             ))
 
         stage = "state_inspect"
+        user_context = utils.create_derived_user_context(user_context, {MIGRATION_REQUEST_ID: operation_id})
         from .migration_plan import read_completed_migration, create_completed_session
 
         plan = await read_completed_migration(config, source, user_context)
         owner = None
+        from .mapped_session import create_mapped_session, has_mapped_disconnect_policy
+
         if plan is None:
             # The entry reader already opened this fresh, read-only SDK phase.
             # Keep its literal reads through conservative fallback discovery.
@@ -411,6 +415,11 @@ async def handle_migrate(
                 config, source, owner, request, response, tenant_id, app_variant_id,
                 user_context, migration_state, read_fresh_source, fetch_fresh_profile,
             )
+        elif await has_mapped_disconnect_policy(rownd_user_id, user_context):
+            result = await create_mapped_session(
+                config, rownd_user_id, tenant_id, app_variant_id, request, response, user_context,
+            )
+            migration_state.update(path="already_complete", target_source="mapping", supertokens_user_id=result)
         else:
             await repository.migrate_rownd_user_and_create_session(
                 config,
@@ -438,6 +447,11 @@ async def handle_migrate(
         terminal_retryable = True
         terminal_reason = None
         raise
+    except DisconnectedSignInMethodError as err:
+        terminal_http_status = 409
+        terminal_retryable = False
+        terminal_reason = MigrationErrorReason.DISCONNECT_RESTORATION_BLOCKED
+        return utils.json_response(response, {"status": "ERROR", "error_code": err.code, "message": str(err)}, 409)
     except Exception as err:
         migration_error = (
             err

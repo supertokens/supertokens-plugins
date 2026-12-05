@@ -11,6 +11,7 @@ from .admin_core import AdministrativeCore, same_json
 from .admin_planning import OWNER_PLAN_KEY, AdministrativePolicyError, administrative_source, identity_keys, owner_state_at, read_owner_plan, validate_profile
 from .admin_publication import PUBLICATION_KEY, read_publication
 from .admin_orphan import ORPHAN_KEY
+from .disconnected_sign_in_identities import assert_no_policy_in_metadata
 from .supertokens_repository import login_method_matches_import
 
 
@@ -55,6 +56,8 @@ async def resolve_consolidated_token_owner(
         raise AdministrativePolicyError("Unplanned consolidated alias")
     if rownd_user_id == plan["sourceId"]:
         return None
+    assert_no_policy_in_metadata(target, await store.raw(target))
+    assert_no_policy_in_metadata(target, raw)
     requested_raw = await fetch_fresh_profile(rownd_user_id)
     canonical_raw = await fetch_fresh_profile(plan["sourceId"])
     if requested_raw is None or canonical_raw is None:

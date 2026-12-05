@@ -285,6 +285,7 @@ def make_client(
     passwordless_links: Optional[list[str]] = None,
     raise_server_exceptions: bool = False,
     api_domain: str = "http://testserver",
+    configure_account_linking: bool = False,
 ) -> TestClientWithNoCookieJar:
     app = FastAPI()
     app.add_middleware(get_middleware())
@@ -302,8 +303,13 @@ def make_client(
         **effective_plugin_config,
     )
 
+    async def default_linking(*_):
+        from supertokens_python.recipe.accountlinking.types import ShouldNotAutomaticallyLink
+
+        return ShouldNotAutomaticallyLink()
+
     recipes = [
-        accountlinking.init(),
+        accountlinking.init(should_do_automatic_account_linking=default_linking if configure_account_linking else None),
         session.init(anti_csrf="NONE"),
         usermetadata.init(),
         passwordless.init(

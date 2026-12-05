@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from .admin_core import AdministrativeCore
+from .disconnected_sign_in_identities import assert_no_policy_in_metadata
 
 
 async def inspect_occupied_metadata(store: AdministrativeCore, target: str,
@@ -27,6 +28,7 @@ async def inspect_occupied_metadata(store: AdministrativeCore, target: str,
             continue
         visited.add(literal)
         raw = await store.raw(literal)
+        assert_no_policy_in_metadata(await store.immutable(literal), raw)
         result.update(raw)
         reference = raw.get("rownd_migration_canonical_target", raw.get("rownd_migration_target"))
         if isinstance(reference, str) and reference not in visited:

@@ -14,6 +14,7 @@ from supertokens_rownd import plugin, provider_session
 from supertokens_rownd import plugin_implementation, session_authentication
 from supertokens_rownd import supertokens_repository as repository
 from supertokens_rownd.admin_planning import AdministrativePolicyError
+from supertokens_rownd.authentication_operation import MIGRATION_REQUEST_ID
 from supertokens_rownd.errors import MigrationError, MigrationErrorReason
 from supertokens_rownd.migration import create_rownd_identity_snapshot
 from supertokens_rownd.migration_authority import _bind_authenticated_source
@@ -228,7 +229,10 @@ async def test_alias_resolution_errors_keep_transport_classification_and_cleanup
     assert telemetry.events[0]["stage"] == expected[2]
     if phase == "after":
         create.assert_awaited_once()
-        session.revoke_session.assert_awaited_once_with(context)
+        session.revoke_session.assert_awaited_once()
+        rollback = session.revoke_session.await_args.args[0]
+        assert rollback["_default"] is context["_default"]
+        assert rollback[MIGRATION_REQUEST_ID] == response.body["operationId"]
         scrub.assert_called_once_with(response, request)
     else:
         create.assert_not_awaited()
