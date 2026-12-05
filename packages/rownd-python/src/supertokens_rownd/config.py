@@ -19,6 +19,11 @@ def get_request_config(fallback: RowndPluginConfig) -> RowndPluginConfig:
     return _request_config.get() or fallback
 
 
+def get_metadata_mode(config: Optional[RowndPluginConfig] = None) -> str:
+    config = config or _request_config.get() or _active_config
+    return config.metadata_mode if config is not None else "compatibility"
+
+
 @contextmanager
 def bind_request_config(config: RowndPluginConfig) -> Iterator[None]:
     token = _request_config.set(config)

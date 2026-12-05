@@ -8,15 +8,19 @@ from typing import AbstractSet, Any, Dict, List, Optional, Tuple, cast
 from supertokens_python.recipe.accountlinking.types import AccountInfoWithRecipeId
 from supertokens_python.types import LoginMethod, User
 
-from .config import as_json_dict
+from .config import as_json_dict, get_metadata_mode
 from .constants import (
     DEFAULT_ROWND_SCHEMA,
     GUEST_AUTH_METHOD_ID,
     IDENTITY_USER_DATA_FIELDS,
     INSTANT_AUTH_METHOD_ID,
     INTERNAL_METADATA_FIELDS,
+    PRESENTATION_EMAIL_STATE_FIELDS,
+    PUBLIC_TENANT_ID,
     RESERVED_SESSION_CLAIMS,
+    ROWND_APP_VARIANTS_KEY,
     ROWND_JWT_CLAIMS,
+    ROWND_PROFILE_AUTHORITY_PREFIX,
 )
 from .errors import RowndPluginError
 from .identity import core_phone_number, normalize_optional_identities, provider_subject
@@ -27,20 +31,46 @@ SUPERTOKENS_FAKE_EMAIL_DOMAIN = "stfakeemail.supertokens.com"
 ACTIVITY_METADATA_FIELDS = frozenset({"last_sign_in", "last_active", "last_sign_in_method"})
 
 
-def public_metadata(metadata: JsonDict) -> JsonDict:
-    return {key: value for key, value in metadata.items() if not is_internal_metadata_field(key)}
+def public_metadata(metadata: JsonDict, *, canonical: bool = False) -> JsonDict:
+    return {
+        key: value for key, value in metadata.items()
+        if not is_internal_metadata_field(key, canonical=canonical)
+    }
 
 
 def is_identity_field(field_name: str) -> bool:
     return field_name in IDENTITY_USER_DATA_FIELDS
 
 
-def is_internal_metadata_field(field_name: str) -> bool:
-    return field_name in INTERNAL_METADATA_FIELDS
+def is_canonical_reserved_metadata_key(key: str) -> bool:
+    return key == ROWND_APP_VARIANTS_KEY or key.startswith(ROWND_PROFILE_AUTHORITY_PREFIX)
+
+
+def is_internal_metadata_field(field_name: str, *, canonical: bool = False) -> bool:
+    return field_name in INTERNAL_METADATA_FIELDS or (
+        canonical and is_canonical_reserved_metadata_key(field_name)
+    )
+
+
+def is_internal_write_field(field: str, mode: str) -> bool:
+    return (
+        is_internal_metadata_field(field)
+        or (mode != "compatibility" and is_canonical_reserved_metadata_key(field))
+    )
+
+
+def is_dual_write_identity_deletion(field: str, value: object, mode: str) -> bool:
+    return mode == "dual-write" and value is None and is_identity_field(field)
+
+
+def can_update_meta_field(field: str, value: object, mode: str) -> bool:
+    return not (
+        is_internal_write_field(field, mode) or is_dual_write_identity_deletion(field, value, mode)
+    )
 
 
 def can_update_user_data_field(config: RowndPluginConfig, field_name: str) -> bool:
-    if is_internal_metadata_field(field_name):
+    if is_internal_write_field(field_name, config.metadata_mode):
         return False
     schema_field = config.schema.get(field_name)
     if schema_field is None:
@@ -51,9 +81,11 @@ def can_update_user_data_field(config: RowndPluginConfig, field_name: str) -> bo
     return owned_by != "app" and schema_field.get("read_only") is not True
 
 
-def validate_writable_fields(config: RowndPluginConfig, fields: List[str]) -> Optional[JsonDict]:
-    for field_name in fields:
-        if not can_update_user_data_field(config, field_name):
+def validate_writable_fields(config: RowndPluginConfig, fields: JsonDict) -> Optional[JsonDict]:
+    for field_name, value in fields.items():
+        if not can_update_user_data_field(config, field_name) or is_dual_write_identity_deletion(
+            field_name, value, config.metadata_mode,
+        ):
             return {
                 "status": "ERROR",
                 "code": 403,
@@ -201,27 +233,64 @@ def get_canonical_email_recipe_user_id(metadata: JsonDict, tenant_id: str) -> Op
     return canonical if isinstance(canonical, str) else None
 
 
-def get_authoritative_profile_fields(metadata: JsonDict) -> List[str]:
-    fields = metadata.get("rownd_profile_authoritative_fields")
-    if not isinstance(fields, list):
-        return []
+def get_authoritative_profile_fields(metadata: JsonDict, *, canonical: bool = False) -> List[str]:
+    fields = get_string_list(metadata.get("rownd_profile_authoritative_fields"))
+    if canonical:
+        fields = list(dict.fromkeys([
+            *fields,
+            *(
+                key[len(ROWND_PROFILE_AUTHORITY_PREFIX):] for key, value in metadata.items()
+                if key.startswith(ROWND_PROFILE_AUTHORITY_PREFIX) and value is True
+            ),
+        ]))
     return [
         field
         for field in fields
-        if isinstance(field, str)
-        and not is_internal_metadata_field(field)
+        if not is_internal_metadata_field(field, canonical=canonical)
         and not is_identity_field(field)
     ]
 
 
-def get_rownd_profile_data(metadata: JsonDict) -> JsonDict:
+def get_rownd_profile_data(metadata: JsonDict, *, canonical: bool = False) -> JsonDict:
     data = dict(as_json_dict(as_json_dict(metadata.get("original_rownd_user")).get("data")))
-    for field in get_authoritative_profile_fields(metadata):
-        if field in metadata:
+    for field in get_authoritative_profile_fields(metadata, canonical=canonical):
+        if field not in data:
+            continue
+        if canonical and field not in metadata:
+            data.pop(field, None)
+            continue
+        try:
             data[field] = metadata[field]
-        else:
+        except KeyError:
             data.pop(field, None)
     return data
+
+
+def canonical_original_rownd_user(original: JsonDict) -> JsonDict:
+    return {
+        key: value for key, value in original.items()
+        if key in {"data", "state", "auth_level", "verified_data", "groups", "attributes"}
+    }
+
+
+def get_canonical_presentation_metadata(metadata: JsonDict) -> JsonDict:
+    presentation = {
+        key: value for key, value in metadata.items()
+        if not is_internal_metadata_field(key)
+        or key in (*PRESENTATION_EMAIL_STATE_FIELDS, "rownd_profile_authoritative_fields")
+    }
+    if "original_rownd_user" in metadata:
+        original = metadata["original_rownd_user"]
+        presentation["original_rownd_user"] = (
+            canonical_original_rownd_user(original) if isinstance(original, dict) else original
+        )
+    return presentation
+
+
+def get_string_list(value: object) -> List[str]:
+    if isinstance(value, str):
+        return [value]
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
 
 
 def project_rownd_compat_user(
@@ -234,25 +303,32 @@ def project_rownd_compat_user(
     *,
     include_activity: bool = False,
 ) -> JsonDict:
+    canonical = get_metadata_mode(config) == "canonical"
     original = as_json_dict(metadata.get("original_rownd_user"))
-    original_data = get_rownd_profile_data(metadata)
+    original_data = get_rownd_profile_data(metadata, canonical=canonical)
+    authoritative_fields = set(get_authoritative_profile_fields(metadata, canonical=canonical))
     verified_data = {
         key: value
         for key, value in as_json_dict(original.get("verified_data")).items()
-        if key not in {"email", "google_id", "apple_id"} and not is_internal_metadata_field(key)
+        if key not in {"email", "google_id", "apple_id"}
+        and not is_internal_metadata_field(key, canonical=canonical)
     }
     data: JsonDict = {"user_id": user_id}
     data_field_keys = set()
 
     for key, value in original_data.items():
-        if not is_identity_field(key) and not is_internal_metadata_field(key):
+        if not is_identity_field(key) and not is_internal_metadata_field(key, canonical=canonical):
             data[key] = value
             data_field_keys.add(key)
 
     schema = config.schema if config is not None else DEFAULT_ROWND_SCHEMA
     for key in schema.keys():
         data_field_keys.add(key)
-        if not is_identity_field(key) and not is_internal_metadata_field(key) and key in metadata:
+        if (
+            not is_identity_field(key)
+            and not is_internal_metadata_field(key, canonical=canonical)
+            and key in metadata
+        ):
             data[key] = metadata[key]
 
     tenant_login_methods = sorted(
@@ -326,8 +402,8 @@ def project_rownd_compat_user(
 
     for key, schema_field in schema.items():
         if (
-            not is_internal_metadata_field(key)
-            and key not in get_authoritative_profile_fields(metadata)
+            not is_internal_metadata_field(key, canonical=canonical)
+            and key not in authoritative_fields
             and data.get(key) is None
             and schema_field.get("type") == "string"
         ):
@@ -362,10 +438,29 @@ def project_rownd_compat_user(
     metadata_meta = {
         key: value
         for key, value in metadata.items()
-        if not is_internal_metadata_field(key) and key not in data_field_keys
+        if not is_internal_metadata_field(key, canonical=canonical) and key not in data_field_keys
     }
 
     original_auth_level = original.get("auth_level")
+    attributes = dict(as_json_dict(original.get("attributes")))
+    scoped = as_json_dict(attributes.pop("rownd:app_variants_by_tenant", None))
+    overlay = as_json_dict(metadata.get(ROWND_APP_VARIANTS_KEY)) if canonical else {}
+    dynamic = config is not None and config.resolve_config is not None
+    configured = config.sub_brands if config is not None else {}
+    has_overlay = tenant_id in overlay
+    if has_overlay and tenant_id == PUBLIC_TENANT_ID:
+        attributes["rownd:app_variants"] = [*get_string_list(overlay[tenant_id])]
+    if tenant_id != PUBLIC_TENANT_ID:
+        if has_overlay or tenant_id in scoped or dynamic:
+            scoped_variants = overlay[tenant_id] if has_overlay else scoped.get(tenant_id)
+            attributes["rownd:app_variants"] = [
+                variant for variant in get_string_list(scoped_variants) if variant in configured
+            ]
+    elif dynamic:
+        attributes["rownd:app_variants"] = [
+            variant for variant in get_string_list(attributes.get("rownd:app_variants"))
+            if variant in configured
+        ]
     return {
         "rownd_user": original_data.get("user_id", user_id),
         "data": data,
@@ -388,7 +483,7 @@ def project_rownd_compat_user(
         ),
         "redacted": [],
         "groups": original.get("groups", []),
-        "attributes": original.get("attributes", {}),
+        "attributes": attributes,
     }
 
 
@@ -451,15 +546,16 @@ def build_configured_session_claims(
     metadata: JsonDict,
     reserved_claims: AbstractSet[str] = RESERVED_SESSION_CLAIMS,
 ) -> JsonDict:
-    original_data = get_rownd_profile_data(metadata)
+    canonical = config.metadata_mode == "canonical"
+    original_data = get_rownd_profile_data(metadata, canonical=canonical)
     claims = {}
     for key, field_config in config.schema.items():
         if field_config.get("include_in_session_claims") is not True or is_internal_metadata_field(
-            key
+            key, canonical=canonical,
         ):
             continue
         claim_name = resolve_session_claim_name(key, field_config)
-        if claim_name in reserved_claims or is_internal_metadata_field(claim_name):
+        if claim_name in reserved_claims or is_internal_metadata_field(claim_name, canonical=canonical):
             continue
         value = original_data.get(key, metadata.get(key))
         if value is not None:
@@ -533,10 +629,11 @@ def apply_rownd_oauth_resource_params(params: Dict[str, object]) -> Optional[str
 
 def build_standard_oauth_claims(
     user: User, scopes: List[str], metadata: JsonDict, tenant_id: Optional[str],
+    *, canonical: bool = False,
 ) -> JsonDict:
     claims: JsonDict = {}
     original = as_json_dict(metadata.get("original_rownd_user"))
-    rownd_data = get_rownd_profile_data(metadata)
+    rownd_data = get_rownd_profile_data(metadata, canonical=canonical)
     verified_data = as_json_dict(original.get("verified_data"))
     tenant_methods = [method for method in user.login_methods if tenant_id in method.tenant_ids]
 

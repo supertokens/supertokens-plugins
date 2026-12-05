@@ -189,7 +189,7 @@ async def test_explicit_email_permission_prevents_all_writes(monkeypatch, field_
     )
     assert response.status_code == 403
     write.assert_not_called()
-    assert compatibility.validate_writable_fields(config(schema={}), ["email"]) is None
+    assert compatibility.validate_writable_fields(config(schema={}), {"email": "b@test.com"}) is None
 
 
 def test_profile_authority_prevents_linked_and_snapshot_resurrection():

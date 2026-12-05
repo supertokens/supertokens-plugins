@@ -472,7 +472,7 @@ def test_provenance_is_reserved_from_profile_and_configured_claims(linked_user):
         }
     )
     assert is_internal_metadata_field(SESSION_AUTHENTICATION_KEY)
-    assert validate_writable_fields(settings, [SESSION_AUTHENTICATION_KEY]) is not None
+    assert validate_writable_fields(settings, {SESSION_AUTHENTICATION_KEY: "forged"}) is not None
     claims = build_rownd_session_claim_payload(
         settings,
         "owner",

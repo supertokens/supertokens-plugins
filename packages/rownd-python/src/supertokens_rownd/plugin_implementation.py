@@ -237,7 +237,9 @@ async def _create_consolidated_alias_session(
         raise MigrationError(MigrationErrorReason.SOURCE_IDENTITY_INVALID, "state_inspect")
     assert_source_authority(source)
     canonical_id = owner["canonical_rownd_id"]
-    await repository.record_rownd_app_variant_for_user(config, canonical_id, app_variant_id, user_context)
+    await repository.record_rownd_app_variant_for_user(
+        config, canonical_id, app_variant_id, user_context, tenant_id=tenant_id,
+    )
     claims = await repository.build_rownd_session_claims(config, canonical_id, {}, app_variant_id, user_context)
     await validate_binding()
     session = None
@@ -677,13 +679,17 @@ async def _handle_update_user(
     data = rownd_config.as_json_dict(body.get("data"))
     email = data.get("email")
     if "email" in data and (not isinstance(email, str) or not email.strip()):
+        if compatibility.is_dual_write_identity_deletion("email", email, config.metadata_mode):
+            return utils.json_response(
+                response, {"status": "ERROR", "code": 403, "message": "field is not writable: email"}, 403,
+            )
         return utils.json_response(
             response,
             {"status": "ERROR", "code": 400, "message": "email must be a non-empty string"},
             400,
         )
     data_without_email = {key: value for key, value in data.items() if key != "email"}
-    permission_error = compatibility.validate_writable_fields(config, list(data.keys()))
+    permission_error = compatibility.validate_writable_fields(config, data)
     if permission_error:
         code = permission_error.get("code")
         return utils.json_response(
@@ -758,10 +764,17 @@ async def handle_get_user_meta(
 ) -> BaseResponse:
     session = require_session(session)
     user_id = session.get_user_id(user_context)
-    metadata = await repository.get_user_metadata(user_id, user_context)
+    inspection = await repository.inspect_user_presentation_metadata(user_id, user_context)
+    metadata = cast(JsonDict, inspection["combined_metadata"])
     return utils.json_response(
         response,
-        {"status": "OK", "id": user_id, "meta": compatibility.public_metadata(metadata)},
+        {
+            "status": "OK",
+            "id": user_id,
+            "meta": compatibility.public_metadata(
+                metadata, canonical=rownd_config.get_metadata_mode() == "canonical",
+            ),
+        },
     )
 
 
@@ -773,10 +786,11 @@ async def handle_update_user_meta(
 ) -> BaseResponse:
     session = require_session(session)
     meta = rownd_config.as_json_dict((await utils.get_json_body(request)).get("meta"))
-    internal_field = next(
-        (key for key in meta if compatibility.is_internal_metadata_field(key)), None
-    )
-    if internal_field:
+    mode = rownd_config.get_metadata_mode()
+    internal_field = next((
+        key for key, value in meta.items() if not compatibility.can_update_meta_field(key, value, mode)
+    ), None)
+    if internal_field is not None:
         return utils.json_response(
             response,
             {
@@ -860,7 +874,7 @@ async def _handle_update_user_field(
     app_variant_id = utils.get_requested_app_variant_id_from_request(request)
     rownd_config.assert_app_variant_is_configured(config, app_variant_id)
     value = body.get("value")
-    permission_error = compatibility.validate_writable_fields(config, [field_name])
+    permission_error = compatibility.validate_writable_fields(config, {field_name: value})
     if permission_error:
         code = permission_error.get("code")
         return utils.json_response(

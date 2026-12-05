@@ -7357,7 +7357,7 @@ async def test_metadata_structure_preserved_after_user_and_meta_updates(
     assert primary_metadata.metadata == {
         "first_name": "John",
         "custom_field": "custom_value",
-        "rownd_profile_authoritative_fields": ["custom_field", "first_name"],
+        "rownd_profile_authoritative_fields": ["first_name", "custom_field"],
         "rownd_email_recipe_user_id": "py-metadata-structure-user",
         "rownd_email_recipe_user_ids": {"public": "py-metadata-structure-user"},
         "rownd_migration_complete": True,

@@ -2367,14 +2367,14 @@ async def test_confirmation_bypass_route_uses_post_import_validation_patch(
 async def test_update_user_field_route_uses_post_import_writable_policy_patch(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    calls: list[list[str]] = []
+    calls: list[Dict[str, Any]] = []
     patched_error = {
         "status": "ERROR",
         "code": 418,
         "message": "patched writable policy",
     }
 
-    def reject_field(_config: RowndPluginConfig, fields: list[str]):
+    def reject_field(_config: RowndPluginConfig, fields: Dict[str, Any]):
         calls.append(fields)
         return patched_error
 
@@ -2390,7 +2390,7 @@ async def test_update_user_field_route_uses_post_import_writable_policy_patch(
         {},
     )
 
-    assert calls == [["first_name"]]
+    assert calls == [{"first_name": "Ada"}]
     assert response.status_code == 418
     assert response.body == patched_error
 
@@ -2905,7 +2905,7 @@ async def test_rownd_oauth_payload_adds_standard_and_rownd_claims(monkeypatch: p
             }
         }
 
-    async def inspect(user_id: str, user_context: Any = None, user_override: Any = None):
+    async def inspect(user_id: str, user_context: Any = None, user_override: Any = None, *, operation=None):
         return {
             "user": user_override or user,
             "combined_metadata": await get_user_metadata(user_id),
@@ -3037,7 +3037,7 @@ async def test_rownd_oauth_user_info_picks_rownd_claims(monkeypatch: pytest.Monk
     async def get_user_metadata(user_id: str):
         return {}
 
-    async def inspect(user_id: str, user_context: Any = None, user_override: Any = None):
+    async def inspect(user_id: str, user_context: Any = None, user_override: Any = None, *, operation=None):
         return {"user": user_override or user, "combined_metadata": {}}
 
     monkeypatch.setattr(supertokens_repository, "inspect_linked_user_metadata", inspect)
@@ -3099,8 +3099,10 @@ async def test_passwordless_consume_records_app_variant_before_refresh(
         user_context: Dict[str, Any],
         *,
         user_snapshot: User,
+        tenant_id: str,
     ):
         assert user_snapshot is user
+        assert tenant_id == "public"
         events.append(("record", user_id, app_variant_id))
 
     async def refresh_claims(
@@ -3270,8 +3272,10 @@ async def test_thirdparty_sign_in_records_app_variant_before_refresh(
         user_context: Dict[str, Any],
         *,
         user_snapshot: User,
+        tenant_id: str,
     ):
         assert user_snapshot is user
+        assert tenant_id == "public"
         events.append(("record", user_id, app_variant_id))
 
     async def refresh_claims(
@@ -3951,7 +3955,7 @@ async def test_accountlinking_links_guest_session_without_verification(
 
     monkeypatch.setattr("supertokens_python.asyncio.get_user", get_user)
     original_config = SimpleNamespace(should_do_automatic_account_linking=None)
-    overridden = cast(Any, plugin._accountlinking_config_override()(cast(Any, original_config)))
+    overridden = cast(Any, plugin._accountlinking_config_override(make_config())(cast(Any, original_config)))
 
     result = await overridden.should_do_automatic_account_linking(
         AccountInfoWithRecipeId(recipe_id="passwordless", email="user@example.com"),
@@ -3972,7 +3976,7 @@ async def test_accountlinking_does_not_link_without_session(monkeypatch: pytest.
         "supertokens_python.asyncio.list_users_by_account_info", list_users_by_account_info
     )
     original_config = SimpleNamespace(should_do_automatic_account_linking=None)
-    overridden = cast(Any, plugin._accountlinking_config_override()(cast(Any, original_config)))
+    overridden = cast(Any, plugin._accountlinking_config_override(make_config())(cast(Any, original_config)))
 
     result = await overridden.should_do_automatic_account_linking(
         AccountInfoWithRecipeId(recipe_id="passwordless", email="user@example.com"),
@@ -3987,7 +3991,7 @@ async def test_accountlinking_does_not_link_without_session(monkeypatch: pytest.
 
 async def test_accountlinking_reconciliation_context_disables_linking():
     original_config = SimpleNamespace(should_do_automatic_account_linking=None)
-    overridden = cast(Any, plugin._accountlinking_config_override()(cast(Any, original_config)))
+    overridden = cast(Any, plugin._accountlinking_config_override(make_config())(cast(Any, original_config)))
 
     result = await overridden.should_do_automatic_account_linking(
         AccountInfoWithRecipeId(recipe_id="passwordless", email="user@example.com"),
@@ -4002,7 +4006,7 @@ async def test_accountlinking_reconciliation_context_disables_linking():
 
 async def test_accountlinking_links_verified_matching_email_without_session():
     original_config = SimpleNamespace(should_do_automatic_account_linking=None)
-    overridden = cast(Any, plugin._accountlinking_config_override()(cast(Any, original_config)))
+    overridden = cast(Any, plugin._accountlinking_config_override(make_config())(cast(Any, original_config)))
     email = "user@example.com"
     existing_user = SimpleNamespace(
         login_methods=[
@@ -4072,7 +4076,7 @@ async def test_accountlinking_links_verified_matching_email_without_session():
 )
 async def test_accountlinking_rejects_unsafe_matching_email_methods(login_methods: list[Any]):
     original_config = SimpleNamespace(should_do_automatic_account_linking=None)
-    overridden = cast(Any, plugin._accountlinking_config_override()(cast(Any, original_config)))
+    overridden = cast(Any, plugin._accountlinking_config_override(make_config())(cast(Any, original_config)))
 
     result = await overridden.should_do_automatic_account_linking(
         AccountInfoWithRecipeId(
@@ -4108,7 +4112,7 @@ async def test_accountlinking_links_matching_real_session_with_verification(
 
     monkeypatch.setattr("supertokens_python.asyncio.get_user", get_user)
     original_config = SimpleNamespace(should_do_automatic_account_linking=None)
-    overridden = cast(Any, plugin._accountlinking_config_override()(cast(Any, original_config)))
+    overridden = cast(Any, plugin._accountlinking_config_override(make_config())(cast(Any, original_config)))
 
     result = await overridden.should_do_automatic_account_linking(
         AccountInfoWithRecipeId(recipe_id="passwordless", email="USER@example.com"),
@@ -4431,7 +4435,7 @@ async def test_session_claims_share_one_inspection_snapshot(monkeypatch: pytest.
     calls = 0
     user = SimpleNamespace(id="user", login_methods=[])
 
-    async def inspect(user_id: str, user_context: Any = None, user_override: Any = None):
+    async def inspect(user_id: str, user_context: Any = None, user_override: Any = None, *, operation=None):
         nonlocal calls
         calls += 1
         assert user_context is context
@@ -4453,7 +4457,7 @@ async def test_oauth_claims_share_one_metadata_inspection(monkeypatch: pytest.Mo
     calls = 0
     user = User("user", False, ["public"], ["user@example.com"], [], [], cast(Any, []), [], 1)
 
-    async def inspect(user_id: str, user_context: Any = None, user_override: Any = None):
+    async def inspect(user_id: str, user_context: Any = None, user_override: Any = None, *, operation=None):
         nonlocal calls
         calls += 1
         assert user_context is context

@@ -688,6 +688,53 @@ publication and orphan recovery still block unsafe native session issuance.
 `rownd_session_authentication` is internal state, not a configurable claim or a
 user-context flag for upgrading authentication.
 
+### Metadata modes
+
+Set `metadata_mode` at plugin startup. It cannot be overridden by `resolve_config`.
+
+| Mode | Presentation reads | Presentation writes |
+| --- | --- | --- |
+| `"compatibility"` (default) | Discover mappings and merge linked and alias metadata. | Use the legacy records. |
+| `"dual-write"` | Same as compatibility. | Also mirror changes to the SDK-visible `user.id` when different from the legacy write target. |
+| `"canonical"` | Read only the literal SDK-visible `user.id` record; missing data does not trigger a fallback. | Write presentation at `user.id`. |
+
+Both opt-in modes require `disable_rownd_user_migration=True`. Canonical also
+disables automatic account linking; the plugin's explicit verified-email linking
+still runs. Do not use direct SDK account-linking or administrative writes without
+keeping the canonical presentation in sync.
+
+Canonical writes use `rownd_profile_authority:<field>` markers for independent
+profile edits and deletions. The `rownd_app_variants` object stores variant lists
+by tenant (`"public"` for the default tenant), separately from
+`original_rownd_user`. A scope entry, even an empty list, replaces the legacy
+list for that scope. Both opt-in modes reject client writes to these and other
+internal keys; dual-write also rejects null identity fields.
+
+To switch an existing deployment:
+
+1. Deploy in dual-write mode with migration disabled.
+2. Publish every owner's compatibility presentation to their **current
+   SDK-visible `user.id`**, including mapped users. The projection is
+   `get_canonical_presentation_metadata` in `supertokens_rownd.rownd_compatibility`.
+   Remove stale presentation keys absent from the projection. Do not copy
+   migration checkpoints, pending verification, or credential authority.
+3. Pause and drain writers. Compare both modes' profiles per tenant, configured
+   session claims, OAuth claims, and email selection. Republish mismatches.
+4. Restart in canonical mode.
+
+Dual-write mirrors profile fields, the legacy authority list, email selectors
+and the presentation fields of `original_rownd_user`. It does not write
+canonical-only markers or variant overlays. A failed mirror fails the request
+after the compatibility write has landed; repeating the write can repair it.
+Sign-in with an app variant also retries its variant mirror, even if the
+variant is already present. A repair-only failure does not block sign-in.
+Concurrent writes can drift: there is no compare-and-set. Do not skip the
+drained verification step. Writes outside the plugin are not mirrored.
+
+Before reverting from canonical to compatibility, resynchronize legacy records,
+folding per-field markers into `rownd_profile_authoritative_fields` and scoped
+variant overlays into the corresponding `original_rownd_user` attributes.
+
 ### Email Changes
 
 Email credential retirement has three startup-static modes:

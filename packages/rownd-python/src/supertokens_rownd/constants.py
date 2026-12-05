@@ -7,6 +7,13 @@ PLUGIN_VERSION = "1.0.3"
 PLUGIN_SDK_VERSION = ">=0.31.3"
 HANDLE_BASE_PATH = "/plugin/rownd"
 PUBLIC_TENANT_ID = "public"
+ROWND_PROFILE_AUTHORITY_PREFIX = "rownd_profile_authority:"
+ROWND_APP_VARIANTS_KEY = "rownd_app_variants"
+PRESENTATION_EMAIL_STATE_FIELDS = (
+    "rownd_email_metadata_version",
+    "rownd_email_recipe_user_id",
+    "rownd_email_recipe_user_ids",
+)
 
 GUEST_AUTH_METHOD_ID = "guest"
 INSTANT_AUTH_METHOD_ID = "instant"
@@ -99,6 +106,7 @@ INTERNAL_METADATA_FIELDS = {
     "rownd_email_recipe_user_id",
     "rownd_email_recipe_user_ids",
     "rownd_migration_complete",
+    "rownd_migration_placeholder_provenance_override",
     "rownd_migration_target",
     "rownd_migration_canonical_target",
     "rownd_migration_superseded",

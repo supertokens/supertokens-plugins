@@ -5,6 +5,7 @@ import re
 from contextlib import suppress
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, Generic, Literal, NamedTuple, Optional, TypeVar, cast
 from typing_extensions import Unpack
 from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
@@ -600,13 +601,18 @@ def init(
         raise ValueError("Pass either RowndPluginConfig or keyword arguments, not both")
     if not isinstance(config.disable_rownd_user_migration, bool):
         raise ValueError("disable_rownd_user_migration must be a boolean in plugin config")
+    if config.metadata_mode not in ("compatibility", "canonical", "dual-write"):
+        raise ValueError("metadata_mode must be compatibility, canonical, or dual-write")
+    if config.metadata_mode != "compatibility" and not config.disable_rownd_user_migration:
+        raise ValueError(f"{config.metadata_mode} metadata_mode requires disable_rownd_user_migration=True")
     if bool(config.rownd_app_key) != bool(config.rownd_app_secret):
         raise ValueError("rownd_app_key and rownd_app_secret must be configured together")
     if (not config.disable_rownd_user_migration and config.rownd_client is None
             and not config.rownd_app_id and not config.rownd_app_key):
         raise ValueError("Migration requires rownd_app_id to verify the token audience")
 
-    config.api_base_path = _normalise_path(config.api_base_path)
+    # Keep startup settings such as metadata_mode stable if the caller reuses its config.
+    config = replace(config, api_base_path=_normalise_path(config.api_base_path))
     _validate_config(config)
     set_active_rownd_config(config)
     telemetry_client = create_telemetry_client(config)
@@ -750,7 +756,7 @@ def init(
     )
 
     accountlinking_override = RecipePluginOverride()
-    accountlinking_override.config = _accountlinking_config_override()
+    accountlinking_override.config = _accountlinking_config_override(config)
     accountlinking_override.recipe_init_required = True
 
     session_override = RecipePluginOverride()
@@ -1365,7 +1371,8 @@ def _passwordless_api_override(config: RowndPluginConfig):
                         return ConsumeCodePostRestartFlowError()
                 if isinstance(user_id, str):
                     await record_rownd_app_variant_for_user(
-                        config, user_id, app_variant_id, context, user_snapshot=user_snapshot
+                        config, user_id, app_variant_id, context,
+                        user_snapshot=user_snapshot, tenant_id=tenant_id,
                     )
                     if returned_session is not None:
                         await _refresh_rownd_session_claims_or_revoke(
@@ -1567,7 +1574,8 @@ def _thirdparty_api_override(config: RowndPluginConfig):
                 user_id = getattr(user_snapshot, "id", None)
                 if isinstance(user_id, str):
                     await record_rownd_app_variant_for_user(
-                        config, user_id, app_variant_id, context, user_snapshot=user_snapshot
+                        config, user_id, app_variant_id, context,
+                        user_snapshot=user_snapshot, tenant_id=tenant_id,
                     )
                     returned_session = getattr(result, "session", None)
                     if returned_session is not None:
@@ -1892,7 +1900,7 @@ def _emailverification_api_override():
     return override
 
 
-def _accountlinking_config_override():
+def _accountlinking_config_override(config: RowndPluginConfig):
     def override(
         original_config: AccountLinkingOverrideableConfig,
     ) -> AccountLinkingOverrideableConfig:
@@ -1907,7 +1915,7 @@ def _accountlinking_config_override():
         ):
             from supertokens_python.asyncio import get_user, list_users_by_account_info
 
-            if user_context.get("rowndDisableAutomaticAccountLinking") is True:
+            if config.metadata_mode == "canonical" or user_context.get("rowndDisableAutomaticAccountLinking") is True:
                 return ShouldNotAutomaticallyLink()
             if session_:
                 current_user = await get_user(session_.get_user_id(user_context), user_context)

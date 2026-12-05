@@ -8,7 +8,8 @@ from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 import pytest
-from supertokens_python.asyncio import get_user, get_user_id_mapping, list_users_by_account_info
+from supertokens_python.asyncio import create_user_id_mapping, get_user, get_user_id_mapping, list_users_by_account_info
+from supertokens_python.interfaces import CreateUserIdMappingOkResult
 from supertokens_python.recipe.passwordless import asyncio as passwordless
 from supertokens_python.recipe.accountlinking import asyncio as linking
 from supertokens_python.recipe.multitenancy import asyncio as tenants
@@ -19,10 +20,11 @@ from supertokens_python.recipe.thirdparty import asyncio as thirdparty
 from supertokens_python.recipe.thirdparty.interfaces import ManuallyCreateOrUpdateUserOkResult
 from supertokens_python.recipe.thirdparty.types import UserInfo, UserInfoEmail
 from supertokens_python.recipe.usermetadata import asyncio as metadata
-from supertokens_python.types.base import AccountInfoInput
+from supertokens_python.types.base import AccountInfoInput, RecipeUserId
 from supertokens_python.utils import resolve
 
 from conftest import PersistentCore, auth_headers, make_client, reset_st, session_headers
+from supertokens_rownd import config as rownd_config
 from supertokens_rownd import plugin_implementation as impl
 from supertokens_rownd import rownd_compatibility as compatibility
 from supertokens_rownd import supertokens_repository as repository
@@ -859,6 +861,113 @@ async def _start_email_change(
         new_email=new_email,
         verify=verify,
     )
+
+
+@pytest.mark.parametrize(("mode", "interruption"), [
+    ("canonical", None), ("dual-write", None), ("canonical", "session"),
+    ("dual-write", "session"), ("canonical", "publication"),
+])
+async def test_mapped_email_change_publishes_to_sdk_record(core_url, rownd_client, mode, interruption, monkeypatch):
+    monkeypatch.setattr(rownd_config, "_active_config", None)
+    verification_links: list[str] = []
+    with pytest.warns(UserWarning, match="migration is disabled"):
+        client = make_client(
+            core_url, rownd_client, enable_email_verification=True,
+            email_verification_links=verification_links, raise_server_exceptions=True,
+            plugin_config={
+                "metadata_mode": mode, "disable_rownd_user_migration": True,
+                "email_change": {"retirement_mode": "observe" if interruption == "session" else "enforce"},
+            },
+        )
+    suffix = uuid4().hex
+    sdk = f"rownd-{suffix}"
+    old_email, new_email = f"old-{suffix}@example.com", f"new-{suffix}@example.com"
+    owner = await passwordless.signinup("public", old_email, None)
+    native = owner.user.id
+    assert isinstance(await create_user_id_mapping(native, sdk, force=False), CreateUserIdMappingOkResult)
+    original = {
+        "data": {"user_id": sdk, "email": old_email},
+        "verified_data": {"email": old_email},
+        "attributes": {"rownd:app_variants": ["legacy"]},
+    }
+    await metadata.update_user_metadata(native, {"original_rownd_user": original})
+    await metadata.update_user_metadata(sdk, {
+        "original_rownd_user": original,
+        **({"rownd_app_variants": {"public": ["overlay"]}} if mode == "canonical" else {}),
+    })
+    session = await sessions.create_new_session_without_request_response(
+        "public", RecipeUserId(sdk), {}, {}, True,
+    )
+    headers = auth_headers(session.get_access_token())
+    response = client.put(
+        "/auth/plugin/rownd/user", headers=headers, json={"data": {"email": new_email}},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["email"] == old_email
+    before_publication = (await metadata.get_user_metadata(sdk)).metadata
+    if interruption == "session":
+        monkeypatch.setattr(sessions, "create_new_session", AsyncMock(side_effect=RuntimeError("test session failure")))
+    query = parse_qs(urlparse(verification_links[-1]).query)
+    with monkeypatch.context() as fault:
+        if interruption == "publication":
+            publish = AsyncMock(side_effect=RuntimeError("test publication failure"))
+            fault.setattr(repository, "publish_verified_email_presentation_metadata", publish)
+        verified = client.post(
+            "/auth/user/email/verify",
+            params={"rowndPendingVerificationId": query["rowndPendingVerificationId"][0]},
+            headers={**headers, "rid": "emailverification"},
+            json={"method": "token", "token": query["token"][0]},
+        )
+    if interruption == "publication":
+        assert verified.json()["status"] == "GENERAL_ERROR", verified.text
+        assert not verified.headers.get("st-access-token")
+        pending = (await metadata.get_user_metadata(native)).metadata["rownd_pending_verification"]
+        assert pending[0]["status"] == "COMMITTING"
+        assert (await metadata.get_user_metadata(sdk)).metadata == before_publication
+        current = await get_user(sdk)
+        assert current is not None
+        old_recipe_id = next(
+            method.recipe_user_id.get_as_string() for method in current.login_methods
+            if method.email == old_email
+        )
+        disassociate = tenants.disassociate_user_from_tenant
+
+        async def after_publication(tenant_id, recipe_user_id, user_context):
+            stored = (await metadata.get_user_metadata(sdk)).metadata
+            assert stored["original_rownd_user"]["verified_data"]["email"] == new_email
+            assert recipe_user_id.get_as_string() == old_recipe_id
+            return await disassociate(tenant_id, recipe_user_id, user_context)
+
+        retire = AsyncMock(side_effect=after_publication)
+        monkeypatch.setattr(tenants, "disassociate_user_from_tenant", retire)
+        await repository.reconcile_committing_email_verification(sdk, pending[0], {})
+        retire.assert_awaited_once()
+        assert (await metadata.get_user_metadata(native)).metadata["rownd_pending_verification"] == []
+        current = await get_user(sdk)
+        assert current is not None and old_email not in current.emails
+        return
+    if interruption == "session":
+        assert verified.json()["status"] == "GENERAL_ERROR", verified.text
+        assert (await metadata.get_user_metadata(sdk)).metadata == before_publication
+        assert (await metadata.get_user_metadata(native)).metadata["original_rownd_user"] == original
+        return
+    assert verified.json() == {"status": "OK"}, verified.text
+    profile = client.get(
+        "/auth/plugin/rownd/user", headers=auth_headers(verified.headers["st-access-token"]),
+    )
+    assert profile.json()["data"]["email"] == new_email
+    assert profile.json()["verified_data"]["email"] == new_email
+    stored = (await metadata.get_user_metadata(sdk)).metadata
+    assert stored["original_rownd_user"] == {
+        **original, "data": {"user_id": sdk, "email": new_email},
+        "verified_data": {"email": new_email},
+    }
+    assert stored["rownd_email_metadata_version"] == 1
+    assert stored["rownd_email_recipe_user_ids"] == {"public": stored["rownd_email_recipe_user_id"]}
+    assert "rownd_pending_verification" not in stored
+    if mode == "canonical":
+        assert stored["rownd_app_variants"] == {"public": ["overlay"]}
+        assert (await metadata.get_user_metadata(native)).metadata["original_rownd_user"] == original
 
 
 @pytest.mark.parametrize("field_endpoint", [False, True])

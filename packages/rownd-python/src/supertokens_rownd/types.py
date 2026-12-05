@@ -61,6 +61,7 @@ class RowndPluginKwargs(TypedDict, total=False):
     rownd_app_secret: Optional[str]
     rownd_app_id: Optional[str]
     disable_rownd_user_migration: bool
+    metadata_mode: Literal["compatibility", "canonical", "dual-write"]
     api_base_path: str
     api_domain: str
     website_domain: str
@@ -185,3 +186,4 @@ class RowndPluginConfig:
     )
     rownd_app_id: Optional[str] = None
     resolve_config: Optional[Callable[[Dict[str, Any]], Awaitable[JsonDict]]] = None
+    metadata_mode: Literal["compatibility", "canonical", "dual-write"] = "compatibility"

@@ -18,6 +18,7 @@ from typing import (
     NoReturn,
     Optional,
     Tuple,
+    TypedDict,
     Union,
     cast,
 )
@@ -67,14 +68,18 @@ from .constants import (
     GUEST_AUTH_METHOD_ID,
     INSTANT_AUTH_METHOD_ID,
     INTERNAL_METADATA_FIELDS,
+    PRESENTATION_EMAIL_STATE_FIELDS,
     PUBLIC_TENANT_ID,
     RESERVED_OAUTH_CLAIMS,
+    ROWND_APP_VARIANTS_KEY,
+    ROWND_PROFILE_AUTHORITY_PREFIX,
 )
 from .config import (
     as_json_dict,
     as_json_list,
     assert_app_variant_is_configured,
     get_active_rownd_config,
+    get_metadata_mode,
 )
 from .errors import (
     EMAIL_CHANGE_CLEANUP_INCOMPLETE_MESSAGE,
@@ -684,7 +689,10 @@ async def create_guest_session(
     operation_context = create_derived_user_context(
         user_context, {"rowndAppVariantId": app_variant_id}
     )
-    await record_rownd_app_variant_for_user(config, result.user.id, app_variant_id, operation_context)
+    await record_rownd_app_variant_for_user(
+        config, result.user.id, app_variant_id, operation_context,
+        user_snapshot=result.user, tenant_id=tenant_id,
+    )
     await session_asyncio.create_new_session(
         request,
         tenant_id,
@@ -955,7 +963,7 @@ async def migrate_rownd_user_and_create_session(
         )
         supertokens_user_id = completed_target.user_id
         await record_rownd_app_variant_for_user(
-            config, supertokens_user_id, app_variant_id, user_context
+            config, supertokens_user_id, app_variant_id, user_context, tenant_id=tenant_id,
         )
         session_claims = await build_rownd_session_claims(
             config, supertokens_user_id, {}, app_variant_id, user_context
@@ -1102,12 +1110,45 @@ def merge_missing_values(primary: JsonDict, secondary: JsonDict) -> JsonDict:
     return merged
 
 
+def json_values_equal(left: object, right: object) -> bool:
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            json_values_equal(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(json_values_equal(a, b) for a, b in zip(left, right))
+    return left == right
+
+
+class LinkedMetadataProjection(TypedDict):
+    primary_user_id: str
+    linked_user_ids: List[str]
+    primary_metadata: JsonDict
+    combined_metadata: JsonDict
+    metadata_update: JsonDict
+    rownd_metadata_source_user_id: Optional[str]
+    rownd_metadata_source_metadata: JsonDict
+
+
+class LinkedMetadataInspection(LinkedMetadataProjection):
+    user: Optional[User]
+    # Literal SDK-visible metadata reused by dual-write; None means it was not read.
+    sdk_metadata: Optional[JsonDict]
+
+
+class PresentationMetadataInspection(TypedDict):
+    user: Optional[User]
+    combined_metadata: JsonDict
+
+
 def combine_linked_metadata(
     primary_user_id: str,
     primary_metadata: JsonDict,
     linked_metadata: List[Tuple[str, JsonDict]],
     mapped_rownd_user_id: Optional[str] = None,
-) -> JsonDict:
+) -> LinkedMetadataProjection:
     ordered = sorted(
         linked_metadata,
         key=lambda item: (
@@ -1132,11 +1173,15 @@ def combine_linked_metadata(
         else None
     )
     metadata_update: JsonDict = {}
-    authoritative_fields = rownd_compatibility.get_authoritative_profile_fields(primary_metadata)
+    canonical = get_metadata_mode() == "canonical"
+    authoritative_fields = rownd_compatibility.get_authoritative_profile_fields(
+        primary_metadata, canonical=canonical,
+    )
     for _, metadata in ordered:
         for key, value in metadata.items():
             if (
                 key in _LINKED_OPERATIONAL_METADATA_FIELDS
+                or (canonical and rownd_compatibility.is_canonical_reserved_metadata_key(key))
                 or key == "original_rownd_user"
                 or key in authoritative_fields
             ):
@@ -1319,7 +1364,7 @@ async def inspect_linked_user_metadata(
     user_override: Optional[User] = None,
     *,
     operation: Optional[ProfileReadOperation] = None,
-) -> Dict[str, Any]:
+) -> LinkedMetadataInspection:
     async def read_user(selector: str) -> Optional[User]:
         if operation is None:
             return await get_user(selector, user_context)
@@ -1345,7 +1390,7 @@ async def inspect_linked_user_metadata(
         user = await read_user(target)
     if user is None:
         metadata = await read_metadata(user_id)
-        return {**combine_linked_metadata(user_id, metadata, []), "user": None}
+        return {**combine_linked_metadata(user_id, metadata, []), "user": None, "sdk_metadata": None}
 
     mapping = (
         await get_primary_user_mapping(user.id, user_context)
@@ -1374,14 +1419,22 @@ async def inspect_linked_user_metadata(
         list(zip(linked_user_ids, metadata_results[1:])),
         mapping.external_user_id if mapping else None,
     )
+    sdk_metadata = metadata_results[0] if user.id == primary_user_id else None
     if mapping:
-        alias = await read_metadata(mapping.external_user_id)
+        alias = (
+            metadata_results[1 + linked_user_ids.index(mapping.external_user_id)]
+            if mapping.external_user_id in linked_user_ids
+            else await read_metadata(mapping.external_user_id)
+        )
         cast(JsonDict, combined["combined_metadata"]).update(
             get_mapped_email_pointer_fallback(metadata_results[0], alias, user)
         )
+        if sdk_metadata is None and user.id == mapping.external_user_id:
+            sdk_metadata = alias
     return {
         **combined,
         "user": user,
+        "sdk_metadata": sdk_metadata,
     }
 
 
@@ -1390,11 +1443,118 @@ async def get_user_metadata(user_id: str, user_context: Optional[UserContext] = 
     return cast(JsonDict, inspection["combined_metadata"])
 
 
+async def inspect_user_presentation_metadata(
+    user_id: str,
+    user_context: Optional[UserContext] = None,
+    user_override: Optional[User] = None,
+    *,
+    operation: Optional[ProfileReadOperation] = None,
+    config: Optional[RowndPluginConfig] = None,
+) -> PresentationMetadataInspection:
+    if get_metadata_mode(config) != "canonical":
+        return await inspect_linked_user_metadata(
+            user_id, user_context, user_override=user_override, operation=operation,
+        )
+    user = user_override
+    if user is None:
+        user = (
+            await get_user(user_id, user_context) if operation is None else
+            await operation.read("user", user_id, lambda: get_user(user_id, user_context))
+        )
+    if user is None:
+        return {"user": None, "combined_metadata": {}}
+    sdk_user_id = user.id
+    metadata = (
+        await get_raw_user_metadata(sdk_user_id, user_context) if operation is None else
+        await operation.read(
+            "metadata", sdk_user_id, lambda: get_raw_user_metadata(sdk_user_id, user_context)
+        )
+    )
+    return {"user": user, "combined_metadata": metadata}
+
+
+async def mirror_compatibility_presentation_write(
+    sdk_user_id: str,
+    primary_user_id: str,
+    primary_metadata: JsonDict,
+    written_user_id: str,
+    user_context: Optional[UserContext],
+    *,
+    profile_fields: Optional[JsonDict] = None,
+    updates_email_state: bool = False,
+    original_rownd_user: object = None,
+    sdk_metadata: Optional[JsonDict] = None,
+) -> None:
+    mirrors_authority = sdk_user_id != primary_user_id
+    mirrors_write = sdk_user_id != written_user_id
+    if not mirrors_authority and not mirrors_write:
+        return
+
+    mirror: JsonDict = {}
+    if mirrors_write:
+        mirror.update({
+            key: value for key, value in (profile_fields or {}).items()
+            if rownd_compatibility.can_update_meta_field(key, value, "dual-write")
+        })
+        if updates_email_state:
+            mirror.update({key: primary_metadata.get(key) for key in PRESENTATION_EMAIL_STATE_FIELDS})
+        if isinstance(original_rownd_user, dict):
+            if sdk_metadata is None:
+                sdk_metadata = await get_raw_user_metadata(sdk_user_id, user_context)
+            sdk_selected = get_original_rownd_user_id(sdk_metadata) == sdk_user_id
+            written_selected = (
+                get_original_rownd_user_id({"original_rownd_user": original_rownd_user}) == sdk_user_id
+            )
+            # A selected original shadows an unselected one, as in compatibility reads.
+            if written_selected or not sdk_selected:
+                sdk_original = (
+                    as_json_dict(sdk_metadata.get("original_rownd_user"))
+                    if sdk_selected or not written_selected else {}
+                )
+                mirror["original_rownd_user"] = rownd_compatibility.canonical_original_rownd_user(
+                    merge_missing_values(original_rownd_user, sdk_original)
+                )
+    if mirrors_authority:
+        # A write that already needs a PUT can include authority without another read.
+        if not mirror and sdk_metadata is None:
+            sdk_metadata = await get_raw_user_metadata(sdk_user_id, user_context)
+        mirror["rownd_profile_authoritative_fields"] = primary_metadata.get(
+            "rownd_profile_authoritative_fields"
+        )
+    if sdk_metadata is not None:
+        mirror = {
+            key: value for key, value in mirror.items()
+            if (key in sdk_metadata if value is None else not json_values_equal(value, sdk_metadata.get(key)))
+        }
+    if mirror:
+        await usermetadata_asyncio.update_user_metadata(sdk_user_id, mirror, user_context)
+
+
+async def update_canonical_presentation_metadata(
+    user_id: str, metadata_update: JsonDict, user_context: Optional[UserContext],
+) -> Tuple[User, JsonDict]:
+    user = await get_user(user_id, user_context)
+    if user is None:
+        raise RowndPluginError("User not found in Rownd")
+    updates = {
+        key: value for key, value in metadata_update.items()
+        if not rownd_compatibility.is_internal_metadata_field(key, canonical=True)
+    }
+    updates.update({
+        f"{ROWND_PROFILE_AUTHORITY_PREFIX}{key}": True for key in updates
+        if not rownd_compatibility.is_identity_field(key)
+    })
+    result = await usermetadata_asyncio.update_user_metadata(user.id, updates, user_context)
+    return user, result.metadata
+
+
 async def update_primary_user_metadata(
     user_id: str,
     metadata_update: JsonDict,
     user_context: Optional[UserContext] = None,
     profile_update: bool = False,
+    *,
+    config: Optional[RowndPluginConfig] = None,
 ) -> str:
     user = await get_user(user_id, user_context)
     mapping = await get_primary_user_mapping(user.id, user_context) if user else None
@@ -1417,28 +1577,35 @@ async def update_primary_user_metadata(
     if profile_fields:
         current = await get_raw_user_metadata(primary_user_id, user_context)
         updates["rownd_profile_authoritative_fields"] = [
-            field
-            for field in sorted(
-                set(rownd_compatibility.get_authoritative_profile_fields(current) + profile_fields)
-            )
+            *dict.fromkeys([*rownd_compatibility.get_authoritative_profile_fields(current), *profile_fields])
         ]
-    if any(
+    updates_email_state = any(
         key in updates
         for key in (
             "rownd_pending_verification",
             "rownd_email_recipe_user_ids",
             "rownd_email_recipe_user_id",
         )
-    ):
+    )
+    alias = None
+    if updates_email_state:
         if mapping and user:
+            primary = await get_raw_user_metadata(primary_user_id, user_context)
+            alias = await get_raw_user_metadata(mapping.external_user_id, user_context)
             fallback = get_mapped_email_pointer_fallback(
-                await get_raw_user_metadata(primary_user_id, user_context),
-                await get_raw_user_metadata(mapping.external_user_id, user_context),
-                user,
+                primary, alias, user,
             )
             updates = {**fallback, **updates}
         updates["rownd_email_metadata_version"] = 1
-    await usermetadata_asyncio.update_user_metadata(primary_user_id, updates, user_context)
+    result = await usermetadata_asyncio.update_user_metadata(primary_user_id, updates, user_context)
+    if user and mapping and get_metadata_mode(config) == "dual-write":
+        await mirror_compatibility_presentation_write(
+            user.id, primary_user_id, result.metadata, primary_user_id, user_context,
+            profile_fields=metadata_update if profile_update else None,
+            updates_email_state=updates_email_state,
+            original_rownd_user=updates.get("original_rownd_user"),
+            sdk_metadata=alias if user.id == mapping.external_user_id else None,
+        )
     return user.id if user else user_id
 
 
@@ -1457,11 +1624,15 @@ async def replace_primary_user_metadata(
 async def update_user_metadata(
     user_id: str, input_meta: JsonDict, user_context: Optional[UserContext] = None
 ) -> JsonDict:
+    canonical = get_metadata_mode() == "canonical"
     writable = {
         key: value for key, value in input_meta.items()
         if key not in rownd_compatibility.ACTIVITY_METADATA_FIELDS
     }
-    if writable:
+    if writable and canonical:
+        user, updated = await update_canonical_presentation_metadata(user_id, writable, user_context)
+        sdk_user_id = user.id
+    elif writable:
         sdk_user_id = await update_primary_user_metadata(
             user_id, writable, user_context, profile_update=True
         )
@@ -1470,13 +1641,13 @@ async def update_user_metadata(
         operation = ProfileReadOperation()
         user = await operation.read("user", user_id, lambda: get_user(user_id, user_context))
         sdk_user_id = user.id if user else user_id
-        inspection = await inspect_linked_user_metadata(
+        inspection = await inspect_user_presentation_metadata(
             sdk_user_id, user_context, user, operation=operation
         )
         updated = cast(JsonDict, inspection["combined_metadata"])
     return {
         "id": sdk_user_id,
-        "meta": rownd_compatibility.public_metadata(updated),
+        "meta": rownd_compatibility.public_metadata(updated, canonical=canonical),
     }
 
 
@@ -1489,8 +1660,13 @@ async def update_user_data(
     *,
     preserve_response_selector: bool = False,
 ) -> JsonDict:
+    if config.metadata_mode == "canonical":
+        user, metadata = await update_canonical_presentation_metadata(user_id, input_data, user_context)
+        return rownd_compatibility.project_rownd_compat_user(
+            user_id if preserve_response_selector else user.id, user, metadata, config, tenant_id, None,
+        )
     sdk_user_id = await update_primary_user_metadata(
-        user_id, input_data, user_context, profile_update=True
+        user_id, input_data, user_context, profile_update=True, config=config,
     )
     return await get_rownd_compat_user(
         user_id if preserve_response_selector else sdk_user_id,
@@ -1520,8 +1696,8 @@ async def get_rownd_compat_user(
         inspection = (
             {}
             if metadata_override is not None and user_override is not None
-            else await inspect_linked_user_metadata(
-                user_id, context, user_override, operation=operation
+            else await inspect_user_presentation_metadata(
+                user_id, context, user_override, operation=operation, config=config,
             )
         )
         st_user = (
@@ -1603,7 +1779,7 @@ async def build_rownd_session_claims(
         return rownd_compatibility.build_rownd_session_claim_payload(
             config, user_id, evidence.user(), json.loads(evidence.metadata_json), current_payload, None,
         )
-    inspection = await inspect_linked_user_metadata(user_id, user_context)
+    inspection = await inspect_user_presentation_metadata(user_id, user_context, config=config)
     user = cast(Optional[User], inspection["user"])
     metadata = cast(JsonDict, inspection["combined_metadata"]) if user else {}
     return rownd_compatibility.build_rownd_session_claim_payload(
@@ -1633,10 +1809,8 @@ async def build_rownd_session_and_anonymous_claims(
         user = evidence.user()
         metadata = json.loads(evidence.metadata_json)
     else:
-        inspection = (
-            await inspect_linked_user_metadata(user_id, user_context)
-            if user_snapshot is None
-            else await inspect_linked_user_metadata(user_id, user_context, user_snapshot)
+        inspection = await inspect_user_presentation_metadata(
+            user_id, user_context, user_snapshot, config=config,
         )
         user = cast(Optional[User], inspection["user"])
         metadata = cast(JsonDict, inspection["combined_metadata"]) if user else {}
@@ -1668,7 +1842,9 @@ async def build_rownd_oauth_payload(
     metadata = (
         cast(
             JsonDict,
-            (await inspect_linked_user_metadata(user.id, user_context, user))["combined_metadata"],
+            (await inspect_user_presentation_metadata(
+                user.id, user_context, user, config=config
+            ))["combined_metadata"],
         )
         if user
         else {}
@@ -1683,7 +1859,9 @@ async def build_rownd_oauth_payload(
     return {
         **payload,
         **(
-            rownd_compatibility.build_standard_oauth_claims(user, scopes, metadata, tenant_id)
+            rownd_compatibility.build_standard_oauth_claims(
+                user, scopes, metadata, tenant_id, canonical=config.metadata_mode == "canonical",
+            )
             if user
             else {}
         ),
@@ -1709,11 +1887,13 @@ async def build_rownd_oauth_user_info(
     payload = current_payload or {}
     standard_claims: JsonDict = {}
     if {"email", "phone", "profile"}.intersection(scopes):
-        inspection = await inspect_linked_user_metadata(user.id, user_context, user)
+        inspection = await inspect_user_presentation_metadata(user.id, user_context, user)
         metadata = cast(JsonDict, inspection["combined_metadata"])
         if "email" in scopes and get_original_rownd_user_id(metadata) is not None:
             payload = {key: value for key, value in payload.items() if key not in {"email", "email_verified"}}
-        standard_claims = rownd_compatibility.build_standard_oauth_claims(user, scopes, metadata, tenant_id)
+        standard_claims = rownd_compatibility.build_standard_oauth_claims(
+            user, scopes, metadata, tenant_id, canonical=get_metadata_mode() == "canonical",
+        )
     return {
         **payload,
         **standard_claims,
@@ -1728,50 +1908,101 @@ async def record_rownd_app_variant_for_user(
     user_context: Optional[UserContext] = None,
     *,
     user_snapshot: Optional[User] = None,
+    tenant_id: str = PUBLIC_TENANT_ID,
 ) -> None:
     if not app_variant_id:
         return
     assert_app_variant_is_configured(config, app_variant_id)
     operation_context = user_context if user_context is not None else {}
-    inspection = (
-        await inspect_linked_user_metadata(user_id, operation_context)
-        if user_snapshot is None
-        else await inspect_linked_user_metadata(user_id, operation_context, user_snapshot)
-    )
-    metadata_user_id = cast(
-        str,
-        inspection.get("rownd_metadata_source_user_id") or inspection["primary_user_id"],
-    )
-    metadata = await get_raw_user_metadata(
-        metadata_user_id, create_uncached_user_context(operation_context)
-    )
-    if metadata != inspection["rownd_metadata_source_metadata"]:
-        clear_supertokens_core_call_cache(operation_context)
-    if "original_rownd_user" in metadata and not validate_migration_metadata(
-        {"original_rownd_user": metadata["original_rownd_user"]}
-    ).valid:
-        return
+    canonical = config.metadata_mode == "canonical"
+    inspection = None
+    if canonical:
+        user = user_snapshot or await get_user(user_id, operation_context)
+        if user is None:
+            raise RowndPluginError("User not found in Rownd")
+        metadata_user_id = user.id
+        metadata = await get_raw_user_metadata(
+            metadata_user_id, create_uncached_user_context(operation_context)
+        )
+    else:
+        inspection = (
+            await inspect_linked_user_metadata(user_id, operation_context)
+            if user_snapshot is None
+            else await inspect_linked_user_metadata(user_id, operation_context, user_snapshot)
+        )
+        metadata_user_id = cast(
+            str, inspection.get("rownd_metadata_source_user_id") or inspection["primary_user_id"],
+        )
+        metadata = await get_raw_user_metadata(
+            metadata_user_id, create_uncached_user_context(operation_context)
+        )
+        if not json_values_equal(metadata, inspection["rownd_metadata_source_metadata"]):
+            clear_supertokens_core_call_cache(operation_context)
+        if "original_rownd_user" in metadata and not validate_migration_metadata(
+            {"original_rownd_user": metadata["original_rownd_user"]}
+        ).valid:
+            return
     original = as_json_dict(metadata.get("original_rownd_user"))
-    if "attributes" in original and not isinstance(original["attributes"], dict):
+    if not canonical and "attributes" in original and not isinstance(original["attributes"], dict):
         return
     attributes = as_json_dict(original.get("attributes"))
-    app_variants = attributes.get("rownd:app_variants") or []
-    if isinstance(app_variants, str):
-        app_variants = [app_variants]
-    if not isinstance(app_variants, list):
-        app_variants = []
+    by_tenant = as_json_dict(attributes.get("rownd:app_variants_by_tenant"))
+    overlay = as_json_dict(metadata.get(ROWND_APP_VARIANTS_KEY)) if canonical else {}
+    scoped = tenant_id != PUBLIC_TENANT_ID
+    legacy = (
+        by_tenant.get(tenant_id) if scoped and (tenant_id in by_tenant or config.resolve_config)
+        else attributes.get("rownd:app_variants")
+    )
+    app_variants = rownd_compatibility.get_string_list(overlay.get(tenant_id, legacy))
+
+    async def mirror_variant(written: JsonDict) -> None:
+        if config.metadata_mode != "dual-write" or inspection is None:
+            return
+        user = cast(Optional[User], inspection["user"])
+        if user is None:
+            return
+        primary_id = cast(str, inspection["primary_user_id"])
+        written_original = as_json_dict(written.get("original_rownd_user"))
+        await mirror_compatibility_presentation_write(
+            user.id, primary_id,
+            written if metadata_user_id == primary_id else inspection["primary_metadata"],
+            metadata_user_id, operation_context,
+            original_rownd_user=written_original if isinstance(written_original.get("data"), dict) else None,
+            sdk_metadata=written if user.id == metadata_user_id else inspection["sdk_metadata"],
+        )
+
     if app_variant_id in app_variants:
+        try:
+            await mirror_variant(metadata)
+        except Exception:
+            log_debug(config, "Rownd app variant mirror replay failed")
         return
-    await usermetadata_asyncio.update_user_metadata(
+    variants = [*app_variants, app_variant_id]
+    if canonical:
+        await usermetadata_asyncio.update_user_metadata(
+            metadata_user_id, {ROWND_APP_VARIANTS_KEY: {**overlay, tenant_id: variants}}, operation_context,
+        )
+        clear_supertokens_core_call_cache(operation_context)
+        return
+
+    updated_attributes = (
+        {**attributes, "rownd:app_variants_by_tenant": {**by_tenant, tenant_id: variants}}
+        if scoped else {**attributes, "rownd:app_variants": variants}
+    )
+    updated_original = {**original, "attributes": updated_attributes}
+    # Compatibility metadata must not invent Rownd provenance for unmigrated users.
+    if config.metadata_mode == "dual-write":
+        if not isinstance(original.get("data"), dict):
+            updated_original["data"] = {"user_id": user_id}
+        if not isinstance(original.get("verified_data"), dict):
+            updated_original["verified_data"] = {}
+    result = await usermetadata_asyncio.update_user_metadata(
         metadata_user_id,
-        {
-            "original_rownd_user": {
-                **original,
-                "attributes": {**attributes, "rownd:app_variants": [*app_variants, app_variant_id]},
-            },
-        },
+        {"original_rownd_user": updated_original},
         operation_context,
     )
+    if config.metadata_mode == "dual-write":
+        await mirror_variant(result.metadata)
 
 
 _BULK_IMPORT_TOTAL_TIMEOUT_SECONDS = 15.0
@@ -3297,7 +3528,11 @@ async def start_pending_email_verification(
     user = await get_user(user_id, user_context)
     if user is None:
         raise RowndPluginError("User not found in Rownd")
-    metadata_inspection = await inspect_linked_user_metadata(user.id, user_context)
+    canonical = config.metadata_mode == "canonical"
+    metadata_inspection = (
+        await inspect_user_presentation_metadata(user.id, user_context, user, config=config)
+        if canonical else await inspect_linked_user_metadata(user.id, user_context)
+    )
     metadata = await get_primary_email_metadata(user, user_context, tenant_id)
     combined_metadata = cast(JsonDict, metadata_inspection["combined_metadata"])
     normalized_email = normalize_email(email)
@@ -3346,7 +3581,12 @@ async def start_pending_email_verification(
         ).get("data")
     ).get("email")
     pending = get_pending_verifications(metadata)
-    pending_email_verifications = [item for item in pending if item.get("field") == "email"]
+    def is_current_pending_email(item: JsonDict) -> bool:
+        return item.get("field") == "email" and (
+            not canonical or (item.get("tenantId") or PUBLIC_TENANT_ID) == tenant_id
+        )
+
+    pending_email_verifications = [item for item in pending if is_current_pending_email(item)]
     if any(item.get("status") == "COMMITTING" for item in pending_email_verifications):
         raise RowndEmailChangeError("CONFLICT", 409, "an email change is already being committed")
 
@@ -3370,6 +3610,21 @@ async def start_pending_email_verification(
             ),
             None,
         )
+        if canonical:
+            if current_passwordless_method is not None:
+                await publish_verified_email_presentation_metadata(
+                    user.id, normalized_email, current_passwordless_method.recipe_user_id.get_as_string(),
+                    tenant_id, user_context,
+                )
+            if pending_email_verifications or current_passwordless_method is not None:
+                await update_primary_user_metadata(
+                    user_id,
+                    {"rownd_pending_verification": [
+                        item for item in pending if not is_current_pending_email(item)
+                    ]},
+                    user_context,
+                )
+            return await get_rownd_compat_user(user_id, config, tenant_id, user_context=user_context)
         updated_metadata = {
             **metadata,
             **(
@@ -3431,9 +3686,9 @@ async def start_pending_email_verification(
     await update_primary_user_metadata(
         user_id,
         {
-            **metadata,
+            **({} if canonical else metadata),
             "rownd_pending_verification": [
-                *[item for item in pending if item.get("field") != "email"],
+                *[item for item in pending if not is_current_pending_email(item)],
                 pending_verification,
             ],
         },
@@ -3465,6 +3720,9 @@ async def start_pending_email_verification(
             )
         await remove_pending_email_verification(user_id, pending_verification_id, user_context)
         raise
+    if canonical:
+        clear_supertokens_core_call_cache(user_context)
+        return await get_rownd_compat_user(user_id, config, tenant_id, user_context=user_context)
     return await get_rownd_compat_user(
         user_id,
         config,
@@ -3647,6 +3905,11 @@ async def reconcile_committing_email_verification(
             or normalize_email(old_method.email) != email
         ):
             raise email_ownership_conflict()
+    canonical = get_metadata_mode() == "canonical"
+    if canonical:
+        await publish_verified_email_presentation_metadata(
+            user_id, normalize_email(plan["value"]), target, tenant, user_context,
+        )
     for email in retired.values():
         result = await passwordless_asyncio.revoke_all_codes(
             tenant,
@@ -3742,15 +4005,13 @@ async def reconcile_committing_email_verification(
         for method in owner.login_methods
     ):
         raise RowndEmailChangeError("CONFLICT", 409, "email retirement is incomplete")
-    inspection = await inspect_linked_user_metadata(user_id, user_context)
-    combined = cast(JsonDict, inspection["combined_metadata"])
-    updated = build_verified_email_metadata(
-        final_metadata,
-        normalize_email(plan["value"]),
-        target,
-        tenant,
-        combined,
-    )
+    updated: JsonDict = {}
+    if not canonical:
+        inspection = await inspect_linked_user_metadata(user_id, user_context)
+        updated = build_verified_email_metadata(
+            final_metadata, normalize_email(plan["value"]), target, tenant,
+            cast(JsonDict, inspection["combined_metadata"]),
+        )
     updated["rownd_pending_verification"] = [
         item
         for item in get_pending_verifications(final_metadata)
@@ -3811,6 +4072,7 @@ async def complete_pending_email_verification(
     primary_mapping = await get_primary_user_mapping(user_id, user_context)
     primary_metadata_user_id = primary_mapping.supertokens_user_id if primary_mapping else user_id
     metadata = await get_raw_user_metadata(primary_metadata_user_id, user_context)
+    canonical = get_metadata_mode() == "canonical"
     pending = get_pending_verifications(metadata)
     normalized_email = normalize_email(email)
     pending_verification = next(
@@ -3945,6 +4207,27 @@ async def complete_pending_email_verification(
             )
 
         async def inspect_verified_email_metadata(canonical_id: str) -> Tuple[JsonDict, JsonDict]:
+            if canonical:
+                target = await get_raw_user_metadata(primary_metadata_user_id, user_context)
+                presentation = (
+                    target if primary_metadata_user_id == user_id else
+                    await get_raw_user_metadata(user_id, user_context)
+                )
+                # Validate the presentation before performing any credential changes.
+                verified_email_presentation_patch(
+                    presentation, user_id, normalized_email, canonical_id, tenant_id,
+                )
+                return target, {
+                    **target,
+                    "rownd_email_recipe_user_id": canonical_id,
+                    "rownd_email_recipe_user_ids": {
+                        **as_json_dict(target.get("rownd_email_recipe_user_ids")), tenant_id: canonical_id,
+                    },
+                    "rownd_pending_verification": [
+                        item for item in get_pending_verifications(target)
+                        if item.get("id") != pending_verification.get("id")
+                    ],
+                }
             inspection = await inspect_linked_user_metadata(user_id, user_context)
             target = cast(JsonDict, inspection["primary_metadata"])
             combined = cast(JsonDict, inspection["combined_metadata"])
@@ -4152,6 +4435,13 @@ async def complete_pending_email_verification(
         target_metadata, updated_metadata = await inspect_verified_email_metadata(
             canonical_email_recipe_user_id,
         )
+        previous_presentation = None
+        if get_metadata_mode() == "dual-write" and primary_metadata_user_id != user_id:
+            sdk_metadata = await get_raw_user_metadata(user_id, user_context)
+            previous_presentation = {
+                key: sdk_metadata.get(key)
+                for key in ("original_rownd_user", *PRESENTATION_EMAIL_STATE_FIELDS)
+            }
         # Unchanged top-level nulls are values, not metadata-patch deletion requests.
         await update_primary_user_metadata(
             user_id,
@@ -4162,6 +4452,10 @@ async def complete_pending_email_verification(
             },
             user_context,
         )
+        if canonical:
+            previous_presentation = await publish_verified_email_presentation_metadata(
+                user_id, normalized_email, canonical_email_recipe_user_id, tenant_id, user_context,
+            )
         completion_phase = "COMPLETED"
 
         async def rollback_on_session_replacement_failure() -> None:
@@ -4188,6 +4482,10 @@ async def complete_pending_email_verification(
                     },
                     user_context,
                 )
+                if previous_presentation is not None and primary_metadata_user_id != user_id:
+                    await usermetadata_asyncio.update_user_metadata(
+                        user_id, previous_presentation, user_context,
+                    )
 
             async def revoke_sessions() -> None:
                 await session_asyncio.revoke_all_sessions_for_user(
@@ -5127,6 +5425,50 @@ async def reject_inactive_pending_email_verification(
         409,
         "email change session is no longer active; start the email change again",
     )
+
+
+def verified_email_presentation_patch(
+    metadata: JsonDict, user_id: str, email: str, recipe_user_id: str, tenant_id: str,
+) -> JsonDict:
+    if "original_rownd_user" in metadata:
+        # Retain Python's malformed-snapshot guard before publishing credential state.
+        build_verified_email_metadata(metadata, email, recipe_user_id, tenant_id)
+        original = as_json_dict(metadata["original_rownd_user"])
+    else:
+        original = {"state": "enabled", "auth_level": "verified", "groups": [], "meta": {}}
+    data = as_json_dict(original.get("data"))
+    return {
+        "original_rownd_user": {
+            **original,
+            "data": {**data, "user_id": user_id if data.get("user_id") is None else data["user_id"], "email": email},
+            "verified_data": {**as_json_dict(original.get("verified_data")), "email": email},
+        },
+        "rownd_email_recipe_user_id": recipe_user_id,
+        "rownd_email_recipe_user_ids": {
+            **as_json_dict(metadata.get("rownd_email_recipe_user_ids")), tenant_id: recipe_user_id,
+        },
+        "rownd_email_metadata_version": 1,
+    }
+
+
+async def publish_verified_email_presentation_metadata(
+    user_id: str, email: str, recipe_user_id: str, tenant_id: str, user_context: UserContext,
+) -> JsonDict:
+    clear_supertokens_core_call_cache(user_context)
+    user = await get_user(user_id, user_context)
+    if user is None:
+        raise RowndPluginError("User not found in Rownd")
+    if user.id != user_id or not any(
+        method.recipe_user_id.get_as_string() == recipe_user_id
+        and method.recipe_id == "passwordless" and method.verified
+        and tenant_id in method.tenant_ids and normalize_email(method.email) == email
+        for method in user.login_methods
+    ):
+        raise email_ownership_conflict()
+    metadata = await get_raw_user_metadata(user.id, user_context)
+    patch = verified_email_presentation_patch(metadata, user.id, email, recipe_user_id, tenant_id)
+    await usermetadata_asyncio.update_user_metadata(user.id, patch, user_context)
+    return {key: metadata.get(key) for key in patch}
 
 
 def build_verified_email_metadata(
