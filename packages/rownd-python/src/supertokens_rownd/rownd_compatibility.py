@@ -24,6 +24,7 @@ from .types import JsonDict, RowndPluginConfig
 
 
 SUPERTOKENS_FAKE_EMAIL_DOMAIN = "stfakeemail.supertokens.com"
+ACTIVITY_METADATA_FIELDS = frozenset({"last_sign_in", "last_active", "last_sign_in_method"})
 
 
 def public_metadata(metadata: JsonDict) -> JsonDict:
@@ -230,6 +231,8 @@ def project_rownd_compat_user(
     config: Optional[RowndPluginConfig],
     tenant_id: str,
     latest_session_info: Optional[Any],
+    *,
+    include_activity: bool = False,
 ) -> JsonDict:
     original = as_json_dict(metadata.get("original_rownd_user"))
     original_data = get_rownd_profile_data(metadata)
@@ -341,7 +344,7 @@ def project_rownd_compat_user(
         next(
             (
                 method
-                for method in tenant_login_methods
+                for method in st_user.login_methods
                 if method.recipe_user_id.get_as_string() == latest_recipe_user_id
             ),
             None,
@@ -349,7 +352,7 @@ def project_rownd_compat_user(
         if latest_recipe_user_id
         else None
     )
-    if last_method is None:
+    if latest_recipe_user_id is None:
         last_method = (
             max(tenant_login_methods, key=lambda method: method.time_joined)
             if tenant_login_methods
@@ -370,10 +373,10 @@ def project_rownd_compat_user(
             **metadata_meta,
             "created": iso_from_ms(st_user.time_joined),
             "first_sign_in": iso_from_ms(st_user.time_joined),
-            "last_sign_in": iso_from_ms(last_sign_in_at),
-            "last_active": iso_from_ms(last_sign_in_at),
+            "last_sign_in": iso_from_ms(last_sign_in_at) if include_activity else None,
+            "last_active": iso_from_ms(last_sign_in_at) if include_activity else None,
             "first_sign_in_method": map_login_method(first_method),
-            "last_sign_in_method": map_login_method(last_method),
+            "last_sign_in_method": map_login_method(last_method) if include_activity else None,
         },
         "verified_data": verified_data,
         "state": original.get("state", "enabled"),

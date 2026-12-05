@@ -8,7 +8,7 @@ from typing import Awaitable, Callable, Iterator, Optional, cast
 from supertokens_python.recipe.emailverification import EmailVerificationClaim
 from supertokens_python.recipe.session import asyncio as session_asyncio
 from supertokens_python.recipe.session.interfaces import ClaimsValidationResult
-from supertokens_python.types import User
+from supertokens_python.types import LoginMethod, User
 from supertokens_python.types.base import UserContext
 
 from .errors import RowndEmailChangeError, RowndPluginError
@@ -132,19 +132,35 @@ async def session_authentication_origin(
                 # Unmarked sessions on moved aliases cannot prove their original credential.
                 return "instant"
 
-    recipe = await freshly_resolve_sdk_user_id_to_internal(recipe_user_id, context)
-    for method in user.login_methods:
-        method_id = await freshly_resolve_sdk_user_id_to_internal(
-            method.recipe_user_id.get_as_string(), context
-        )
-        if method_id != recipe:
-            continue
+    def origin(method: LoginMethod) -> Optional[str]:
         provider = method.third_party.id if method.third_party else None
         if provider == "instant":
             return "instant"
         if provider != "guest":
             return "authenticated"
-    return None
+        return None
+
+    candidates = [
+        (method.recipe_user_id.get_as_string(), candidate)
+        for method in user.login_methods
+        if (candidate := origin(method)) is not None
+    ]
+    exact_index = next(
+        (i for i, (method_id, _) in enumerate(candidates) if method_id == recipe_user_id),
+        len(candidates),
+    )
+    exact_origin = candidates[exact_index][1] if exact_index < len(candidates) else None
+    end = exact_index
+    # Earlier aliases can override an exact match; only inspect through the last
+    # candidate that could disagree, retaining the original login method order.
+    while exact_origin is not None and end and candidates[end - 1][1] == exact_origin:
+        end -= 1
+    if end:
+        recipe = await freshly_resolve_sdk_user_id_to_internal(recipe_user_id, context)
+        for method_id, candidate in candidates[:end]:
+            if await freshly_resolve_sdk_user_id_to_internal(method_id, context) == recipe:
+                return candidate
+    return exact_origin
 
 
 def ambiguous_owner_session_aliases(plan: JsonDict) -> set[str]:

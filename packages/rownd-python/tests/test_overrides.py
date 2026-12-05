@@ -3080,7 +3080,7 @@ async def test_repository_resolves_compatibility_policy_from_owning_module(
         lambda *_args, **_kwargs: {"policy_owner_patch": True},
     )
 
-    user_info = await supertokens_repository.build_rownd_oauth_user_info(user, {}, [], {}, "public")
+    user_info = await supertokens_repository.build_rownd_oauth_user_info(user, {}, ["profile"], {}, "public")
 
     assert user_info["policy_owner_patch"] is True
 
@@ -3090,13 +3090,17 @@ async def test_passwordless_consume_records_app_variant_before_refresh(
 ):
     events: list[tuple[str, str, Optional[str]]] = []
     returned_session = SimpleNamespace()
+    user = SimpleNamespace(id="passwordless-user")
 
     async def record_variant(
         config: RowndPluginConfig,
         user_id: str,
         app_variant_id: Optional[str],
         user_context: Dict[str, Any],
+        *,
+        user_snapshot: User,
     ):
+        assert user_snapshot is user
         events.append(("record", user_id, app_variant_id))
 
     async def refresh_claims(
@@ -3106,7 +3110,10 @@ async def test_passwordless_consume_records_app_variant_before_refresh(
         app_variant_id: Optional[str],
         user_context: Dict[str, Any],
         proven_authentication: bool = False,
+        *,
+        user_snapshot: User,
     ):
+        assert user_snapshot is user
         assert session is returned_session
         events.append(("refresh", user_id, app_variant_id))
 
@@ -3123,7 +3130,7 @@ async def test_passwordless_consume_records_app_variant_before_refresh(
     ):
         assert user_context["rowndAppVariantId"] == "variant_123"
         return SimpleNamespace(
-            status="OK", user=SimpleNamespace(id="passwordless-user"), session=returned_session
+            status="OK", user=user, session=returned_session
         )
 
     monkeypatch.setattr(plugin, "record_rownd_app_variant_for_user", record_variant)
@@ -3177,7 +3184,9 @@ async def test_native_sign_in_preserves_success_with_malformed_variant_metadata(
     monkeypatch.setattr(
         supertokens_repository,
         "inspect_linked_user_metadata",
-        AsyncMock(return_value={"primary_user_id": "native-user"}),
+        AsyncMock(return_value={
+            "primary_user_id": "native-user", "rownd_metadata_source_metadata": stored,
+        }),
     )
     monkeypatch.setattr(supertokens_repository, "get_raw_user_metadata", get_raw)
     monkeypatch.setattr(supertokens_repository.usermetadata_asyncio, "update_user_metadata", update)
@@ -3209,7 +3218,8 @@ async def test_native_sign_in_preserves_success_with_malformed_variant_metadata(
     update.assert_not_awaited()
     assert stored == {"original_rownd_user": original_metadata}
     refresh.assert_awaited_once_with(
-        config, returned_session, "native-user", "variant_123", original_api.await_args.args[-1], True
+        config, returned_session, "native-user", "variant_123", original_api.await_args.args[-1], True,
+        user_snapshot=successful.user,
     )
 
 
@@ -3251,13 +3261,17 @@ async def test_thirdparty_sign_in_records_app_variant_before_refresh(
 ):
     events: list[tuple[str, str, Optional[str]]] = []
     returned_session = SimpleNamespace()
+    user = SimpleNamespace(id="thirdparty-user")
 
     async def record_variant(
         config: RowndPluginConfig,
         user_id: str,
         app_variant_id: Optional[str],
         user_context: Dict[str, Any],
+        *,
+        user_snapshot: User,
     ):
+        assert user_snapshot is user
         events.append(("record", user_id, app_variant_id))
 
     async def refresh_claims(
@@ -3267,7 +3281,10 @@ async def test_thirdparty_sign_in_records_app_variant_before_refresh(
         app_variant_id: Optional[str],
         user_context: Dict[str, Any],
         proven_authentication: bool = False,
+        *,
+        user_snapshot: User,
     ):
+        assert user_snapshot is user
         assert session is returned_session
         events.append(("refresh", user_id, app_variant_id))
 
@@ -3283,7 +3300,7 @@ async def test_thirdparty_sign_in_records_app_variant_before_refresh(
     ):
         assert user_context["rowndAppVariantId"] == "variant_123"
         return SimpleNamespace(
-            status="OK", user=SimpleNamespace(id="thirdparty-user"), session=returned_session
+            status="OK", user=user, session=returned_session
         )
 
     monkeypatch.setattr(plugin, "record_rownd_app_variant_for_user", record_variant)
@@ -4493,12 +4510,14 @@ async def test_app_variant_uses_fresh_raw_metadata_before_write(
         return {
             "primary_user_id": "primary",
             "rownd_metadata_source_user_id": "source",
+            "rownd_metadata_source_metadata": {},
         }
 
     async def get_raw(user_id: str, user_context: Dict[str, Any]):
         assert user_id == "source"
-        assert user_context is context
+        assert user_context is not context
         assert user_context["_default"]["core_call_cache"] == {}
+        assert context["_default"]["core_call_cache"] == {"metadata": "stale"}
         return {"original_rownd_user": fresh_original}
 
     async def update(user_id: str, metadata: Dict[str, Any], user_context: Dict[str, Any]):
@@ -4588,7 +4607,9 @@ async def test_app_variant_writer_composes_with_migration_classification(
     monkeypatch.setattr(
         supertokens_repository,
         "inspect_linked_user_metadata",
-        AsyncMock(return_value={"primary_user_id": "native-user"}),
+        AsyncMock(return_value={
+            "primary_user_id": "native-user", "rownd_metadata_source_metadata": stored,
+        }),
     )
     monkeypatch.setattr(
         supertokens_repository, "get_raw_user_metadata", AsyncMock(return_value=stored)
@@ -4676,7 +4697,7 @@ async def test_app_variant_writer_skips_malformed_original_without_cleaning(
     writer = AsyncMock()
     monkeypatch.setattr(
         supertokens_repository, "inspect_linked_user_metadata",
-        AsyncMock(return_value={"primary_user_id": "user"}),
+        AsyncMock(return_value={"primary_user_id": "user", "rownd_metadata_source_metadata": stored}),
     )
     monkeypatch.setattr(
         supertokens_repository, "get_raw_user_metadata", AsyncMock(return_value=stored)
@@ -4707,7 +4728,9 @@ async def test_app_variant_writer_preserves_guest_membership_and_is_idempotent(
     monkeypatch.setattr(
         supertokens_repository,
         "inspect_linked_user_metadata",
-        AsyncMock(return_value={"primary_user_id": "guest-user"}),
+        AsyncMock(return_value={
+            "primary_user_id": "guest-user", "rownd_metadata_source_metadata": stored,
+        }),
     )
     monkeypatch.setattr(
         supertokens_repository, "get_raw_user_metadata", AsyncMock(return_value=stored)

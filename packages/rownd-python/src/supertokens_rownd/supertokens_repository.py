@@ -48,6 +48,7 @@ from supertokens_python.recipe.passwordless import asyncio as passwordless_async
 from supertokens_python.recipe.passwordless.interfaces import RevokeAllCodesOkResult
 from supertokens_python.recipe.session import SessionContainer
 from supertokens_python.recipe.session import asyncio as session_asyncio
+from supertokens_python.recipe.session.interfaces import SessionInformationResult
 from supertokens_python.recipe.thirdparty import asyncio as thirdparty_asyncio
 from supertokens_python.recipe.thirdparty.interfaces import (
     ManuallyCreateOrUpdateUserOkResult,
@@ -85,6 +86,7 @@ from .errors import (
     RowndPluginError,
 )
 from .logger import log_debug, log_warning
+from .profile_read import ProfileReadOperation
 from .identity import core_phone_number
 from .provider_migration import checkpoint_introduction, confirm_introduction, repair_provider_lifecycle
 from .migration_authority import (
@@ -131,11 +133,13 @@ from .types import (
     ParsedCommittingEmailVerification,
     ParsedPendingEmailVerification,
     RowndPluginConfig,
+    RowndTelemetryClient,
 )
 from .utils import (
     clear_supertokens_core_call_cache,
     create_derived_user_context,
     create_pending_email_verification_user_context,
+    create_uncached_user_context,
     optional_string,
 )
 
@@ -1216,26 +1220,31 @@ def combine_linked_metadata(
         "combined_metadata": {**primary_metadata, **metadata_update},
         "metadata_update": metadata_update,
         "rownd_metadata_source_user_id": source_user_id,
+        "rownd_metadata_source_metadata": (
+            profile_metadata if source_user_id is not None else primary_metadata
+        ),
     }
 
 
-async def get_internal_primary_user_id(user_id: str, user_context: UserContext) -> Optional[str]:
-    clear_supertokens_core_call_cache(user_context)
-    user = await get_user(user_id, user_context)
-    if user is None:
-        return None
-    mapping = await get_primary_user_mapping(user.id, user_context)
-    return mapping.supertokens_user_id if mapping else user.id
-
-
 async def get_primary_user_mapping(
-    user_id: str, user_context: Optional[UserContext] = None
+    user_id: str,
+    user_context: Optional[UserContext] = None,
+    *,
+    operation: Optional[ProfileReadOperation] = None,
 ) -> Optional[GetUserIdMappingOkResult]:
     context = user_context if user_context is not None else {}
-    internal = await get_user_id_mapping(user_id, "SUPERTOKENS", context)
+
+    async def lookup(kind: Literal["SUPERTOKENS", "EXTERNAL"]):
+        if operation is None:
+            return await get_user_id_mapping(user_id, kind, context)
+        return await operation.read(
+            "mapping", (kind, user_id), lambda: get_user_id_mapping(user_id, kind, context)
+        )
+
+    internal = await lookup("SUPERTOKENS")
     if isinstance(internal, GetUserIdMappingOkResult):
         return internal
-    external = await get_user_id_mapping(user_id, "EXTERNAL", context)
+    external = await lookup("EXTERNAL")
     return external if isinstance(external, GetUserIdMappingOkResult) else None
 
 
@@ -1308,23 +1317,41 @@ async def inspect_linked_user_metadata(
     user_id: str,
     user_context: Optional[UserContext] = None,
     user_override: Optional[User] = None,
+    *,
+    operation: Optional[ProfileReadOperation] = None,
 ) -> Dict[str, Any]:
-    user = user_override if user_override is not None else await get_user(user_id, user_context)
+    async def read_user(selector: str) -> Optional[User]:
+        if operation is None:
+            return await get_user(selector, user_context)
+        return await operation.read("user", selector, lambda: get_user(selector, user_context))
+
+    async def read_metadata(selector: str) -> JsonDict:
+        if operation is None:
+            return await get_raw_user_metadata(selector, user_context)
+        return await operation.read(
+            "metadata", selector, lambda: get_raw_user_metadata(selector, user_context)
+        )
+
+    user = user_override if user_override is not None else await read_user(user_id)
     reference_id = user_id
     visited = {user_id}
     while user is None:
-        reference = await get_raw_user_metadata(reference_id, user_context)
+        reference = await read_metadata(reference_id)
         target = reference.get("rownd_migration_canonical_target", reference.get("rownd_migration_target"))
         if not isinstance(target, str) or not target or target in visited:
             break
         visited.add(target)
         reference_id = target
-        user = await get_user(target, user_context)
+        user = await read_user(target)
     if user is None:
-        metadata = await get_raw_user_metadata(user_id, user_context)
+        metadata = await read_metadata(user_id)
         return {**combine_linked_metadata(user_id, metadata, []), "user": None}
 
-    mapping = await get_primary_user_mapping(user.id, user_context)
+    mapping = (
+        await get_primary_user_mapping(user.id, user_context)
+        if operation is None
+        else await get_primary_user_mapping(user.id, user_context, operation=operation)
+    )
     primary_user_id = mapping.supertokens_user_id if mapping else user.id
     linked_user_ids = sorted(
         {
@@ -1335,9 +1362,9 @@ async def inspect_linked_user_metadata(
         | (visited - {primary_user_id})
     )
     metadata_results = await asyncio.gather(
-        get_raw_user_metadata(primary_user_id, user_context),
+        read_metadata(primary_user_id),
         *(
-            get_raw_user_metadata(linked_user_id, user_context)
+            read_metadata(linked_user_id)
             for linked_user_id in linked_user_ids
         ),
     )
@@ -1348,7 +1375,7 @@ async def inspect_linked_user_metadata(
         mapping.external_user_id if mapping else None,
     )
     if mapping:
-        alias = await get_raw_user_metadata(mapping.external_user_id, user_context)
+        alias = await read_metadata(mapping.external_user_id)
         cast(JsonDict, combined["combined_metadata"]).update(
             get_mapped_email_pointer_fallback(metadata_results[0], alias, user)
         )
@@ -1368,7 +1395,7 @@ async def update_primary_user_metadata(
     metadata_update: JsonDict,
     user_context: Optional[UserContext] = None,
     profile_update: bool = False,
-) -> Tuple[str, JsonDict]:
+) -> str:
     user = await get_user(user_id, user_context)
     mapping = await get_primary_user_mapping(user.id, user_context) if user else None
     primary_user_id = mapping.supertokens_user_id if mapping else user.id if user else user_id
@@ -1411,8 +1438,8 @@ async def update_primary_user_metadata(
             )
             updates = {**fallback, **updates}
         updates["rownd_email_metadata_version"] = 1
-    result = await usermetadata_asyncio.update_user_metadata(primary_user_id, updates, user_context)
-    return primary_user_id, result.metadata or {}
+    await usermetadata_asyncio.update_user_metadata(primary_user_id, updates, user_context)
+    return user.id if user else user_id
 
 
 async def replace_primary_user_metadata(
@@ -1430,11 +1457,25 @@ async def replace_primary_user_metadata(
 async def update_user_metadata(
     user_id: str, input_meta: JsonDict, user_context: Optional[UserContext] = None
 ) -> JsonDict:
-    await update_primary_user_metadata(user_id, input_meta, user_context, profile_update=True)
-    user = await get_user(user_id, user_context)
-    updated = await get_user_metadata(user_id, user_context)
+    writable = {
+        key: value for key, value in input_meta.items()
+        if key not in rownd_compatibility.ACTIVITY_METADATA_FIELDS
+    }
+    if writable:
+        sdk_user_id = await update_primary_user_metadata(
+            user_id, writable, user_context, profile_update=True
+        )
+        updated = await get_user_metadata(sdk_user_id, user_context)
+    else:
+        operation = ProfileReadOperation()
+        user = await operation.read("user", user_id, lambda: get_user(user_id, user_context))
+        sdk_user_id = user.id if user else user_id
+        inspection = await inspect_linked_user_metadata(
+            sdk_user_id, user_context, user, operation=operation
+        )
+        updated = cast(JsonDict, inspection["combined_metadata"])
     return {
-        "id": user.id if user else user_id,
+        "id": sdk_user_id,
         "meta": rownd_compatibility.public_metadata(updated),
     }
 
@@ -1445,9 +1486,18 @@ async def update_user_data(
     input_data: JsonDict,
     tenant_id: str = PUBLIC_TENANT_ID,
     user_context: Optional[UserContext] = None,
+    *,
+    preserve_response_selector: bool = False,
 ) -> JsonDict:
-    await update_primary_user_metadata(user_id, input_data, user_context, profile_update=True)
-    return await get_rownd_compat_user(user_id, config, tenant_id, user_context=user_context)
+    sdk_user_id = await update_primary_user_metadata(
+        user_id, input_data, user_context, profile_update=True
+    )
+    return await get_rownd_compat_user(
+        user_id if preserve_response_selector else sdk_user_id,
+        config,
+        tenant_id,
+        user_context=user_context,
+    )
 
 
 async def get_rownd_compat_user(
@@ -1457,52 +1507,85 @@ async def get_rownd_compat_user(
     metadata_override: Optional[JsonDict] = None,
     user_override: Optional[User] = None,
     user_context: Optional[UserContext] = None,
+    *,
+    include_activity: bool = False,
+    telemetry_client: Optional[RowndTelemetryClient] = None,
 ) -> JsonDict:
-    inspection = (
-        None
-        if metadata_override is not None and user_override is not None
-        else await inspect_linked_user_metadata(user_id, user_context, user_override)
+    operation = ProfileReadOperation()
+    context = create_derived_user_context(
+        user_context if user_context is not None else {}, {"rowndProfileOperationId": operation.id}
     )
-    metadata = (
-        metadata_override
-        if metadata_override is not None
-        else cast(JsonDict, cast(JsonDict, inspection)["combined_metadata"])
-    )
-    st_user = (
-        user_override
-        if user_override is not None
-        else cast(Optional[User], cast(JsonDict, inspection)["user"])
-    )
-    if st_user is None:
-        raise RowndPluginError("User not found in Rownd")
-
-    latest_session_info = await get_latest_session_info(st_user.id, tenant_id, user_context)
-    return rownd_compatibility.project_rownd_compat_user(
-        st_user.id, st_user, metadata, config, tenant_id, latest_session_info
-    )
+    failed = True
+    try:
+        inspection = (
+            {}
+            if metadata_override is not None and user_override is not None
+            else await inspect_linked_user_metadata(
+                user_id, context, user_override, operation=operation
+            )
+        )
+        st_user = (
+            user_override if user_override is not None else cast(Optional[User], inspection["user"])
+        )
+        if st_user is None:
+            raise RowndPluginError("User not found in Rownd")
+        metadata = (
+            metadata_override if metadata_override is not None
+            else cast(JsonDict, inspection["combined_metadata"])
+        )
+        latest_session_info = (
+            await get_latest_session_info(st_user.id, tenant_id, context, operation=operation)
+            if include_activity else None
+        )
+        profile = rownd_compatibility.project_rownd_compat_user(
+            user_id, st_user, metadata, config, tenant_id, latest_session_info,
+            include_activity=include_activity,
+        )
+        failed = False
+        return profile
+    finally:
+        operation.finish(include_activity, config, telemetry_client, failed)
 
 
 async def get_latest_session_info(
     user_id: str,
     tenant_id: str = PUBLIC_TENANT_ID,
     user_context: Optional[UserContext] = None,
-):
-    try:
-        handles = await session_asyncio.get_all_session_handles_for_user(
+    *,
+    operation: Optional[ProfileReadOperation] = None,
+) -> Optional[SessionInformationResult]:
+    async def list_handles() -> List[str]:
+        return await session_asyncio.get_all_session_handles_for_user(
             user_id,
             fetch_sessions_for_linked_accounts=True,
             tenant_id=tenant_id,
             user_context=user_context,
         )
-    except Exception:
-        return None
+    handles = (
+        await list_handles() if operation is None
+        else await operation.read("sessionList", (user_id, tenant_id), list_handles)
+    )
+
+    async def read_session(handle: str) -> Optional[SessionInformationResult]:
+        if operation is None:
+            return await session_asyncio.get_session_information(handle, user_context)
+        return await operation.read(
+            "sessionDetail", handle,
+            lambda: session_asyncio.get_session_information(handle, user_context),
+        )
+
     latest = None
-    for handle in handles:
-        session_info = await session_asyncio.get_session_information(handle, user_context)
-        if session_info is not None and (
-            latest is None or session_info.time_created > latest.time_created
-        ):
-            latest = session_info
+    for start in range(0, len(handles), 4):
+        results = await asyncio.gather(
+            *(read_session(handle) for handle in handles[start:start + 4]), return_exceptions=True
+        )
+        for session_info in results:
+            if isinstance(session_info, BaseException):
+                raise session_info
+            if session_info is not None and (
+                latest is None or session_info.time_created > latest.time_created
+            ):
+                latest = session_info
     return latest
 
 
@@ -1536,16 +1619,25 @@ async def build_rownd_session_and_anonymous_claims(
     user_context: UserContext,
     recipe_user_id: Optional[str] = None,
     creating: bool = False,
+    *,
+    user_snapshot: Optional[User] = None,
 ) -> Tuple[JsonDict, JsonDict]:
     from .session_authentication import session_authentication_origin
     from .migration_plan import current_session_evidence
 
-    evidence = current_session_evidence(config, user_id, user_context, recipe_user_id) if creating and app_variant_id is None else None
+    evidence = (
+        current_session_evidence(config, user_id, user_context, recipe_user_id)
+        if creating and app_variant_id is None and user_snapshot is None else None
+    )
     if evidence is not None:
         user = evidence.user()
         metadata = json.loads(evidence.metadata_json)
     else:
-        inspection = await inspect_linked_user_metadata(user_id, user_context)
+        inspection = (
+            await inspect_linked_user_metadata(user_id, user_context)
+            if user_snapshot is None
+            else await inspect_linked_user_metadata(user_id, user_context, user_snapshot)
+        )
         user = cast(Optional[User], inspection["user"])
         metadata = cast(JsonDict, inspection["combined_metadata"]) if user else {}
     origin = await session_authentication_origin(
@@ -1614,16 +1706,17 @@ async def build_rownd_oauth_user_info(
     tenant_id: str,
     user_context: Optional[UserContext] = None,
 ) -> JsonDict:
-    metadata = cast(
-        JsonDict,
-        (await inspect_linked_user_metadata(user.id, user_context, user))["combined_metadata"],
-    )
     payload = current_payload or {}
-    if "email" in scopes and get_original_rownd_user_id(metadata) is not None:
-        payload = {key: value for key, value in payload.items() if key not in {"email", "email_verified"}}
+    standard_claims: JsonDict = {}
+    if {"email", "phone", "profile"}.intersection(scopes):
+        inspection = await inspect_linked_user_metadata(user.id, user_context, user)
+        metadata = cast(JsonDict, inspection["combined_metadata"])
+        if "email" in scopes and get_original_rownd_user_id(metadata) is not None:
+            payload = {key: value for key, value in payload.items() if key not in {"email", "email_verified"}}
+        standard_claims = rownd_compatibility.build_standard_oauth_claims(user, scopes, metadata, tenant_id)
     return {
         **payload,
-        **rownd_compatibility.build_standard_oauth_claims(user, scopes, metadata, tenant_id),
+        **standard_claims,
         **rownd_compatibility.pick_oauth_user_info_rownd_claims(access_token_payload),
     }
 
@@ -1633,18 +1726,27 @@ async def record_rownd_app_variant_for_user(
     user_id: str,
     app_variant_id: Optional[str],
     user_context: Optional[UserContext] = None,
+    *,
+    user_snapshot: Optional[User] = None,
 ) -> None:
     if not app_variant_id:
         return
     assert_app_variant_is_configured(config, app_variant_id)
     operation_context = user_context if user_context is not None else {}
-    inspection = await inspect_linked_user_metadata(user_id, operation_context)
+    inspection = (
+        await inspect_linked_user_metadata(user_id, operation_context)
+        if user_snapshot is None
+        else await inspect_linked_user_metadata(user_id, operation_context, user_snapshot)
+    )
     metadata_user_id = cast(
         str,
         inspection.get("rownd_metadata_source_user_id") or inspection["primary_user_id"],
     )
-    clear_supertokens_core_call_cache(operation_context)
-    metadata = await get_raw_user_metadata(metadata_user_id, operation_context)
+    metadata = await get_raw_user_metadata(
+        metadata_user_id, create_uncached_user_context(operation_context)
+    )
+    if metadata != inspection["rownd_metadata_source_metadata"]:
+        clear_supertokens_core_call_cache(operation_context)
     if "original_rownd_user" in metadata and not validate_migration_metadata(
         {"original_rownd_user": metadata["original_rownd_user"]}
     ).valid:

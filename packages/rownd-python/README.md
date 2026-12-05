@@ -649,6 +649,7 @@ The plugin exposes Rownd-compatible user/session behavior for migrated and new S
 - Passwordless and third-party sign-in refresh Rownd session claims after account linking while preserving the linked guest's `anonymous_id`.
 
 - Compatibility reads combine metadata from the primary and linked recipe users. Profile and metadata writes target the primary user without relocating linked Rownd metadata.
+- **Breaking:** `GET /plugin/rownd/user` returns `meta.last_sign_in`, `meta.last_active`, and `meta.last_sign_in_method` as `null` by default. Pass `?include_activity=true` to derive them from active sessions, with the existing account fallback when no session is available. `profile=lightweight-v1` is ignored. `PUT /plugin/rownd/user/meta` ignores these three derived fields.
 - Google and Apple third-party login methods are exposed as `google_id` and `apple_id` in Rownd-compatible user payloads.
 - OAuth2 Provider tokens and userinfo responses include Rownd claims plus standard `email`, `phone`, and `profile` claims when those scopes are requested.
 - OAuth2 `resource=app:*` requests are translated to SuperTokens `audience=app:*` for Rownd-compatible OAuth clients.

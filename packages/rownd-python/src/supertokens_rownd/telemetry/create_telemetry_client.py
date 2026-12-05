@@ -97,6 +97,7 @@ class _MigrationTelemetryTaskRegistry:
 
 
 _migration_tasks = _MigrationTelemetryTaskRegistry()
+_profile_read_tasks = _MigrationTelemetryTaskRegistry(delivery_timeout=0.25)
 
 
 class _JwksDiagnosticLimiter:
@@ -157,6 +158,10 @@ def record_jwks_diagnostic(client: RowndTelemetryClient, event: JsonDict) -> Non
         _jwks_diagnostics.submit(client, event)
     except Exception:
         pass
+
+
+def record_profile_read(client: RowndTelemetryClient, event: JsonDict) -> None:
+    _profile_read_tasks.submit(client, event)
 
 
 async def record_success(

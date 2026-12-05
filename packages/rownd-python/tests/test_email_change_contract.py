@@ -97,12 +97,13 @@ async def test_dynamic_nullable_policy_is_isolated_and_inherits():
 async def test_owner_fence_precedes_config_and_mutation(monkeypatch, field_route, context, query):
     resolver = AsyncMock(side_effect=AssertionError("must not resolve config"))
     writes = AsyncMock(side_effect=AssertionError("must not mutate"))
-    owners = {"external": "internal", "foreign": "different"}
+    owners = {"external": SimpleNamespace(id="internal"), "foreign": SimpleNamespace(id="different")}
     monkeypatch.setattr(
         repository,
-        "get_internal_primary_user_id",
+        "get_user",
         AsyncMock(side_effect=lambda uid, _: owners.get(uid)),
     )
+    monkeypatch.setattr(repository, "get_primary_user_mapping", AsyncMock(return_value=None))
     monkeypatch.setattr(repository, "update_user_data", writes)
     monkeypatch.setattr(repository, "start_pending_email_verification", writes)
     session = SimpleNamespace(get_user_id=lambda _: "external", get_tenant_id=lambda _: "tenant")
@@ -261,7 +262,11 @@ async def test_owner_hints_require_existing_primary_even_when_ids_equal(monkeypa
     monkeypatch.setattr(repository, "get_user", AsyncMock(return_value=None))
     mapping = AsyncMock(side_effect=AssertionError("nonexistent user must not establish ownership"))
     monkeypatch.setattr(repository, "get_primary_user_mapping", mapping)
-    assert await repository.get_internal_primary_user_id("deleted", {}) is None
+    session = SimpleNamespace(get_user_id=lambda _: "deleted", get_tenant_id=lambda _: "public")
+    result = await impl.validate_expected_profile_owner(
+        cast(Any, Request({}, {})), cast(Any, session), {"rowndExpectedUserId": "deleted"}, {}
+    )
+    assert result is not None and result["code"] == 409
     mapping.assert_not_called()
 
 

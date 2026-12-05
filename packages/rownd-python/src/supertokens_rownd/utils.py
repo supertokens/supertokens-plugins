@@ -88,6 +88,12 @@ def create_derived_user_context(user_context: UserContext, values: Dict[str, Any
     return _DerivedUserContext(user_context, values)
 
 
+def create_uncached_user_context(user_context: UserContext) -> UserContext:
+    context = {**user_context, "_default": dict(user_context.get("_default", {}))}
+    clear_supertokens_core_call_cache(context)
+    return context
+
+
 def json_response(response: BaseResponse, body: JsonDict, status_code: int = 200) -> BaseResponse:
     response.set_status_code(status_code)
     response.set_json_content(body)

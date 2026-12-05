@@ -513,6 +513,8 @@ async def handle_get_user(
     response: BaseResponse,
     user_context: UserContext,
     request: Optional[BaseRequest] = None,
+    *,
+    telemetry_client: Optional[RowndTelemetryClient] = None,
 ) -> BaseResponse:
     session = require_session(session)
     config = await rownd_config.resolve_plugin_config_snapshot(
@@ -528,6 +530,8 @@ async def handle_get_user(
             config,
             session.get_tenant_id(user_context),
             user_context=user_context,
+            include_activity=request is not None and request.get_query_param("include_activity") == "true",
+            telemetry_client=telemetry_client,
         )
     return utils.json_response(response, {"status": "OK", **user})
 
@@ -605,12 +609,6 @@ async def validate_expected_profile_owner(
         expected_tenant = context.get("rowndExpectedTenantId")
         if not isinstance(expected, str) or not expected.strip():
             mismatch = True
-        else:
-            owner = await repository.get_internal_primary_user_id(
-                session.get_user_id(user_context), user_context
-            )
-            expected_owner = await repository.get_internal_primary_user_id(expected, user_context)
-            mismatch = mismatch or owner is None or expected_owner != owner
         if "rowndExpectedTenantId" in context:
             mismatch = (
                 mismatch
@@ -618,6 +616,22 @@ async def validate_expected_profile_owner(
                 or not expected_tenant
                 or expected_tenant != tenant_id
             )
+        if not mismatch and isinstance(expected, str):
+            session_user_id = session.get_user_id(user_context)
+            # Keep the owner check fresh without flushing the rest of the request's reads.
+            owner_context = utils.create_uncached_user_context(user_context)
+            owner = await repository.get_user(session_user_id, owner_context)
+            expected_owner = (
+                owner if expected == session_user_id or owner is None
+                else await repository.get_user(expected, owner_context)
+            )
+            mismatch = owner is None or expected_owner is None
+            if owner is not None and expected_owner is not None and owner.id != expected_owner.id:
+                owner_mapping = await repository.get_primary_user_mapping(owner.id, owner_context)
+                expected_mapping = await repository.get_primary_user_mapping(expected_owner.id, owner_context)
+                mismatch = (owner_mapping.supertokens_user_id if owner_mapping else owner.id) != (
+                    expected_mapping.supertokens_user_id if expected_mapping else expected_owner.id
+                )
     if mismatch:
         return {
             "status": "ERROR",
@@ -713,19 +727,21 @@ async def _handle_update_user(
         except RowndEmailChangeError as error:
             return _email_change_error_response(response, error)
     if data_without_email:
-        await repository.update_user_data(
+        user = await repository.update_user_data(
             config,
             session.get_user_id(user_context),
             data_without_email,
             session.get_tenant_id(user_context),
             user_context,
+            preserve_response_selector=True,
         )
-    user = await repository.get_rownd_compat_user(
-        session.get_user_id(user_context),
-        config,
-        session.get_tenant_id(user_context),
-        user_context=user_context,
-    )
+    else:
+        user = await repository.get_rownd_compat_user(
+            session.get_user_id(user_context),
+            config,
+            session.get_tenant_id(user_context),
+            user_context=user_context,
+        )
     return utils.json_response(response, {"status": "OK", **user})
 
 

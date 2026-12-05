@@ -313,6 +313,8 @@ async def refresh_rownd_session_claims(
     app_variant_id: Optional[str],
     user_context: UserContext,
     proven_authentication: bool = False,
+    *,
+    user_snapshot: Optional[User] = None,
 ) -> None:
     current_payload = session.get_access_token_payload(user_context)
 
@@ -320,6 +322,7 @@ async def refresh_rownd_session_claims(
         return await build_rownd_session_and_anonymous_claims(
             config, user_id, current_payload, app_variant_id, user_context,
             session.get_recipe_user_id(user_context).get_as_string(), proven_authentication,
+            user_snapshot=user_snapshot,
         )
 
     if proven_authentication:
@@ -351,10 +354,13 @@ async def _refresh_rownd_session_claims_or_revoke(
     app_variant_id: Optional[str],
     user_context: UserContext,
     proven_authentication: bool = False,
+    *,
+    user_snapshot: Optional[User] = None,
 ) -> None:
     try:
         await refresh_rownd_session_claims(
-            config, session, user_id, app_variant_id, user_context, proven_authentication
+            config, session, user_id, app_variant_id, user_context, proven_authentication,
+            user_snapshot=user_snapshot,
         )
     except Exception:
         try:
@@ -669,7 +675,9 @@ def init(
         session: Optional[SessionContainer],
         user_context: UserContext,
     ) -> BaseResponse:
-        return await handle_get_user(config, session, response, user_context, request)
+        return await handle_get_user(
+            config, session, response, user_context, request, telemetry_client=telemetry_client
+        )
 
     async def update_user_handler(
         request: BaseRequest,
@@ -1244,7 +1252,8 @@ def _passwordless_api_override(config: RowndPluginConfig):
                 context,
             )
             if getattr(result, "status", None) == "OK":
-                user_id = getattr(getattr(result, "user", None), "id", None)
+                user_snapshot = getattr(result, "user", None)
+                user_id = getattr(user_snapshot, "id", None)
                 returned_session = getattr(result, "session", None)
                 if config.email_change.get("retirement_mode", "enforce") in {"guard", "enforce"}:
                     marker = context.get("rowndPasswordlessConsumePostcheck")
@@ -1356,11 +1365,12 @@ def _passwordless_api_override(config: RowndPluginConfig):
                         return ConsumeCodePostRestartFlowError()
                 if isinstance(user_id, str):
                     await record_rownd_app_variant_for_user(
-                        config, user_id, app_variant_id, context
+                        config, user_id, app_variant_id, context, user_snapshot=user_snapshot
                     )
                     if returned_session is not None:
                         await _refresh_rownd_session_claims_or_revoke(
-                            config, returned_session, user_id, app_variant_id, context, True
+                            config, returned_session, user_id, app_variant_id, context, True,
+                            user_snapshot=user_snapshot,
                         )
             return result
 
@@ -1553,16 +1563,18 @@ def _thirdparty_api_override(config: RowndPluginConfig):
                 context,
             )
             if getattr(result, "status", None) == "OK":
-                user_id = getattr(getattr(result, "user", None), "id", None)
+                user_snapshot = getattr(result, "user", None)
+                user_id = getattr(user_snapshot, "id", None)
                 if isinstance(user_id, str):
                     await record_rownd_app_variant_for_user(
-                        config, user_id, app_variant_id, context
+                        config, user_id, app_variant_id, context, user_snapshot=user_snapshot
                     )
                     returned_session = getattr(result, "session", None)
                     if returned_session is not None:
                         await _refresh_rownd_session_claims_or_revoke(
                             config, returned_session, user_id, app_variant_id, context,
                             provider.id not in {"instant", "guest"},
+                            user_snapshot=user_snapshot,
                         )
             return result
 
