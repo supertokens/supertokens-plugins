@@ -713,8 +713,9 @@ Credential-free session exchange does not write metadata or republish.
 Republish leaves migration and credential state untouched. It refuses owners
 with unsupported checkpoints, retirement or orphan state, pending verification,
 conflicting targets, ambiguous originals or email selection, reserved-key
-collisions, or JSON that cannot round-trip in Core. This includes Python
-administrative receipts not supported by the offline publisher. A refusal or
+collisions, or JSON that cannot round-trip in Core. This includes owners that
+`reconcile_user` has changed: its `rownd_migration_admin_*` receipts are not
+supported by either publisher, so those owners cannot move to canonical yet. A refusal or
 write failure is logged and does not change the migration outcome. A later
 credentialed migration retries republish. The final drained verification is
 still required: runtime republish does not verify the full ownership graph.
