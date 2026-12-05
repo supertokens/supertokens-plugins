@@ -3,10 +3,11 @@ from __future__ import annotations
 import time
 from hashlib import sha256
 from types import SimpleNamespace
-from typing import AbstractSet, Any, Dict, List, Optional, Tuple, cast
+from typing import AbstractSet, Any, Dict, List, Literal, Optional, Tuple, Union, cast
 
 from supertokens_python.recipe.accountlinking.types import AccountInfoWithRecipeId
 from supertokens_python.types import LoginMethod, User
+from typing_extensions import TypedDict
 
 from .config import as_json_dict, get_metadata_mode
 from .constants import (
@@ -231,6 +232,80 @@ def get_canonical_email_recipe_user_id(metadata: JsonDict, tenant_id: str) -> Op
         return canonical if isinstance(canonical, str) else None
     canonical = metadata.get("rownd_email_recipe_user_id")
     return canonical if isinstance(canonical, str) else None
+
+
+class SelectedCanonicalEmail(TypedDict):
+    status: Literal["SELECTED"]
+    source: Literal["EXPLICIT", "INFERRED"]
+    email: str
+    recipe_user_ids: list[str]
+
+
+class UnselectedCanonicalEmail(TypedDict):
+    status: Literal["NO_EMAIL", "AMBIGUOUS", "INVALID_CANONICAL"]
+
+
+def resolve_canonical_email_for_tenant(
+    user: User, metadata: JsonDict, tenant_id: str, *, passwordless_only: bool = False,
+) -> Union[SelectedCanonicalEmail, UnselectedCanonicalEmail]:
+    pointer = None
+    scoped = "rownd_email_recipe_user_ids" in metadata
+    if scoped:
+        pointers = metadata["rownd_email_recipe_user_ids"]
+        if not isinstance(pointers, dict):
+            return {"status": "INVALID_CANONICAL"}
+        if tenant_id in pointers:
+            pointer = pointers[tenant_id]
+            if not isinstance(pointer, str) or not pointer:
+                return {"status": "INVALID_CANONICAL"}
+    elif "rownd_email_recipe_user_id" in metadata:
+        pointer = metadata["rownd_email_recipe_user_id"]
+        if not isinstance(pointer, str) or not pointer:
+            return {"status": "INVALID_CANONICAL"}
+
+    def contact_email(method: LoginMethod) -> Optional[str]:
+        if (not method.email or is_supertokens_fake_email(method.email) or is_guest_login_method(method)
+                or (passwordless_only and method.recipe_id != "passwordless")):
+            return None
+        return method.email.strip().lower()
+
+    if pointer is not None:
+        method = next((method for method in user.login_methods
+                       if method.recipe_user_id.get_as_string() == pointer), None)
+        if method is not None and tenant_id in method.tenant_ids:
+            email = contact_email(method)
+            if email is not None:
+                return {"status": "SELECTED", "source": "EXPLICIT", "email": email, "recipe_user_ids": [pointer]}
+            return {"status": "INVALID_CANONICAL"}
+        # A legacy global pointer can belong to a different tenant.
+        if scoped or method is None:
+            return {"status": "INVALID_CANONICAL"}
+
+    contacts = [
+        (method, email) for method in user.login_methods
+        if tenant_id in method.tenant_ids and (passwordless_only or method.verified)
+        and (email := contact_email(method)) is not None
+    ]
+    first_party = [(method, email) for method, email in contacts if method.recipe_id in {"passwordless", "emailpassword"}]
+    candidates = first_party or contacts
+    emails = {email for _, email in candidates}
+    if not emails:
+        return {"status": "NO_EMAIL"}
+    original = as_json_dict(as_json_dict(metadata.get("original_rownd_user")).get("data")).get("email")
+    if first_party and len(emails) == 1:
+        selected = next(iter(emails))
+    elif isinstance(original, str):
+        selected = original.strip().lower()
+    elif len(emails) == 1:
+        selected = next(iter(emails))
+    else:
+        return {"status": "AMBIGUOUS"}
+    if selected not in emails:
+        return {"status": "AMBIGUOUS"}
+    return {
+        "status": "SELECTED", "source": "INFERRED", "email": selected,
+        "recipe_user_ids": [method.recipe_user_id.get_as_string() for method, email in candidates if email == selected],
+    }
 
 
 def get_authoritative_profile_fields(metadata: JsonDict, *, canonical: bool = False) -> List[str]:

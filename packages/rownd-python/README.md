@@ -698,10 +698,26 @@ Set `metadata_mode` at plugin startup. It cannot be overridden by `resolve_confi
 | `"dual-write"` | Same as compatibility. | Also mirror changes to the SDK-visible `user.id` when different from the legacy write target. |
 | `"canonical"` | Read only the literal SDK-visible `user.id` record; missing data does not trigger a fallback. | Write presentation at `user.id`. |
 
-Both opt-in modes require `disable_rownd_user_migration=True`. Canonical also
-disables automatic account linking; the plugin's explicit verified-email linking
-still runs. Do not use direct SDK account-linking or administrative writes without
-keeping the canonical presentation in sync.
+Canonical requires `disable_rownd_user_migration=True` and disables automatic
+account linking. The plugin's explicit verified-email linking still runs.
+Direct SDK account-linking and writes outside the plugin are not mirrored.
+
+Migration can stay enabled in dual-write. After a credentialed
+`/plugin/rownd/migrate` or `/plugin/migrate-session` reaches owner processing, the
+plugin republishes the owner, even if the request later failed. Non-dry-run
+`reconcile_user` also attempts republish when the owner changed or the run made
+partial progress. Republish re-reads the compatibility view and patches only
+the presentation keys on the SDK-visible `user.id`, deleting stale keys.
+Credential-free session exchange does not write metadata or republish.
+
+Republish leaves migration and credential state untouched. It refuses owners
+with unsupported checkpoints, retirement or orphan state, pending verification,
+conflicting targets, ambiguous originals or email selection, reserved-key
+collisions, or JSON that cannot round-trip in Core. This includes Python
+administrative receipts not supported by the offline publisher. A refusal or
+write failure is logged and does not change the migration outcome. A later
+credentialed migration retries republish. The final drained verification is
+still required: runtime republish does not verify the full ownership graph.
 
 Canonical writes use `rownd_profile_authority:<field>` markers for independent
 profile edits and deletions. The `rownd_app_variants` object stores variant lists
@@ -712,15 +728,15 @@ internal keys; dual-write also rejects null identity fields.
 
 To switch an existing deployment:
 
-1. Deploy in dual-write mode with migration disabled.
+1. Deploy in dual-write mode. Migration may stay enabled.
 2. Publish every owner's compatibility presentation to their **current
    SDK-visible `user.id`**, including mapped users. The projection is
    `get_canonical_presentation_metadata` in `supertokens_rownd.rownd_compatibility`.
    Remove stale presentation keys absent from the projection. Do not copy
    migration checkpoints, pending verification, or credential authority.
-3. Pause and drain writers. Compare both modes' profiles per tenant, configured
+3. Pause and drain writers, including migration. Compare both modes' profiles per tenant, configured
    session claims, OAuth claims, and email selection. Republish mismatches.
-4. Restart in canonical mode.
+4. Restart in canonical mode with `disable_rownd_user_migration=True`.
 
 Dual-write mirrors profile fields, the legacy authority list, email selectors
 and the presentation fields of `original_rownd_user`. It does not write

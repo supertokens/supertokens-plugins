@@ -12,6 +12,11 @@ from supertokens_python.types import RecipeUserId
 from supertokens_rownd import init
 from supertokens_rownd import rownd_compatibility as compatibility
 from supertokens_rownd import supertokens_repository as repo
+from supertokens_rownd.canonical_republish import (
+    project_presentation,
+    republish_after_migration,
+    republish_canonical_presentation,
+)
 from supertokens_rownd.config import bind_request_config, get_metadata_mode, resolve_plugin_config_snapshot
 from supertokens_rownd.errors import RowndEmailChangeError, RowndPluginError
 from supertokens_rownd.plugin import _accountlinking_config_override
@@ -54,6 +59,7 @@ def core(monkeypatch):
     ]
     user = SimpleNamespace(
         id=SDK, login_methods=methods, emails=[method.email for method in methods], time_joined=1,
+        tenant_ids=["public", "private"], phone_numbers=[],
     )
     mapping = SimpleNamespace(supertokens_user_id=INTERNAL, external_user_id=SDK)
 
@@ -90,10 +96,243 @@ def core(monkeypatch):
     return SimpleNamespace(store=store, reads=reads, writes=writes, user=user, mapping=mapping, fail=fail)
 
 
-@pytest.mark.parametrize("mode", ["canonical", "dual-write"])
-def test_non_compatibility_modes_require_migration_disabled(mode):
+def test_canonical_mode_requires_migration_disabled():
     with pytest.raises(ValueError, match="requires disable_rownd_user_migration=True"):
-        init(metadata_mode=mode)
+        init(metadata_mode="canonical")
+
+
+def test_dual_write_allows_migration(monkeypatch):
+    import supertokens_rownd.config as config_module
+
+    monkeypatch.setattr(config_module, "_active_config", None)
+    init(metadata_mode="dual-write", rownd_app_id="app")
+    assert get_metadata_mode() == "dual-write"
+
+
+def original_profile(user_id=SDK, first_name="Original first"):
+    return {
+        "data": {"user_id": user_id, "email": "old@example.org", "first_name": first_name,
+                 "deleted": "Original deleted", "custom": {"nested": None}},
+        "state": "enabled", "auth_level": "verified", "verified_data": {},
+        "groups": [{"id": "test"}], "meta": {"operational": True},
+        "attributes": {"rownd:app_variants": ["blue"], "rownd:app_variants_by_tenant": {"private": ["green"]}},
+    }
+
+
+@pytest.mark.parametrize("layout", ["import", "reconcile", "repair", "unmapped"])
+async def test_republish_projects_compatibility_and_only_writes_a_minimal_patch(core, monkeypatch, layout):
+    profile = {"original_rownd_user": original_profile(), "first_name": "Live", "rownd_migration_complete": True}
+    if layout == "import":
+        core.store[SDK] = profile
+        core.user.login_methods.pop()
+    elif layout == "unmapped":
+        core.user.id = INTERNAL
+        monkeypatch.setattr(repo, "get_primary_user_mapping", AsyncMock(return_value=None))
+        profile["original_rownd_user"] = original_profile(INTERNAL)
+        core.store[INTERNAL] = profile
+        core.store[LINKED] = {"linked_only": {"nested": None}}
+    else:
+        core.store[INTERNAL] = profile
+        core.store[SDK] = {"rownd_migration_canonical_target": INTERNAL}
+        if layout == "repair":
+            profile[AUTHORITY] = ["deleted"]
+            core.store[SDK].update(deleted="Stale alias", alias_only=True)
+            core.store[LINKED] = {"linked_only": {"nested": None}}
+        else:
+            profile.update(rownd_email_metadata_version=1, rownd_email_recipe_user_ids={"public": INTERNAL})
+            core.user.login_methods.pop()
+
+    user_id = core.user.id
+    config = settings("dual-write")
+    compatibility_before = await repo.get_user_metadata(user_id)
+    desired = project_presentation(core.user, compatibility_before, config, "compatibility")
+    result = await republish_canonical_presentation(user_id, {}, config)
+    assert result["status"] == ("UNCHANGED" if layout == "import" else "PUBLISHED")
+    assert project_presentation(core.user, await repo.get_user_metadata(user_id), config, "compatibility") == desired
+    assert project_presentation(core.user, core.store[user_id], config, "canonical") == desired
+    if layout == "import":
+        assert core.writes == []
+    else:
+        [(written_id, patch)] = core.writes
+        assert written_id == user_id
+        assert not any(key.startswith(("rownd_migration_", "rownd_pending_", MARKER)) or key == VARIANTS for key in patch)
+        if layout == "repair":
+            assert patch["deleted"] is None
+            assert "deleted" not in core.store[SDK]
+            assert "meta" not in core.store[SDK]["original_rownd_user"]
+            assert core.store[SDK]["rownd_migration_canonical_target"] == INTERNAL
+            assert "alias_only" not in patch  # Unchanged destination keys are omitted.
+        if layout == "unmapped":
+            assert patch == {"linked_only": {"nested": None}}
+            assert core.store[INTERNAL]["original_rownd_user"]["meta"] == {"operational": True}
+    core.writes.clear()
+    assert await republish_canonical_presentation(user_id, {}, config) == {"status": "UNCHANGED"}
+    assert core.writes == []
+
+
+@pytest.mark.parametrize(
+    "selector,key,value,reason",
+    [
+        (INTERNAL, "rownd_migration_owner_consolidation", {"retiredAliases": []}, "retirement-dependent"),
+        (SDK, "rownd_migration_superseded", {}, "retirement-dependent"),
+        (SDK, "rownd_migration_orphan_mapping_repair", "{}", "retirement-dependent"),
+        (INTERNAL, "rownd_migration_owner_consolidation", {"status": "READY"}, "unsupported-checkpoint"),
+        (INTERNAL, "rownd_migration_owner_recovery", {}, "unsupported-checkpoint"),
+        (INTERNAL, "rownd_migration_email_retirements", {}, "unsupported-checkpoint"),
+        (INTERNAL, "rownd_pending_verification", [{"id": "p"}], "pending-verification"),
+        (INTERNAL, "rownd_pending_verification", None, "pending-verification"),
+        (SDK, "rownd_migration_canonical_target", "foreign", "conflicting-target"),
+        (SDK, VARIANTS, {"public": ["blue"]}, "reserved-metadata-collision"),
+        (SDK, MARKER + "first_name", True, "reserved-metadata-collision"),
+        (INTERNAL, "counter", 2 ** 53, "unsupported-json"),
+        (INTERNAL, "counter", -0.0, "unsupported-json"),
+        (INTERNAL, "counter", {"nested": [float("nan")]}, "unsupported-json"),
+        (INTERNAL, "counter", float("inf"), "unsupported-json"),
+        (INTERNAL, "counter", float("-inf"), "unsupported-json"),
+        (INTERNAL, "nullable", None, "unrepresentable-top-level-null"),
+        (INTERNAL, "rownd_migration_complete", False, "migration-incomplete"),
+        (INTERNAL, AUTHORITY, ["email"], "invalid-authority"),
+        (INTERNAL, AUTHORITY, ["custom", "custom"], "invalid-authority"),
+        (INTERNAL, AUTHORITY, ["rownd_migration_unknown"], "invalid-authority"),
+        (INTERNAL, "original_rownd_user", {"data": {}}, "invalid-original"),
+        (INTERNAL, "original_rownd_user", {"data": {"user_id": SDK}, "groups": [1]}, "invalid-original"),
+        (INTERNAL, "rownd_email_recipe_user_ids", {"public": "missing"}, "invalid-email-pointers"),
+        (INTERNAL, "rownd_email_metadata_version", True, "unsupported-email-version"),
+        (SDK, "original_rownd_user", original_profile("another-rownd-user"), "existing-original-operational-conflict"),
+        (LINKED, "original_rownd_user", original_profile(SDK, "Other"), "ambiguous-original"),
+        (LINKED, AUTHORITY, ["custom"], "conflicting-authority"),
+    ],
+)
+async def test_republish_refuses_unsafe_records(core, selector, key, value, reason):
+    core.store[INTERNAL] = {"original_rownd_user": original_profile(), "rownd_migration_complete": True}
+    core.store.setdefault(selector, {})[key] = value
+    result = await republish_canonical_presentation(SDK, {}, settings("dual-write"))
+    assert result == {"status": "SKIPPED", "reason": reason}
+    assert core.writes == []
+
+
+@pytest.mark.parametrize("key", ["__proto__", "constructor", "prototype"])
+@pytest.mark.parametrize("nested", [False, True])
+async def test_republish_refuses_keys_node_cannot_publish(core, key, nested):
+    profile: JsonDict = {"original_rownd_user": original_profile()}
+    if nested:
+        profile["custom"] = [{"nested": {key: "unsafe"}}]
+    else:
+        profile[key] = "unsafe"
+    core.store[INTERNAL] = profile
+    result = await republish_canonical_presentation(SDK, {}, settings("dual-write"))
+    assert result == {"status": "SKIPPED", "reason": "unsupported-json-key"}
+    assert core.writes == []
+
+
+async def test_republish_reports_invalid_email_pointers_before_ambiguous_original(core):
+    core.store[INTERNAL] = {"original_rownd_user": original_profile()}
+    core.store[LINKED] = {
+        "original_rownd_user": original_profile(SDK, "Other"),
+        "rownd_email_recipe_user_ids": {"public": "missing"},
+    }
+    result = await republish_canonical_presentation(SDK, {}, settings("dual-write"))
+    assert result == {"status": "SKIPPED", "reason": "invalid-email-pointers"}
+    assert core.writes == []
+
+
+async def test_republish_refuses_a_reserved_key_added_during_projection(core, monkeypatch):
+    core.store[INTERNAL] = {"original_rownd_user": original_profile()}
+    project = compatibility.get_canonical_presentation_metadata
+
+    def reserved_projection(metadata):
+        return {**project(metadata), VARIANTS: {}}
+
+    monkeypatch.setattr(compatibility, "get_canonical_presentation_metadata", reserved_projection)
+    result = await republish_canonical_presentation(SDK, {}, settings("dual-write"))
+    assert result == {"status": "SKIPPED", "reason": "reserved-metadata-collision"}
+    assert core.writes == []
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"rownd_email_recipe_user_ids": None},
+        {"rownd_email_recipe_user_ids": []},
+        {"rownd_email_recipe_user_ids": {"public": None}},
+        {"rownd_email_recipe_user_ids": {"public": ""}},
+        {"rownd_email_recipe_user_ids": {"public": 1}},
+        {"rownd_email_recipe_user_ids": {"public": "missing"}},
+        {"rownd_email_recipe_user_id": None},
+        {"rownd_email_recipe_user_id": ""},
+        {"rownd_email_recipe_user_id": 1},
+        {"rownd_email_recipe_user_id": "missing"},
+    ],
+)
+def test_canonical_email_resolver_refuses_malformed_or_unknown_pointers(core, metadata):
+    assert compatibility.resolve_canonical_email_for_tenant(core.user, metadata, "public") == {
+        "status": "INVALID_CANONICAL",
+    }
+
+
+def test_canonical_email_resolver_prefers_scope_and_infers_for_legacy_cross_tenant_pointer(core):
+    core.user.login_methods[0].tenant_ids = ["private"]
+    assert compatibility.resolve_canonical_email_for_tenant(
+        core.user, {"rownd_email_recipe_user_ids": {"public": INTERNAL}}, "public",
+    ) == {"status": "INVALID_CANONICAL"}
+    assert compatibility.resolve_canonical_email_for_tenant(
+        core.user, {"rownd_email_recipe_user_id": INTERNAL}, "public",
+    ) == {"status": "SELECTED", "source": "INFERRED", "email": "new@example.org", "recipe_user_ids": [LINKED]}
+    assert compatibility.resolve_canonical_email_for_tenant(
+        core.user, {"rownd_email_recipe_user_ids": {"public": LINKED}, "rownd_email_recipe_user_id": INTERNAL}, "public",
+    ) == {"status": "SELECTED", "source": "EXPLICIT", "email": "new@example.org", "recipe_user_ids": [LINKED]}
+    assert compatibility.resolve_canonical_email_for_tenant(core.user, {}, "outside") == {"status": "NO_EMAIL"}
+
+
+async def test_republish_refuses_ambiguous_email_and_missing_owner(core):
+    profile = original_profile()
+    del profile["data"]["email"]
+    core.store[INTERNAL] = {"original_rownd_user": profile}
+    config = settings("dual-write")
+    assert await republish_canonical_presentation(SDK, {}, config) == {"status": "SKIPPED", "reason": "ambiguous-email"}
+    assert await republish_canonical_presentation("unknown", {}, config) == {"status": "SKIPPED", "reason": "owner-not-found"}
+    assert core.writes == []
+
+
+def test_republish_projects_modes_without_global_config(core):
+    config = settings("dual-write")
+    metadata = {"original_rownd_user": original_profile(), MARKER + "first_name": True}
+    canonical = project_presentation(core.user, metadata, config, "canonical")
+    compat = project_presentation(core.user, metadata, config, "compatibility")
+    assert config.metadata_mode == "dual-write"
+    assert "first_name" not in canonical["profiles"]["public"]["data"]
+    assert "first_name" not in canonical["configured_claims"]
+    assert compat["profiles"]["public"]["data"]["first_name"] == "Original first"
+    assert compat["configured_claims"]["first_name"] == "Original first"
+
+
+async def test_republish_after_migration_does_not_read_in_compatibility_mode(core):
+    assert await republish_after_migration(SDK, {}, settings("compatibility")) is None
+    assert core.reads == []
+
+
+@pytest.mark.parametrize("failure", ["read", "write", "refusal"])
+async def test_republish_after_migration_logs_safely_and_can_retry(core, caplog, failure, monkeypatch):
+    core.store[INTERNAL] = {"original_rownd_user": original_profile()}
+    config = settings("dual-write")
+    if failure == "refusal":
+        core.store[SDK] = {"rownd_migration_superseded": {}}
+        assert await republish_after_migration(SDK, {}, config) == {"status": "SKIPPED", "reason": "retirement-dependent"}
+        assert "retirement-dependent" in caplog.text
+        core.store[SDK].clear()
+    else:
+        with monkeypatch.context() as mocks:
+            target, name = (repo, "get_raw_user_metadata") if failure == "read" else (
+                repo.usermetadata_asyncio, "update_user_metadata",
+            )
+            mocks.setattr(target, name, AsyncMock(side_effect=RuntimeError(f"Sensitive {SDK}")))
+            assert await republish_after_migration(SDK, {}, config) == {"status": "FAILED"}
+        assert "failed (RuntimeError)" in caplog.text
+    assert SDK not in caplog.text
+    assert core.writes == []
+    assert (await republish_after_migration(SDK, {}, config)) == {
+        "status": "PUBLISHED", "keys": ["original_rownd_user"],
+    }
 
 
 @pytest.mark.parametrize("mode", ["unknown", "", None, 1, []])

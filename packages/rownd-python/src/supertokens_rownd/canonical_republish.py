@@ -1,0 +1,331 @@
+from __future__ import annotations
+
+import logging
+import math
+from copy import deepcopy
+from dataclasses import replace
+from typing import Literal, NoReturn, Optional, cast
+
+from supertokens_python.types import User
+from supertokens_python.types.base import UserContext
+from typing_extensions import NotRequired, TypedDict
+
+from . import rownd_compatibility as compatibility
+from . import supertokens_repository as repository
+from .admin_orphan import ORPHAN_KEY
+from .admin_planning import OWNER_PLAN_KEY, AdministrativePolicyError, read_owner_plan
+from .types import JsonDict, RowndPluginConfig
+from .utils import clear_supertokens_core_call_cache
+
+_logger = logging.getLogger(__name__)
+_MAX_SAFE_INTEGER = 2 ** 53 - 1
+
+
+class CanonicalRepublishResult(TypedDict):
+    status: Literal["UNCHANGED", "PUBLISHED", "SKIPPED", "FAILED"]
+    keys: NotRequired[list[str]]
+    reason: NotRequired[str]
+
+
+class CanonicalRepublishRefusal(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Canonical republish refused: {reason}")
+        self.reason = reason
+
+
+def _refuse(reason: str) -> NoReturn:
+    raise CanonicalRepublishRefusal(reason)
+
+
+def _assert_safe_json(value: object) -> None:
+    if value is None or isinstance(value, (str, bool)):
+        return
+    if isinstance(value, int) and abs(value) <= _MAX_SAFE_INTEGER:
+        return
+    if isinstance(value, float) and math.isfinite(value):
+        if (value != 0 or math.copysign(1, value) > 0) and (
+            not value.is_integer() or abs(value) <= _MAX_SAFE_INTEGER
+        ):
+            return
+    if isinstance(value, list):
+        for item in value:
+            _assert_safe_json(item)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                _refuse("unsupported-json")
+            if key in {"__proto__", "constructor", "prototype"}:
+                _refuse("unsupported-json-key")
+            _assert_safe_json(item)
+        return
+    _refuse("unsupported-json")
+
+
+def _validate_record(metadata: JsonDict, primary_user_id: str) -> None:
+    try:
+        _assert_safe_json(metadata)
+    except RecursionError:
+        _refuse("unsupported-json")
+    if any(map(compatibility.is_canonical_reserved_metadata_key, metadata)):
+        _refuse("reserved-metadata-collision")
+    plan = metadata.get(OWNER_PLAN_KEY)
+    if (
+        isinstance(plan, dict) and "retiredAliases" in plan
+        or "rownd_migration_superseded" in metadata
+        or ORPHAN_KEY in metadata
+    ):
+        _refuse("retirement-dependent")
+    if "rownd_profile_authoritative_fields" in metadata:
+        fields = metadata["rownd_profile_authoritative_fields"]
+        if not isinstance(fields, list) or any(
+            not isinstance(key, str) or not key or key.startswith(("rownd_migration_", "rownd_pending_"))
+            or compatibility.is_internal_metadata_field(key, canonical=True)
+            or compatibility.is_identity_field(key)
+            for key in fields
+        ) or len(set(fields)) != len(fields):
+            _refuse("invalid-authority")
+    if "original_rownd_user" in metadata:
+        original = metadata["original_rownd_user"]
+        if (
+            not isinstance(original, dict)
+            or not repository.get_original_rownd_user_id(metadata)
+            or any(key in original and not isinstance(original[key], dict)
+                   for key in ("meta", "verified_data", "attributes"))
+            or any(key in original and not isinstance(original[key], str)
+                   for key in ("auth_level", "state"))
+        ):
+            _refuse("invalid-original")
+        if "groups" in original:
+            groups = original["groups"]
+            if not isinstance(groups, list) or any(not isinstance(group, dict) for group in groups):
+                _refuse("invalid-original")
+    if "rownd_pending_verification" in metadata and metadata["rownd_pending_verification"] != []:
+        _refuse("pending-verification")
+    if "rownd_email_metadata_version" in metadata and not repository.json_values_equal(
+        metadata["rownd_email_metadata_version"], 1,
+    ):
+        _refuse("unsupported-email-version")
+    for key in metadata:
+        if not key.startswith("rownd_migration_") or key == "rownd_migration_complete":
+            continue
+        if key == OWNER_PLAN_KEY:
+            try:
+                checkpoint = read_owner_plan(metadata)
+            except AdministrativePolicyError:
+                _refuse("unsupported-checkpoint")
+            if (
+                not checkpoint or checkpoint["status"] != "COMPLETE"
+                or checkpoint["cursor"] != len(checkpoint["operations"])
+                or checkpoint["target"] != primary_user_id
+            ):
+                _refuse("unsupported-checkpoint")
+        elif key in ("rownd_migration_target", "rownd_migration_canonical_target"):
+            if metadata[key] != primary_user_id:
+                _refuse("conflicting-target")
+        else:
+            _refuse("unsupported-checkpoint")
+    if "rownd_migration_complete" in metadata and metadata["rownd_migration_complete"] is not True:
+        _refuse("migration-incomplete")
+
+
+def _validate_owner(inspection: repository.LinkedMetadataInspection, destination: JsonDict) -> None:
+    user = inspection["user"]
+    if user is None:
+        _refuse("owner-not-found")
+    mapping = inspection["mapping"]
+    primary = inspection["primary_user_id"]
+    if mapping and (mapping.external_user_id != user.id or mapping.supertokens_user_id != primary):
+        _refuse("invalid-primary-mapping")
+    if not mapping and user.id != primary:
+        _refuse("missing-primary-mapping")
+    records = [(primary, inspection["primary_metadata"]), *inspection["linked_metadata"]]
+    if not any(user_id == user.id for user_id, _ in records):
+        records.append((user.id, destination))
+    if len(dict(records)) != len(records):
+        _refuse("invalid-source-set")
+    source_id = inspection["rownd_metadata_source_user_id"]
+    source_metadata = inspection["rownd_metadata_source_metadata"]
+    if source_id is not None and not any(
+        user_id == source_id
+        and (metadata is source_metadata or repository.json_values_equal(metadata, source_metadata))
+        for user_id, metadata in records
+    ):
+        _refuse("invalid-provenance")
+
+    combined = inspection["combined_metadata"]
+    for _, metadata in records:
+        _validate_record(metadata, primary)
+    _validate_record(combined, primary)
+
+    def owns_email_method(pointer: object, tenant: Optional[str] = None) -> bool:
+        return isinstance(pointer, str) and bool(pointer) and any(
+            method.recipe_user_id.get_as_string() == pointer and method.email
+            and (tenant is None or tenant in method.tenant_ids)
+            for method in user.login_methods
+        )
+
+    for _, metadata in records:
+        if "rownd_email_recipe_user_ids" in metadata:
+            pointers = metadata["rownd_email_recipe_user_ids"]
+            if not isinstance(pointers, dict) or any(
+                not owns_email_method(pointer, tenant) for tenant, pointer in pointers.items()
+            ):
+                _refuse("invalid-email-pointers")
+        if "rownd_email_recipe_user_id" in metadata and not owns_email_method(metadata["rownd_email_recipe_user_id"]):
+            _refuse("invalid-email-pointers")
+
+    selected_id = mapping.external_user_id if mapping else repository.get_original_rownd_user_id(combined)
+    selected = [
+        compatibility.get_canonical_presentation_metadata(metadata)["original_rownd_user"]
+        for _, metadata in records
+        if selected_id is not None and repository.get_original_rownd_user_id(metadata) == selected_id
+    ]
+    if any(not repository.json_values_equal(original, selected[0]) for original in selected[1:]):
+        _refuse("ambiguous-original")
+
+    combined_authority = set(compatibility.get_authoritative_profile_fields(combined))
+    for _, metadata in records:
+        for key in compatibility.get_authoritative_profile_fields(metadata):
+            if (
+                key not in combined_authority or (key in metadata) != (key in combined)
+                or not repository.json_values_equal(metadata.get(key), combined.get(key))
+            ):
+                _refuse("conflicting-authority")
+    for tenant in user.tenant_ids:
+        resolution = compatibility.resolve_canonical_email_for_tenant(user, combined, tenant)
+        if resolution["status"] in {"AMBIGUOUS", "INVALID_CANONICAL"}:
+            _refuse("ambiguous-email")
+
+
+def plan_canonical_republish(
+    inspection: repository.LinkedMetadataInspection, destination: JsonDict,
+) -> JsonDict:
+    _validate_owner(inspection, destination)
+    user = cast(User, inspection["user"])
+    presentation = compatibility.get_canonical_presentation_metadata(inspection["combined_metadata"])
+    existing = compatibility.get_canonical_presentation_metadata(destination)
+    patch: JsonDict = {}
+    for key, value in presentation.items():
+        if value is None:
+            # Core deletes a top-level key written as null; it cannot create a literal null.
+            if key not in destination or destination[key] is not None:
+                _refuse("unrepresentable-top-level-null")
+        else:
+            patch[key] = value
+    for key in existing.keys() - presentation.keys():
+        patch[key] = None
+
+    original = destination.get("original_rownd_user")
+    if isinstance(original, dict):
+        projected = cast(JsonDict, existing["original_rownd_user"])
+        desired = presentation.get("original_rownd_user")
+        if desired is not None and repository.json_values_equal(projected, desired):
+            patch.pop("original_rownd_user", None)
+        elif original.keys() - projected.keys():
+            source = inspection["rownd_metadata_source_metadata"].get("original_rownd_user")
+            if (
+                not isinstance(desired, dict)
+                or inspection["rownd_metadata_source_user_id"] != user.id
+                or not repository.json_values_equal(source, original)
+                or repository.get_original_rownd_user_id(presentation) != repository.get_original_rownd_user_id(destination)
+            ):
+                _refuse("existing-original-operational-conflict")
+            patch["original_rownd_user"] = {**original, **desired}
+
+    for key, value in list(patch.items()):
+        if compatibility.is_canonical_reserved_metadata_key(key):
+            _refuse("reserved-metadata-collision")
+        unchanged = key not in destination if value is None else repository.json_values_equal(destination.get(key), value)
+        if unchanged:
+            del patch[key]
+    return deepcopy(patch)
+
+
+def project_presentation(
+    user: User, metadata: JsonDict, config: RowndPluginConfig,
+    mode: Literal["compatibility", "canonical"],
+) -> dict:
+    scoped = replace(config, metadata_mode=mode)
+    return {
+        "profiles": {
+            tenant: compatibility.project_rownd_compat_user(user.id, user, metadata, scoped, tenant, None)
+            for tenant in user.tenant_ids
+        },
+        "configured_claims": compatibility.build_configured_session_claims(scoped, metadata),
+        "session_claims": compatibility.build_rownd_session_claim_payload(scoped, user.id, user, metadata, {}, None),
+        "oauth_claims": {
+            tenant: compatibility.build_standard_oauth_claims(
+                user, ["email", "phone", "profile"], metadata, tenant, canonical=mode == "canonical",
+            )
+            for tenant in user.tenant_ids
+        },
+        "emails": {
+            tenant: compatibility.resolve_canonical_email_for_tenant(user, metadata, tenant)
+            for tenant in user.tenant_ids
+        },
+    }
+
+
+async def republish_canonical_presentation(
+    user_id: str, user_context: UserContext, config: RowndPluginConfig,
+) -> CanonicalRepublishResult:
+    clear_supertokens_core_call_cache(user_context)
+    scoped = replace(config, metadata_mode="compatibility")
+    try:
+        user = await repository.get_user(user_id, user_context)
+        if user is None:
+            _refuse("owner-not-found")
+        inspection = await repository.inspect_linked_user_metadata(user.id, user_context, user, config=scoped)
+        destination = inspection["sdk_metadata"]
+        if destination is None:
+            destination = await repository.get_raw_user_metadata(user.id, user_context)
+        patch = plan_canonical_republish(inspection, destination)
+        expected = {key: value for key, value in destination.items() if key not in patch}
+        expected.update({key: value for key, value in patch.items() if value is not None})
+
+        # Replay the same compatibility graph with only the SDK-visible record replaced.
+        primary_id = inspection["primary_user_id"]
+        mapping = inspection["mapping"]
+        replay = repository.assemble_linked_metadata(
+            user, mapping, primary_id,
+            expected if primary_id == user.id else inspection["primary_metadata"],
+            [(key, expected if key == user.id else values) for key, values in inspection["linked_metadata"]],
+            expected if mapping else None, config=scoped,
+        )
+        _validate_owner(replay, expected)
+        current = project_presentation(user, inspection["combined_metadata"], config, "compatibility")
+        if not repository.json_values_equal(
+            project_presentation(user, replay["combined_metadata"], config, "compatibility"), current,
+        ):
+            _refuse("compatibility-drift")
+        if not repository.json_values_equal(project_presentation(user, expected, config, "canonical"), current):
+            _refuse("projection-mismatch")
+        if not patch:
+            return {"status": "UNCHANGED"}
+        await repository.usermetadata_asyncio.update_user_metadata(user.id, patch, user_context)
+        return {"status": "PUBLISHED", "keys": sorted(patch)}
+    except CanonicalRepublishRefusal as error:
+        return {"status": "SKIPPED", "reason": error.reason}
+
+
+async def republish_after_migration(
+    user_id: str, user_context: UserContext, config: RowndPluginConfig,
+) -> Optional[CanonicalRepublishResult]:
+    if config.metadata_mode != "dual-write":
+        return None
+    try:
+        result = await republish_canonical_presentation(user_id, user_context, config)
+    except Exception as error:
+        # Error messages can contain Core identifiers.
+        _logger.warning(
+            "RowndMigrationPlugin: dual-write canonical republish failed (%s); "
+            "owner is left for the final canonical check.", type(error).__name__,
+        )
+        return {"status": "FAILED"}
+    if result["status"] == "SKIPPED":
+        _logger.warning(
+            "RowndMigrationPlugin: dual-write canonical republish skipped (%s); "
+            "owner is left for the final canonical check.", result.get("reason"),
+        )
+    return result

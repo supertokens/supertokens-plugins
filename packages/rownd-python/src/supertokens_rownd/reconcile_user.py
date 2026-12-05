@@ -23,6 +23,7 @@ from .admin_metadata import inspect_occupied_metadata
 from .admin_source import source_evidence
 from .admin_lineage import record_successful_profile, require_single_owner_tenant_transition, completed_tenant_memberships
 from .admin_finalization import FINAL_KEY, finish
+from .canonical_republish import republish_after_migration
 from .admin_planning import (
     OWNER_PLAN_KEY,
     AdministrativePolicyError,
@@ -44,6 +45,7 @@ from .supertokens_repository import (
     import_user,
     login_method_matches_import,
 )
+from .types import RowndPluginConfig
 JsonDict = dict[str, Any]
 
 
@@ -52,9 +54,10 @@ class _SourceNotFound(Exception):
 
 
 class Reconciliation:
-    def __init__(self, client: Any, core_config: Any, context: JsonDict,
+    def __init__(self, config: RowndPluginConfig, core_config: Any, context: JsonDict,
                  tenant_id: str, result: JsonDict, on_progress: Optional[Callable[..., Any]]):
-        self.client = client
+        self.config = config
+        self.client = config.rownd_client or RowndClient(config)
         self.core_config = core_config
         self.context = context
         self.tenant_id = tenant_id
@@ -691,6 +694,7 @@ async def reconcile_user(*, rownd_user_id: Optional[str] = None,
         result.update(dryRun=True, snapshotOnly=True, canReconcile=False, matchesSource=False,
                       proposedActions=[], blockers=[], requiresExecutionProof=[], missingMethods=[])
     operation = None
+    failed = True
     try:
         if sum(value is not None for value in (rownd_user_id, supertokens_user_id, email)) != 1:
             raise ValueError("Exactly one of rownd_user_id, supertokens_user_id, email is required")
@@ -707,13 +711,13 @@ async def reconcile_user(*, rownd_user_id: Optional[str] = None,
         resolve_config = getattr(configuration, "resolve_plugin_config_snapshot", None)
         if resolve_config is not None:
             config = await resolve_config(config, tenant_id, None, context)
-        client = config.rownd_client or RowndClient(config)
         result.update({k: v for k, v in {"requested_rownd_user_id": rownd_user_id,
                                       "requested_supertokens_user_id": supertokens_user_id}.items() if v is not None})
-        operation = Reconciliation(client, core_config, context, tenant_id, result, on_progress)
+        operation = Reconciliation(config, core_config, context, tenant_id, result, on_progress)
         bind_config = getattr(configuration, "bind_request_config", None)
         with bind_config(config) if bind_config else nullcontext():
-            return await operation.run(rownd_user_id, supertokens_user_id, email.strip().lower() if email else None, dry_run)
+            result = await operation.run(rownd_user_id, supertokens_user_id, email.strip().lower() if email else None, dry_run)
+        failed = False
     except AmbiguousElection as error:
         result.update(status="AMBIGUOUS", candidates=[c for c in error.candidates if c.get("supertokens_user_id")],
                       election={"candidates": error.candidates, "basis": "latest_valid_activity"}, message=str(error))
@@ -724,8 +728,22 @@ async def reconcile_user(*, rownd_user_id: Optional[str] = None,
         result.update(status="BLOCKED" if policy else "ERROR", message=str(error))
         if dry_run:
             result["blockers"] = [{"code": "POLICY_BLOCKED" if policy else "OBSERVATION_FAILED"}]
-    if operation and operation.mutation_started:
-        result.update(partialProgress=True, changed=None)
-    else:
-        result["partialProgress"] = False
+    if failed:
+        partial_progress = operation is not None and operation.mutation_started
+        result["partialProgress"] = partial_progress
+        if partial_progress:
+            result["changed"] = None
+    if operation is not None:
+        await _republish_reconciled_owner(operation, result, dry_run)
     return result
+
+
+async def _republish_reconciled_owner(
+    operation: Reconciliation, result: JsonDict, dry_run: bool,
+) -> None:
+    owner = result.get("rownd_user_id")
+    if (
+        operation.config.metadata_mode == "dual-write" and not dry_run and isinstance(owner, str)
+        and (result.get("changed") is not False or result.get("partialProgress") is True)
+    ):
+        await republish_after_migration(owner, operation.context, operation.config)

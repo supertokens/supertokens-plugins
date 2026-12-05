@@ -1134,6 +1134,8 @@ class LinkedMetadataProjection(TypedDict):
 
 class LinkedMetadataInspection(LinkedMetadataProjection):
     user: Optional[User]
+    mapping: Optional[GetUserIdMappingOkResult]
+    linked_metadata: List[Tuple[str, JsonDict]]
     # Literal SDK-visible metadata reused by dual-write; None means it was not read.
     sdk_metadata: Optional[JsonDict]
 
@@ -1148,6 +1150,8 @@ def combine_linked_metadata(
     primary_metadata: JsonDict,
     linked_metadata: List[Tuple[str, JsonDict]],
     mapped_rownd_user_id: Optional[str] = None,
+    *,
+    config: Optional[RowndPluginConfig] = None,
 ) -> LinkedMetadataProjection:
     ordered = sorted(
         linked_metadata,
@@ -1173,7 +1177,7 @@ def combine_linked_metadata(
         else None
     )
     metadata_update: JsonDict = {}
-    canonical = get_metadata_mode() == "canonical"
+    canonical = get_metadata_mode(config) == "canonical"
     authoritative_fields = rownd_compatibility.get_authoritative_profile_fields(
         primary_metadata, canonical=canonical,
     )
@@ -1364,6 +1368,7 @@ async def inspect_linked_user_metadata(
     user_override: Optional[User] = None,
     *,
     operation: Optional[ProfileReadOperation] = None,
+    config: Optional[RowndPluginConfig] = None,
 ) -> LinkedMetadataInspection:
     async def read_user(selector: str) -> Optional[User]:
         if operation is None:
@@ -1390,7 +1395,10 @@ async def inspect_linked_user_metadata(
         user = await read_user(target)
     if user is None:
         metadata = await read_metadata(user_id)
-        return {**combine_linked_metadata(user_id, metadata, []), "user": None, "sdk_metadata": None}
+        return {
+            **combine_linked_metadata(user_id, metadata, [], config=config),
+            "user": None, "mapping": None, "linked_metadata": [], "sdk_metadata": None,
+        }
 
     mapping = (
         await get_primary_user_mapping(user.id, user_context)
@@ -1413,27 +1421,43 @@ async def inspect_linked_user_metadata(
             for linked_user_id in linked_user_ids
         ),
     )
-    combined = combine_linked_metadata(
-        primary_user_id,
-        metadata_results[0],
-        list(zip(linked_user_ids, metadata_results[1:])),
-        mapping.external_user_id if mapping else None,
-    )
-    sdk_metadata = metadata_results[0] if user.id == primary_user_id else None
+    linked_metadata = list(zip(linked_user_ids, metadata_results[1:]))
+    alias = None
     if mapping:
-        alias = (
-            metadata_results[1 + linked_user_ids.index(mapping.external_user_id)]
-            if mapping.external_user_id in linked_user_ids
-            else await read_metadata(mapping.external_user_id)
-        )
-        cast(JsonDict, combined["combined_metadata"]).update(
-            get_mapped_email_pointer_fallback(metadata_results[0], alias, user)
+        alias = dict(linked_metadata).get(mapping.external_user_id)
+        if alias is None:
+            alias = await read_metadata(mapping.external_user_id)
+    return assemble_linked_metadata(
+        user, mapping, primary_user_id, metadata_results[0], linked_metadata, alias, config=config,
+    )
+
+
+def assemble_linked_metadata(
+    user: User,
+    mapping: Optional[GetUserIdMappingOkResult],
+    primary_user_id: str,
+    primary_metadata: JsonDict,
+    linked_metadata: List[Tuple[str, JsonDict]],
+    alias: Optional[JsonDict],
+    *,
+    config: Optional[RowndPluginConfig] = None,
+) -> LinkedMetadataInspection:
+    combined = combine_linked_metadata(
+        primary_user_id, primary_metadata, linked_metadata,
+        mapping.external_user_id if mapping else None, config=config,
+    )
+    sdk_metadata = primary_metadata if user.id == primary_user_id else None
+    if mapping and alias is not None:
+        combined["combined_metadata"].update(
+            get_mapped_email_pointer_fallback(primary_metadata, alias, user)
         )
         if sdk_metadata is None and user.id == mapping.external_user_id:
             sdk_metadata = alias
     return {
         **combined,
         "user": user,
+        "mapping": mapping,
+        "linked_metadata": linked_metadata,
         "sdk_metadata": sdk_metadata,
     }
 

@@ -22,6 +22,7 @@ from . import supertokens_repository as repository
 from . import utils
 from .admin_planning import AdministrativePolicyError
 from .admin_validation import resolve_consolidated_token_owner
+from .canonical_republish import republish_after_migration
 from .constants import GUEST_AUTH_METHOD_ID, INSTANT_AUTH_METHOD_ID
 from .errors import MigrationError, MigrationErrorReason, RowndEmailChangeError, RowndPluginError
 from .logger import log_debug, log_warning
@@ -280,6 +281,7 @@ async def handle_migrate(
     stage: MigrationStage = "request_parse"
     tenant_id: Optional[str] = None
     rownd_user_id = None
+    republish_owner: Optional[str] = None
     migration_state: JsonDict = {}
     migration_error: Optional[MigrationError] = None
     terminal_outcome = "error"
@@ -400,6 +402,7 @@ async def handle_migrate(
             owner = await _resolve_consolidated_owner(
                 rownd_user_id, tenant_id, user_context, fetch_fresh_profile,
             )
+        republish_owner = owner["canonical_rownd_id"] if owner is not None else rownd_user_id
         if plan is not None:
             result = await create_completed_session(config, source, plan, request, response, user_context)
             migration_state.update(path="already_complete", target_source="mapping", supertokens_user_id=result)
@@ -461,6 +464,8 @@ async def handle_migrate(
             terminal_reason = None
             raise
     finally:
+        if republish_owner is not None and terminal_outcome != "cancelled":
+            await republish_after_migration(republish_owner, user_context, config)
         terminal_stage = migration_error.stage if migration_error is not None else stage
         # Reject custom string rendering as well as values outside the closed stage set.
         if type(terminal_stage) is not str or terminal_stage not in get_args(MigrationStage):
