@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from conftest import MockRowndClient
+from supertokens_rownd.config import resolve_plugin_config_snapshot
 from supertokens_rownd.types import RowndPluginConfig
 
 
@@ -56,6 +57,7 @@ async def test_republish_after_partial_reconciliation_preserves_the_error(monkey
     monkeypatch.setattr(reconciliation, "get_active_rownd_config", lambda: config)
 
     async def run(self, *args):
+        assert await resolve_plugin_config_snapshot(config, self.tenant_id, None, self.context) is self.config
         self.result["rownd_user_id"] = OWNER
         self.mutation_started = True
         raise reconciliation.AdministrativePolicyError("blocked after writing")

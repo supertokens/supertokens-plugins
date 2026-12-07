@@ -51,8 +51,7 @@ async def connected_account(rownd_client, request):
     enabled = True
 
     async def resolve_config(context):
-        assert context["tenant_id"] == "public"
-        return {"connected_sign_in_methods": {"enabled": enabled}}
+        return {"connected_sign_in_methods": {"enabled": enabled and context["tenant_id"] == "public"}}
 
     def disable():
         nonlocal enabled

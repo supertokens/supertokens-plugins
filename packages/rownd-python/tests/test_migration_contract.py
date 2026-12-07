@@ -272,6 +272,49 @@ async def invoke_migration(
     return response, telemetry
 
 
+async def test_jwt_only_migration_binds_tenant_config_without_republishing(monkeypatch):
+    from supertokens_rownd import config as rownd_config, mapped_session
+
+    client = FakeRowndClient()
+    request = FakeRequest()
+    query = {"tenantId": "tenant-a", "app_variant_id": "tenant-brand"}
+    monkeypatch.setattr(request, "get_query_param", query.get)
+    resolve = AsyncMock(return_value={
+        "sub_brands": {"tenant-brand": {"id": "tenant-brand"}},
+        "schema": {"tenant_claim": {"type": "string", "include_in_session_claims": True}},
+    })
+    base = RowndPluginConfig(
+        rownd_client=client, resolve_config=resolve, metadata_mode="canonical",
+        sub_brands={"static": {"id": "static"}},
+    )
+    republish = AsyncMock()
+    monkeypatch.setattr(implementation, "republish_after_migration", republish)
+    context: dict[str, Any] = {}
+    seen_contexts = []
+
+    async def create_session(config, _rownd_id, tenant, brand, _request, _response, user_context):
+        assert tenant == "tenant-a" and brand == "tenant-brand"
+        assert config.schema["tenant_claim"]["include_in_session_claims"] is True
+        assert rownd_config.get_request_config(base) is config
+        assert user_context.get(implementation.MIGRATION_REQUEST_ID)
+        seen_contexts.append(user_context)
+        return "mapped-id"
+
+    monkeypatch.setattr(mapped_session, "create_mapped_session", create_session)
+    response = FakeResponse()
+    await handle_migrate(
+        base, client, CapturingTelemetry(), SupertokensConfig("http://localhost:3567"),
+        cast(Any, request), cast(Any, response), context,
+    )
+    assert response.body == {"status": "OK"}
+    resolve.assert_awaited_once_with({
+        "tenant_id": "tenant-a", "request": request, "user_context": seen_contexts[0],
+    })
+    assert implementation.MIGRATION_REQUEST_ID not in context
+    assert rownd_config.get_request_config(base) is base
+    republish.assert_not_awaited()
+
+
 async def test_failed_fallback_canonical_publication_does_not_replace_migration_failure(monkeypatch, caplog):
     republish = AsyncMock(side_effect=RuntimeError("Private fallback failure"))
     monkeypatch.setattr(implementation, "republish_after_migration", republish)
@@ -547,7 +590,8 @@ async def test_only_requested_profile_http_404_checks_core_for_absence(
 
     async def get_user(user_id, user_context):
         assert user_id == "rownd-user"
-        assert user_context == {"_default": {"coreCallCache": {}, "core_call_cache": {}}}
+        assert user_context["_default"] == {"coreCallCache": {}, "core_call_cache": {}}
+        assert user_context.get(implementation.MIGRATION_REQUEST_ID)
         return None
 
     lookup = AsyncMock(side_effect=get_user)

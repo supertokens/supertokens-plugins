@@ -1686,7 +1686,7 @@ async def replace_primary_user_metadata(
     # Clearing the row would also erase independently published disconnect intent.
     patch = {
         key: metadata.get(key) for key in current.keys() | metadata.keys()
-        if not is_disconnected_sign_in_method_metadata_key(key) and current.get(key) != metadata.get(key)
+        if not is_disconnected_sign_in_method_metadata_key(key) and not json_values_equal(current.get(key), metadata.get(key))
     }
     if patch:
         await usermetadata_asyncio.update_user_metadata(primary_user_id, patch, user_context)
@@ -3728,16 +3728,20 @@ async def start_pending_email_verification(
             None,
         )
         if canonical:
+            pointers: JsonDict = {}
             if current_passwordless_method is not None:
+                recipe_id = current_passwordless_method.recipe_user_id.get_as_string()
                 await publish_verified_email_presentation_metadata(
-                    user.id, normalized_email, current_passwordless_method.recipe_user_id.get_as_string(),
-                    tenant_id, user_context,
+                    user.id, normalized_email, recipe_id, tenant_id, user_context,
                 )
+                clear_supertokens_core_call_cache(user_context)
+                metadata = await get_primary_email_metadata(user, user_context)
+                pointers = verified_email_pointer_patch(metadata, recipe_id, tenant_id)
             if pending_email_verifications or current_passwordless_method is not None:
                 await update_primary_user_metadata(
                     user_id,
-                    {"rownd_pending_verification": [
-                        item for item in pending if not is_current_pending_email(item)
+                    {**pointers, "rownd_pending_verification": [
+                        item for item in get_pending_verifications(metadata) if not is_current_pending_email(item)
                     ]},
                     user_context,
                 )
@@ -4122,8 +4126,9 @@ async def reconcile_committing_email_verification(
         for method in owner.login_methods
     ):
         raise RowndEmailChangeError("CONFLICT", 409, "email retirement is incomplete")
-    updated: JsonDict = {}
-    if not canonical:
+    if canonical:
+        updated = verified_email_pointer_patch(final_metadata, target, tenant)
+    else:
         inspection = await inspect_linked_user_metadata(user_id, user_context)
         updated = build_verified_email_metadata(
             final_metadata, normalize_email(plan["value"]), target, tenant,
@@ -4141,7 +4146,7 @@ async def reconcile_committing_email_verification(
         {
             key: value
             for key, value in updated.items()
-            if key not in final_metadata or value != final_metadata[key]
+            if key not in final_metadata or not json_values_equal(value, final_metadata[key])
         },
         user_context,
     )
@@ -4336,10 +4341,7 @@ async def complete_pending_email_verification(
                 )
                 return target, {
                     **target,
-                    "rownd_email_recipe_user_id": canonical_id,
-                    "rownd_email_recipe_user_ids": {
-                        **as_json_dict(target.get("rownd_email_recipe_user_ids")), tenant_id: canonical_id,
-                    },
+                    **verified_email_pointer_patch(target, canonical_id, tenant_id),
                     "rownd_pending_verification": [
                         item for item in get_pending_verifications(target)
                         if item.get("id") != pending_verification.get("id")
@@ -4521,7 +4523,7 @@ async def complete_pending_email_verification(
                         **{
                             key: value
                             for key, value in prepared_metadata.items()
-                            if key not in target_metadata or value != target_metadata[key]
+                            if key not in target_metadata or not json_values_equal(value, target_metadata[key])
                         },
                         "rownd_pending_verification": [
                             plan if item.get("id") == plan["id"] else item
@@ -4536,7 +4538,7 @@ async def complete_pending_email_verification(
                     publication_state = await get_raw_user_metadata(
                         primary_metadata_user_id, user_context
                     )
-                    if publication_state == target_metadata:
+                    if json_values_equal(publication_state, target_metadata):
                         completion_phase = "PREPARING"
                 raise
             step = "reconcile-committing-verification"
@@ -4565,7 +4567,7 @@ async def complete_pending_email_verification(
             {
                 key: value
                 for key, value in updated_metadata.items()
-                if key not in target_metadata or value != target_metadata[key]
+                if key not in target_metadata or not json_values_equal(value, target_metadata[key])
             },
             user_context,
         )
@@ -5577,6 +5579,15 @@ async def reject_inactive_pending_email_verification(
     )
 
 
+def verified_email_pointer_patch(metadata: JsonDict, recipe_user_id: str, tenant_id: str) -> JsonDict:
+    return {
+        "rownd_email_recipe_user_id": recipe_user_id,
+        "rownd_email_recipe_user_ids": {
+            **as_json_dict(metadata.get("rownd_email_recipe_user_ids")), tenant_id: recipe_user_id,
+        },
+    }
+
+
 def verified_email_presentation_patch(
     metadata: JsonDict, user_id: str, email: str, recipe_user_id: str, tenant_id: str,
 ) -> JsonDict:
@@ -5593,10 +5604,7 @@ def verified_email_presentation_patch(
             "data": {**data, "user_id": user_id if data.get("user_id") is None else data["user_id"], "email": email},
             "verified_data": {**as_json_dict(original.get("verified_data")), "email": email},
         },
-        "rownd_email_recipe_user_id": recipe_user_id,
-        "rownd_email_recipe_user_ids": {
-            **as_json_dict(metadata.get("rownd_email_recipe_user_ids")), tenant_id: recipe_user_id,
-        },
+        **verified_email_pointer_patch(metadata, recipe_user_id, tenant_id),
         "rownd_email_metadata_version": 1,
     }
 

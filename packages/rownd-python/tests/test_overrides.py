@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 from typing import Any, Dict, Optional, cast
@@ -16,7 +17,7 @@ from supertokens_python.recipe.accountlinking.types import (
     ShouldNotAutomaticallyLink,
 )
 from supertokens_python.recipe.thirdparty.types import ThirdPartyInfo
-from supertokens_python.recipe.thirdparty.interfaces import SignInUpPostOkResult
+from supertokens_python.recipe.thirdparty.interfaces import SignInUpNotAllowed, SignInUpPostOkResult
 from supertokens_python.recipe.session.session_class import Session
 from supertokens_python.types import LoginMethod, RecipeUserId, User
 
@@ -121,6 +122,22 @@ def make_config() -> RowndPluginConfig:
         rownd_app_secret="secret",
         email_change={"retirement_mode": "observe"},
     )
+
+
+def make_tenant_variant_config(tenant: str) -> RowndPluginConfig:
+    config = make_config()
+    config.sub_brands = {"static": {"id": "static"}}
+
+    async def resolve(context: Dict[str, Any]) -> Dict[str, Any]:
+        assert context["tenant_id"] == tenant
+        assert context["request"] is not None
+        return {
+            "sub_brands": {"variant_123": {"id": "variant_123"}},
+            "schema": {"tenant_claim": {"type": "string", "include_in_session_claims": True}},
+        }
+
+    config.resolve_config = resolve
+    return config
 
 
 def make_guard_config() -> RowndPluginConfig:
@@ -1999,6 +2016,7 @@ async def test_passwordless_consume_api_missing_postcheck_revokes_and_denies(
     monkeypatch.setattr(plugin, "log_warning", capture_warning)
     config = make_guard_config()
     config.enable_debug_logs = False
+    config.resolve_config = AsyncMock(return_value={"schema": {"tenant_claim": {"type": "string"}}})
     overridden = plugin._passwordless_api_override(config)(
         cast(Any, SimpleNamespace(create_code_post=None, consume_code_post=consume_api))
     )
@@ -2019,7 +2037,9 @@ async def test_passwordless_consume_api_missing_postcheck_revokes_and_denies(
     assert revoked_all == [("owner", "public")]
     assert [mutator.type for mutator in returned_session.response_mutators] == ["clear-session"]
     assert any("code=account_revoke_failed" in diagnostic for diagnostic in diagnostics)
-    assert diagnostic_configs == [config, config]
+    assert len(diagnostic_configs) == 2
+    assert diagnostic_configs[0] is diagnostic_configs[1]
+    assert diagnostic_configs[0].schema == {"tenant_claim": {"type": "string"}}
     assert revoke.await_count == 1
     assert any("code=targeted_revoke_failed" in diagnostic for diagnostic in diagnostics)
     assert config.enable_debug_logs is False
@@ -3099,12 +3119,15 @@ async def test_repository_resolves_compatibility_policy_from_owning_module(
     assert user_info["policy_owner_patch"] is True
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
 async def test_passwordless_consume_records_app_variant_before_refresh(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, dynamic: bool,
 ):
     events: list[tuple[str, str, Optional[str]]] = []
     returned_session = SimpleNamespace()
     user = SimpleNamespace(id="passwordless-user")
+    tenant = "tenant-a" if dynamic else "public"
+    config = make_tenant_variant_config(tenant) if dynamic else make_config()
 
     async def record_variant(
         config: RowndPluginConfig,
@@ -3116,7 +3139,9 @@ async def test_passwordless_consume_records_app_variant_before_refresh(
         tenant_id: str,
     ):
         assert user_snapshot is user
-        assert tenant_id == "public"
+        assert tenant_id == tenant
+        if dynamic:
+            assert app_variant_id in config.sub_brands
         events.append(("record", user_id, app_variant_id))
 
     async def refresh_claims(
@@ -3132,6 +3157,8 @@ async def test_passwordless_consume_records_app_variant_before_refresh(
     ):
         assert user_snapshot is user
         assert session is returned_session
+        if dynamic:
+            assert config.schema["tenant_claim"]["include_in_session_claims"] is True
         events.append(("refresh", user_id, app_variant_id))
 
     async def consume_code_post(
@@ -3153,7 +3180,7 @@ async def test_passwordless_consume_records_app_variant_before_refresh(
     monkeypatch.setattr(plugin, "record_rownd_app_variant_for_user", record_variant)
     monkeypatch.setattr(plugin, "refresh_rownd_session_claims", refresh_claims)
     original = SimpleNamespace(create_code_post=None, consume_code_post=consume_code_post)
-    overridden = plugin._passwordless_api_override(make_config())(cast(Any, original))
+    overridden = plugin._passwordless_api_override(config)(cast(Any, original))
 
     await overridden.consume_code_post(
         "preauth",
@@ -3162,7 +3189,7 @@ async def test_passwordless_consume_records_app_variant_before_refresh(
         "link-code",
         None,
         None,
-        "public",
+        tenant,
         cast(Any, SimpleNamespace(request=FakeRequest({"app_variant_id": "variant_123"}), response=Mock())),
         {},
     )
@@ -3284,12 +3311,15 @@ async def test_passwordless_consume_rejects_unknown_app_variant():
         )
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
 async def test_thirdparty_sign_in_records_app_variant_before_refresh(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, dynamic: bool,
 ):
     events: list[tuple[str, str, Optional[str]]] = []
+    tenant = "tenant-a" if dynamic else "public"
+    config = make_tenant_variant_config(tenant) if dynamic else make_config()
     returned_session = SimpleNamespace(
-        get_user_id=lambda _: "thirdparty-user", get_tenant_id=lambda _: "public",
+        get_user_id=lambda _: "thirdparty-user", get_tenant_id=lambda _: tenant,
         get_recipe_user_id=lambda: RecipeUserId("thirdparty-user"),
     )
     user = SimpleNamespace(id="thirdparty-user")
@@ -3304,7 +3334,9 @@ async def test_thirdparty_sign_in_records_app_variant_before_refresh(
         tenant_id: str,
     ):
         assert user_snapshot is user
-        assert tenant_id == "public"
+        assert tenant_id == tenant
+        if dynamic:
+            assert app_variant_id in config.sub_brands
         events.append(("record", user_id, app_variant_id))
 
     async def refresh_claims(
@@ -3320,6 +3352,8 @@ async def test_thirdparty_sign_in_records_app_variant_before_refresh(
     ):
         assert user_snapshot is user
         assert session is returned_session
+        if dynamic:
+            assert config.schema["tenant_claim"]["include_in_session_claims"] is True
         events.append(("refresh", user_id, app_variant_id))
 
     async def sign_in_up_post(
@@ -3334,14 +3368,14 @@ async def test_thirdparty_sign_in_records_app_variant_before_refresh(
     ):
         assert user_context["rowndAppVariantId"] == "variant_123"
         user_context[THIRD_PARTY_AUTHENTICATION].actual = ThirdPartyAuthentication(
-            cast(User, user), returned_session.get_recipe_user_id(), "public", "google", "subject",
+            cast(User, user), returned_session.get_recipe_user_id(), tenant, "google", "subject",
         )
         return SignInUpPostOkResult(cast(User, user), False, cast(Any, returned_session), {}, cast(Any, {}))
 
     monkeypatch.setattr(plugin, "record_rownd_app_variant_for_user", record_variant)
     monkeypatch.setattr(plugin, "refresh_rownd_session_claims", refresh_claims)
     original = SimpleNamespace(sign_in_up_post=sign_in_up_post)
-    overridden = plugin._thirdparty_api_override(make_config())(cast(Any, original))
+    overridden = plugin._thirdparty_api_override(config)(cast(Any, original))
 
     await overridden.sign_in_up_post(
         cast(Any, SimpleNamespace(id="google")),
@@ -3349,7 +3383,7 @@ async def test_thirdparty_sign_in_records_app_variant_before_refresh(
         None,
         None,
         None,
-        "public",
+        tenant,
         cast(Any, SimpleNamespace(request=FakeRequest({"app_variant_id": "variant_123"}), response=Mock())),
         {},
     )
@@ -3556,13 +3590,25 @@ async def test_post_auth_refresh_revokes_session_without_masking_original_error(
     )
 
 
+@pytest.mark.parametrize("resolution", ["static", "dynamic", "bound"])
 async def test_create_new_session_builds_rownd_and_boolean_claims_in_initial_payload(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, resolution: str,
 ):
     recipe_user_id = SimpleNamespace(get_as_string=lambda: "recipe-user")
     captured_payload: Optional[Dict[str, Any]] = None
 
-    async def build_claims(*_args: Any, **_kwargs: Any):
+    config = make_config()
+    dynamic = resolution != "static"
+    tenant = "tenant-a" if dynamic else "public"
+    resolve_config = AsyncMock(return_value={
+        "schema": {"tenant_claim": {"type": "string", "include_in_session_claims": True}},
+    })
+    if dynamic:
+        config.resolve_config = resolve_config
+
+    async def build_claims(resolved: RowndPluginConfig, *_args: Any, **_kwargs: Any):
+        if dynamic:
+            assert resolved.schema["tenant_claim"]["include_in_session_claims"] is True
         return (
             {"auth_level": "instant", ROWND_JWT_CLAIMS["is_anonymous"]: True},
             {"is_anonymous": {"v": True, "t": 1}},
@@ -3588,17 +3634,25 @@ async def test_create_new_session_builds_rownd_and_boolean_claims_in_initial_pay
     monkeypatch.setattr(provider_session, "assert_provider_session_membership", AsyncMock())
     monkeypatch.setattr(plugin, "_assert_native_session_publication", AsyncMock())
     original = SimpleNamespace(create_new_session=create_new_session, refresh_session=AsyncMock())
-    overridden = plugin._session_function_override(make_config())(cast(Any, original))
+    overridden = plugin._session_function_override(config)(cast(Any, original))
 
-    result = await overridden.create_new_session(
-        "user",
-        cast(Any, recipe_user_id),
-        {"existing": "claim"},
-        {},
-        None,
-        "public",
-        {"rowndAppVariantId": "variant_123"},
+    context = {"rowndAppVariantId": "variant_123"}
+    scope = (
+        rownd_config.bind_request_config(
+            await rownd_config.resolve_plugin_config_snapshot(config, tenant, None, context), tenant,
+        )
+        if resolution == "bound" else nullcontext()
     )
+    with scope:
+        result = await overridden.create_new_session(
+            "user",
+            cast(Any, recipe_user_id),
+            {"existing": "claim"},
+            {},
+            None,
+            tenant,
+            context,
+        )
 
     assert result == "session"
     assert captured_payload == {
@@ -3607,6 +3661,41 @@ async def test_create_new_session_builds_rownd_and_boolean_claims_in_initial_pay
         ROWND_JWT_CLAIMS["is_anonymous"]: True,
         "is_anonymous": {"v": True, "t": 1},
     }
+    if dynamic:
+        resolve_config.assert_awaited_once_with({"tenant_id": tenant, "request": None, "user_context": context})
+
+
+@pytest.mark.parametrize("provider", ["guest", "instant"])
+async def test_anonymous_sign_in_rejects_mismatched_authentication_binding(monkeypatch, provider):
+    user = cast(User, SimpleNamespace(id="owner"))
+    session = SimpleNamespace(get_user_id=lambda _: user.id, get_tenant_id=lambda _: "public")
+    cleanup = AsyncMock()
+    monkeypatch.setattr(plugin, "_revoke_unpublished_sessions", cleanup)
+    monkeypatch.setattr(plugin, "refresh_rownd_session_claims", AsyncMock())
+
+    async def sign_in_up_post(*args):
+        args[-1][THIRD_PARTY_AUTHENTICATION].actual = ThirdPartyAuthentication(
+            user, RecipeUserId("candidate"), "wrong-tenant", provider, "subject",
+        )
+        return SignInUpPostOkResult(user, False, cast(Any, session), {}, cast(Any, {}))
+
+    original = SimpleNamespace(sign_in_up_post=sign_in_up_post)
+    wrapped = plugin._thirdparty_api_override(make_config())(cast(Any, original))
+    result = await wrapped.sign_in_up_post(
+        cast(Any, SimpleNamespace(id=provider)), None, None, None, None, "public",
+        cast(Any, SimpleNamespace(request=FakeRequest(), response=Mock())), {},
+    )
+    assert isinstance(result, SignInUpNotAllowed)
+    assert result.reason == "SIGN_IN_METHOD_AUTHENTICATION_UNPROVEN"
+    cleanup.assert_awaited_once()
+
+
+async def test_uncached_user_context_accepts_null_sdk_defaults():
+    from supertokens_rownd.utils import create_uncached_user_context
+
+    context = {"_default": None, "extra": "value"}
+    assert create_uncached_user_context(context) == {"_default": {}, "extra": "value"}
+    assert context == {"_default": None, "extra": "value"}
 
 
 async def test_thirdparty_sign_in_rejects_unknown_app_variant():
@@ -4021,23 +4110,22 @@ async def test_accountlinking_does_not_link_without_session(monkeypatch: pytest.
 
 
 @pytest.mark.parametrize("inspections", [None, {}])
-async def test_passwordless_link_reuses_an_explicitly_empty_candidate_inspection(monkeypatch, inspections):
+async def test_passwordless_link_checks_donor_without_matching_inspection(monkeypatch, inspections):
     owner = cast(User, SimpleNamespace(id="owner"))
     result = LinkAccountsOkResult(False, owner)
     original = cast(Any, SimpleNamespace(link_accounts=AsyncMock(return_value=result), delete_user=None, get_user=None))
     lookup = AsyncMock(return_value={"name": "Donor"})
     merge = AsyncMock()
-    monkeypatch.setattr(supertokens_repository, "get_raw_user_metadata", lookup)
+    monkeypatch.setattr(plugin, "assert_standalone_link_candidate_has_no_policy", lookup)
     monkeypatch.setattr(plugin, "merge_donor_metadata_into_canonical_owner", merge)
     config = RowndPluginConfig(metadata_mode="canonical")
     wrapped = plugin._accountlinking_function_override(config)(original)
     context = {PASSWORDLESS_LINK_CANDIDATE: PasswordlessIssuance(inspections=inspections)}
     assert await wrapped.link_accounts(RecipeUserId("donor"), owner.id, context) is result
+    lookup.assert_awaited_once_with("donor", context)
     if inspections is None:
-        lookup.assert_awaited_once_with("donor", context)
         merge.assert_awaited_once_with(owner.id, {"name": "Donor"}, context)
     else:
-        lookup.assert_not_awaited()
         merge.assert_not_awaited()
 
 

@@ -12,21 +12,25 @@ from .types import JsonDict, RowndConnectedSignInMethodsConfig, RowndPluginConfi
 
 
 _active_config: Optional[RowndPluginConfig] = None
-_request_config: ContextVar[Optional[RowndPluginConfig]] = ContextVar("rownd_request_config", default=None)
+_request_config: ContextVar[Optional[tuple[RowndPluginConfig, Optional[str]]]] = ContextVar(
+    "rownd_request_config", default=None,
+)
 
 
 def get_request_config(fallback: RowndPluginConfig) -> RowndPluginConfig:
-    return _request_config.get() or fallback
+    snapshot = _request_config.get()
+    return snapshot[0] if snapshot else fallback
 
 
 def get_metadata_mode(config: Optional[RowndPluginConfig] = None) -> str:
-    config = config or _request_config.get() or _active_config
+    snapshot = _request_config.get()
+    config = config or (snapshot[0] if snapshot else _active_config)
     return config.metadata_mode if config is not None else "compatibility"
 
 
 @contextmanager
-def bind_request_config(config: RowndPluginConfig) -> Iterator[None]:
-    token = _request_config.set(config)
+def bind_request_config(config: RowndPluginConfig, tenant_id: Optional[str] = None) -> Iterator[None]:
+    token = _request_config.set((config, tenant_id.strip() if tenant_id is not None else None))
     try:
         yield
     finally:
@@ -36,6 +40,13 @@ def bind_request_config(config: RowndPluginConfig) -> Iterator[None]:
 async def resolve_plugin_config_snapshot(
     config: RowndPluginConfig, tenant_id: str, request: Any, user_context: dict[str, Any]
 ) -> RowndPluginConfig:
+    tenant_id = tenant_id.strip()
+    requested_tenant = request.get_query_param("tenantId") if request is not None else None
+    if isinstance(requested_tenant, str) and requested_tenant.strip() not in ("", tenant_id):
+        raise RowndPluginError("Authoritative and requested tenant IDs do not match")
+    snapshot = _request_config.get()
+    if snapshot and snapshot[1] == tenant_id:
+        return snapshot[0]
     if config.resolve_config is None:
         return config
     dynamic = await config.resolve_config(

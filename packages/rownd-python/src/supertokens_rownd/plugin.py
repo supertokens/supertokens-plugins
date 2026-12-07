@@ -1362,6 +1362,7 @@ def _passwordless_api_override(config: RowndPluginConfig):
             )
 
         async def consume_code_post_with_checks(
+            request_config: RowndPluginConfig,
             pre_auth_session_id: str,
             user_input_code: Optional[str],
             device_id: Optional[str],
@@ -1390,7 +1391,7 @@ def _passwordless_api_override(config: RowndPluginConfig):
                 user_snapshot = getattr(result, "user", None)
                 user_id = getattr(user_snapshot, "id", None)
                 returned_session = getattr(result, "session", None)
-                if config.email_change.get("retirement_mode", "enforce") in {"guard", "enforce"}:
+                if request_config.email_change.get("retirement_mode", "enforce") in {"guard", "enforce"}:
                     marker = context.get("rowndPasswordlessConsumePostcheck")
                     marker_valid = (
                         isinstance(user_id, str)
@@ -1410,7 +1411,7 @@ def _passwordless_api_override(config: RowndPluginConfig):
                         checked_user_id = cast(str, user_id)
                         try:
                             retains_session = (
-                                config.email_change.get("retirement_mode", "enforce") == "enforce"
+                                request_config.email_change.get("retirement_mode", "enforce") == "enforce"
                                 and session is not None
                                 and checked_session.get_handle(context)
                                 == session.get_handle(context)
@@ -1457,7 +1458,7 @@ def _passwordless_api_override(config: RowndPluginConfig):
                         )
                         cleanup = (
                             await _revoke_and_clear_returned_session(
-                                config, returned_session, context
+                                request_config, returned_session, context
                             )
                             if returned_session is not None
                             else _PasswordlessSessionCleanup("unknown", False)
@@ -1472,20 +1473,20 @@ def _passwordless_api_override(config: RowndPluginConfig):
                                     )
                                 except Exception:
                                     log_warning(
-                                        config,
+                                        request_config,
                                         "Passwordless consume session cleanup: "
                                         "code=account_revoke_failed",
                                     )
                                 else:
                                     if not revoked_handles:
                                         log_warning(
-                                            config,
+                                            request_config,
                                             "Passwordless consume session cleanup: "
                                             "code=account_revoke_unconfirmed",
                                         )
                             else:
                                 log_warning(
-                                    config,
+                                    request_config,
                                     "Passwordless consume session cleanup: "
                                     "code=account_revoke_unavailable",
                                 )
@@ -1500,7 +1501,7 @@ def _passwordless_api_override(config: RowndPluginConfig):
                         return ConsumeCodePostRestartFlowError()
                 if isinstance(user_id, str):
                     await record_rownd_app_variant_for_user(
-                        config, user_id, app_variant_id, context,
+                        request_config, user_id, app_variant_id, context,
                         user_snapshot=user_snapshot, tenant_id=tenant_id,
                     )
                     if returned_session is not None:
@@ -1518,7 +1519,7 @@ def _passwordless_api_override(config: RowndPluginConfig):
                                 )
 
                         await _refresh_rownd_session_claims_or_revoke(
-                            config, returned_session, user_id, app_variant_id, context, True,
+                            request_config, returned_session, user_id, app_variant_id, context, True,
                             user_snapshot=user_snapshot, inspect_policy=inspect_policy,
                         )
             return result
@@ -1582,9 +1583,9 @@ def _passwordless_api_override(config: RowndPluginConfig):
             options = copy(api_options)
             options.response = buffered
             try:
-                with rownd_config.bind_request_config(request_config):
+                with rownd_config.bind_request_config(request_config, tenant_id):
                     result = await consume_code_post_with_checks(
-                        pre_auth_session_id, user_input_code, device_id, link_code, session,
+                        request_config, pre_auth_session_id, user_input_code, device_id, link_code, session,
                         should_try_linking_with_session_user, tenant_id, options, context,
                     )
                 if getattr(result, "status", None) == "OK":
@@ -1873,12 +1874,33 @@ def _thirdparty_api_override(config: RowndPluginConfig):
             user_context: UserContext,
         ):
             app_variant_id = get_requested_app_variant_id_from_request(api_options.request)
-            assert_app_variant_is_configured(config, app_variant_id)
+            request_config = await rownd_config.resolve_plugin_config_snapshot(
+                config, tenant_id, api_options.request, user_context,
+            )
+            assert_app_variant_is_configured(request_config, app_variant_id)
+            with rownd_config.bind_request_config(request_config, tenant_id):
+                return await sign_in_up_with_checks(
+                    request_config, app_variant_id, provider, redirect_uri_info, oauth_tokens, session,
+                    should_try_linking_with_session_user, tenant_id, api_options, user_context,
+                )
+
+        async def sign_in_up_with_checks(
+            request_config: RowndPluginConfig,
+            app_variant_id: Optional[str],
+            provider: Provider,
+            redirect_uri_info: Optional[RedirectUriInfo],
+            oauth_tokens: Optional[UserContext],
+            session: Optional[SessionContainer],
+            should_try_linking_with_session_user: Optional[bool],
+            tenant_id: str,
+            api_options: ThirdPartyAPIOptions,
+            user_context: UserContext,
+        ):
             operation = ThirdPartyOperation()
             context = create_derived_user_context(user_context, {
                 "rowndAppVariantId": app_variant_id, THIRD_PARTY_AUTHENTICATION: operation,
             })
-            wrapped = with_apple_jwks_retry(provider, config)
+            wrapped = with_apple_jwks_retry(provider, request_config)
             if (
                 session is not None and should_try_linking_with_session_user is not False
                 and real_provider(provider.id) and provider.provider_type == "oauth2"
@@ -1908,16 +1930,17 @@ def _thirdparty_api_override(config: RowndPluginConfig):
                     returned_session = result.session
                     operation.sessions.append(returned_session)
                     actual = operation.actual
-                    if real_provider(provider.id) and (
-                        actual is None or actual.tenant_id != tenant_id or actual.provider_id != provider.id
+                    anonymous_provider = provider.id in (INSTANT_AUTH_METHOD_ID, GUEST_AUTH_METHOD_ID)
+                    if (actual is None and not anonymous_provider) or (actual is not None and (
+                        actual.tenant_id != tenant_id or actual.provider_id != provider.id
                         or actual.user.id != user_id or returned_session.get_user_id(context) != user_id
                         or returned_session.get_tenant_id(context) != tenant_id
-                    ):
+                    )):
                         raise RowndSignInMethodError(
                             "SIGN_IN_METHOD_AUTHENTICATION_UNPROVEN", 403, "The authenticated sign-in method changed.",
                         )
                     await record_rownd_app_variant_for_user(
-                        config, user_id, app_variant_id, context,
+                        request_config, user_id, app_variant_id, context,
                         user_snapshot=user_snapshot, tenant_id=tenant_id,
                     )
 
@@ -1943,7 +1966,7 @@ def _thirdparty_api_override(config: RowndPluginConfig):
                             )
 
                     await refresh_rownd_session_claims(
-                        config, returned_session, user_id, app_variant_id, context, real_provider(provider.id),
+                        request_config, returned_session, user_id, app_variant_id, context, real_provider(provider.id),
                         user_snapshot=user_snapshot, inspect_policy=inspect_policy,
                     )
                     buffered.publish()
@@ -2015,14 +2038,31 @@ def _session_function_override(config: RowndPluginConfig):
             tenant_id: str,
             user_context: UserContext,
         ):
+            issuance = get_operation(user_context, PASSWORDLESS_ISSUANCE, PasswordlessIssuance)
+            if issuance and issuance.session is not None:
+                raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED")
+            request_config = await rownd_config.resolve_plugin_config_snapshot(config, tenant_id, None, user_context)
+            with rownd_config.bind_request_config(request_config, tenant_id):
+                return await create_new_session_with_config(
+                    request_config, issuance, user_id, recipe_user_id, access_token_payload,
+                    session_data_in_database, disable_anti_csrf, tenant_id, user_context,
+                )
+
+        async def create_new_session_with_config(
+            request_config: RowndPluginConfig,
+            issuance: Optional[PasswordlessIssuance],
+            user_id: str,
+            recipe_user_id: RecipeUserId,
+            access_token_payload: Optional[UserContext],
+            session_data_in_database: Optional[UserContext],
+            disable_anti_csrf: Optional[bool],
+            tenant_id: str,
+            user_context: UserContext,
+        ):
             from .provider_session import assert_provider_session_membership
             from .migration_plan import claim_session_evidence, finish_coordinated_session
 
             authentication = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
-            issuance = get_operation(user_context, PASSWORDLESS_ISSUANCE, PasswordlessIssuance)
-            request_config = rownd_config.get_request_config(config)
-            if issuance and issuance.session is not None:
-                raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED")
             evidence = claim_session_evidence(request_config, user_id, user_context,
                                                 recipe_user_id.get_as_string(), tenant_id)
             migration_request = bool(user_context.get(MIGRATION_REQUEST_ID))
@@ -2094,7 +2134,7 @@ def _session_function_override(config: RowndPluginConfig):
                 else:
                     # The private coordinator owns the fresh post-hook phase, after
                     # this SDK call and any outer session hooks have returned.
-                    finish_coordinated_session(rownd_config.get_request_config(config), evidence, user_context)
+                    finish_coordinated_session(request_config, evidence, user_context)
             except Exception:
                 with suppress(Exception):
                     await session.revoke_session(user_context)
@@ -2466,7 +2506,6 @@ def _accountlinking_function_override(config: RowndPluginConfig):
                 donor_metadata = None
                 issuance = get_operation(user_context, PASSWORDLESS_LINK_CANDIDATE, PasswordlessIssuance)
                 if issuance is not None:
-                    donor_metadata = {} if issuance.inspections is not None else None
                     for owner, presence in (issuance.inspections or {}).items():
                         candidate = presence["user"]
                         if candidate and any(
@@ -2475,6 +2514,9 @@ def _accountlinking_function_override(config: RowndPluginConfig):
                             donor_metadata = presence["combined_metadata"]
                             if owner != primary_user_id and (await read_policy_gate(owner, user_context, presence=presence)).policy:
                                 raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
+                    if donor_metadata is None:
+                        checked = await assert_standalone_link_candidate_has_no_policy(id_, user_context)
+                        donor_metadata = {} if issuance.inspections is not None else checked
                     session = issuance.linking_session
                     if session is not None and session.get_user_id(user_context) == primary_user_id:
                         user = await get_user(primary_user_id, user_context)

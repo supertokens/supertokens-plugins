@@ -746,7 +746,7 @@ async def reconcile_user(*, rownd_user_id: Optional[str] = None,
                                       "requested_supertokens_user_id": supertokens_user_id}.items() if v is not None})
         operation = Reconciliation(config, core_config, context, tenant_id, result, on_progress)
         bind_config = getattr(configuration, "bind_request_config", None)
-        with (bind_config(config) if bind_config else nullcontext()), (
+        with (bind_config(config, tenant_id) if bind_config else nullcontext()), (
             read_only_sign_in_method_policy() if dry_run else nullcontext()
         ):
             result = await operation.run(rownd_user_id, supertokens_user_id, email.strip().lower() if email else None, dry_run)

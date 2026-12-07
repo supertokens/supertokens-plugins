@@ -15,6 +15,11 @@ ReadKind = Literal["user", "mapping", "metadata", "sessionList", "sessionDetail"
 T = TypeVar("T")
 
 
+def _retrieve_read_exception(task: asyncio.Task[object]) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 class ProfileReadOperation:
     """Deduplicate SDK reads within a single profile assembly."""
 
@@ -35,6 +40,7 @@ class ProfileReadOperation:
 
             self._counts[kind] += 1
             task = asyncio.create_task(run())
+            task.add_done_callback(_retrieve_read_exception)
             self._reads[cache_key] = task
         return cast(T, await task)
 
@@ -45,6 +51,10 @@ class ProfileReadOperation:
         client: RowndTelemetryClient | None,
         failed: bool,
     ) -> None:
+        for task in self._reads.values():
+            if not task.done():
+                task.cancel()
+        self._reads.clear()
         outcome = "error" if failed else "success"
         event: JsonDict = {
             "operation": "profile_read",
@@ -66,4 +76,3 @@ class ProfileReadOperation:
             log_debug(config, json.dumps(event))
         if client is not None:
             record_profile_read(client, event)
-        self._reads.clear()

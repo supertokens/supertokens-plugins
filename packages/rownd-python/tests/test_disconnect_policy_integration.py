@@ -196,6 +196,36 @@ async def test_passwordless_policy_race_never_publishes_queued_sdk_tokens(core_u
     assert await sessions.get_all_session_handles_for_user(prior.get_user_id()) == [prior.get_handle()]
 
 
+async def test_phone_passwordless_cannot_link_standalone_anchor_with_disconnect_policy(core_url, rownd_client):
+    client = make_client(core_url, rownd_client, configure_account_linking=True, plugin_config={
+        "app_config": {"signInMethods": [{"method": "anonymous", "type": "guest"}]},
+    })
+    phone = "+14155550129"
+    anchor = await passwordless.signinup("public", email=None, phone_number=phone)
+    owner_id = anchor.recipe_user_id.get_as_string()
+    identity_hash = sign_in_identity_hash("public", "google", uuid4().hex)
+    await metadata.update_user_metadata(owner_id, {POLICY_PREFIX + identity_hash: {
+        "version": 1, "userId": owner_id, "recipeUserId": "detached-provider",
+        "tenantId": "public", "providerId": "google", "identityHash": identity_hash,
+    }})
+    guest = client.post("/auth/plugin/rownd/guest", json={}, headers=session_headers())
+    assert guest.json()["status"] == "OK", guest.text
+    challenge = await passwordless.create_code("public", phone_number=phone)
+    response = client.post(
+        "/auth/signinup/code/consume",
+        headers={**auth_headers(guest.headers["st-access-token"]), "rid": "passwordless"},
+        json={
+            "preAuthSessionId": challenge.pre_auth_session_id,
+            "linkCode": challenge.link_code,
+            "shouldTryLinkingWithSessionUser": True,
+        },
+    )
+    still_standalone = await get_user(owner_id)
+    assert still_standalone is not None and still_standalone.id == owner_id
+    assert response.json() == {"status": "SIGN_IN_UP_NOT_ALLOWED", "reason": "DISCONNECT_RESTORATION_BLOCKED"}, response.text
+    assert "st-access-token" not in response.headers
+
+
 @pytest.mark.parametrize("factor", ["email", "google"])
 async def test_guest_upgrade_core_policy_budget(core_url, rownd_client, monkeypatch, factor):
     from supertokens_rownd import plugin, provider_session
@@ -216,31 +246,35 @@ async def test_guest_upgrade_core_policy_budget(core_url, rownd_client, monkeypa
     assert session is not None
     headers = auth_headers(guest.headers["st-access-token"])
     probe = AsyncMock(wraps=plugin.assert_sign_in_method_link_allowed)
-    standalone = AsyncMock(wraps=plugin.assert_standalone_link_candidate_has_no_policy)
     monkeypatch.setattr(plugin, "assert_sign_in_method_link_allowed", probe)
-    monkeypatch.setattr(plugin, "assert_standalone_link_candidate_has_no_policy", standalone)
     challenge = await passwordless.create_code("public", email=email) if factor == "email" else None
     origin = httpx.URL(core_url)
     calls = []
+    standalone_calls = []
     legacy_checks = ContextVar("legacy_checks", default=False)
+    standalone_check = ContextVar("standalone_check", default=False)
     send = httpx.AsyncClient.send
 
-    def count_legacy_checks(check):
+    def track_core_calls(check, flag=legacy_checks):
         async def counted(*args, **kwargs):
-            token = legacy_checks.set(True)
+            token = flag.set(True)
             try:
                 return await check(*args, **kwargs)
             finally:
-                legacy_checks.reset(token)
+                flag.reset(token)
         return counted
 
-    monkeypatch.setattr(plugin, "_assert_native_session_publication", count_legacy_checks(plugin._assert_native_session_publication))
-    monkeypatch.setattr(provider_session, "assert_provider_session_membership", count_legacy_checks(provider_session.assert_provider_session_membership))
-    monkeypatch.setattr(repo, "authorize_passwordless_email", count_legacy_checks(repo.authorize_passwordless_email))
+    standalone = AsyncMock(wraps=track_core_calls(plugin.assert_standalone_link_candidate_has_no_policy, standalone_check))
+    monkeypatch.setattr(plugin, "assert_standalone_link_candidate_has_no_policy", standalone)
+    monkeypatch.setattr(plugin, "_assert_native_session_publication", track_core_calls(plugin._assert_native_session_publication))
+    monkeypatch.setattr(provider_session, "assert_provider_session_membership", track_core_calls(provider_session.assert_provider_session_membership))
+    monkeypatch.setattr(repo, "authorize_passwordless_email", track_core_calls(repo.authorize_passwordless_email))
 
     async def record(self, request, *args, **kwargs):
         if (request.url.host, request.url.port) == (origin.host, origin.port):
             calls.append((request.method, request.url.path, request.url.params.get("userId", ""), legacy_checks.get()))
+            if standalone_check.get():
+                standalone_calls.append((request.method, request.url.path))
         return await send(self, request, *args, **kwargs)
 
     monkeypatch.setattr(httpx.AsyncClient, "send", record)
@@ -259,11 +293,13 @@ async def test_guest_upgrade_core_policy_budget(core_url, rownd_client, monkeypa
     writes = sum(method != "GET" for method, _, _, _ in calls)
     prior_reads = sum(method == "GET" and native for method, _, _, native in calls)
     probe.assert_not_awaited()
-    assert standalone.await_count == int(factor == "google")
-    assert (ordinary_reads, writes, index_reads) == ((19, 4, 0) if factor == "email" else (21, 4, 3)), calls
+    standalone.assert_awaited_once()
+    assert (ordinary_reads, writes, index_reads) == (21, 4, 0 if factor == "email" else 3), calls
     if factor == "email":
         # Node's compatibility budget is 12 reads, four writes, and no
-        # index reads. Python also runs its pre-existing retirement checks.
+        # index reads. Python checks the new donor's metadata and mapping before
+        # linking and also runs its pre-existing retirement checks.
+        assert sorted(standalone_calls) == [("GET", "/recipe/user/metadata"), ("GET", "/recipe/userid/map")]
         assert prior_reads == 11
         assert ordinary_reads - prior_reads <= 12
     else:

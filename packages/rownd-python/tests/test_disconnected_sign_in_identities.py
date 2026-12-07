@@ -255,9 +255,10 @@ async def test_rollback_of_email_metadata_never_clears_disconnect_row(store, mon
     clear = AsyncMock(side_effect=AssertionError("must not clear owner policy"))
     monkeypatch.setattr(repo, "get_primary_user_mapping", AsyncMock(return_value=None))
     monkeypatch.setattr(policy.metadata_api, "clear_user_metadata", clear)
-    rows[OWNER] = {NODE_INTENT_KEY: NODE_INTENT, "ordinary": None, "profile": "updated"}
-    await repo.replace_primary_user_metadata(OWNER, {"ordinary": None, "profile": "before"})
-    assert rows[OWNER] == {NODE_INTENT_KEY: NODE_INTENT, "ordinary": None, "profile": "before"}
+    rows[OWNER] = {NODE_INTENT_KEY: NODE_INTENT, "ordinary": None, "profile": "updated", "flag": 1}
+    await repo.replace_primary_user_metadata(OWNER, {"ordinary": None, "profile": "before", "flag": True})
+    assert rows[OWNER] == {NODE_INTENT_KEY: NODE_INTENT, "ordinary": None, "profile": "before", "flag": True}
+    assert rows[OWNER]["flag"] is True
     clear.assert_not_awaited()
 
 
@@ -269,6 +270,26 @@ async def test_policy_merge_uses_node_structural_numeric_equality():
         policy.merge_sign_in_method_policy(OWNER, {NODE_INTENT_KEY: NODE_INTENT}, {
             NODE_INTENT_KEY: {**NODE_INTENT, "version": True},
         })
+
+
+@pytest.mark.parametrize("inspections", [None, {}])
+async def test_phone_passwordless_cannot_link_detached_anchor_with_policy(store, inspections):
+    from supertokens_rownd import plugin
+    from supertokens_rownd.authentication_operation import PASSWORDLESS_LINK_CANDIDATE, PasswordlessIssuance
+    from supertokens_rownd.types import RowndPluginConfig
+
+    rows, _, _ = store
+    rows[OWNER] = {NODE_INTENT_KEY: NODE_INTENT}
+    original_link = AsyncMock()
+    original = SimpleNamespace(link_accounts=original_link, delete_user=None, get_user=None)
+    wrapped = plugin._accountlinking_function_override(RowndPluginConfig())(cast(Any, original))
+    with pytest.raises(DisconnectedSignInMethodError) as error:
+        await wrapped.link_accounts(
+            RecipeUserId(OWNER), "destination",
+            {PASSWORDLESS_LINK_CANDIDATE: PasswordlessIssuance(inspections=inspections)},
+        )
+    assert error.value.code == "DISCONNECT_RESTORATION_BLOCKED"
+    original_link.assert_not_awaited()
 
 
 @pytest.mark.parametrize("provider", ["apple", "saml-corporate"])

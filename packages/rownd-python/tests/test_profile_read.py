@@ -9,6 +9,7 @@ import pytest
 from supertokens_python.interfaces import GetUserIdMappingOkResult, UnknownMappingError
 from supertokens_python.types import RecipeUserId, User
 
+from supertokens_rownd import config as rownd_config
 from supertokens_rownd import plugin_implementation as implementation
 from supertokens_rownd import supertokens_repository as repo
 from supertokens_rownd.errors import RowndPluginError
@@ -35,6 +36,66 @@ class Telemetry:
         self.events.append(event)
         self.received.set()
         raise RuntimeError("Telemetry failure must not fail the request")
+
+
+@pytest.mark.parametrize("route", ["get_user", "get_user_field", "update_user", "update_user_field"])
+async def test_profile_route_reuses_tenant_config_for_nested_resolution(monkeypatch, route):
+    resolve = AsyncMock(return_value={"schema": {"tenant_claim": {"type": "string"}}})
+    base = RowndPluginConfig(resolve_config=resolve)
+    tenant = "tenant-a"
+    context: dict[str, Any] = {}
+    request = cast(Any, Request({}, {"field": "tenant_claim"}))
+    response = Response()
+    session = cast(Any, SimpleNamespace(get_user_id=lambda _: "owner", get_tenant_id=lambda _: tenant))
+
+    async def read(_user_id, snapshot, *_args, **_kwargs):
+        assert await rownd_config.resolve_plugin_config_snapshot(base, tenant, None, context) is snapshot
+        return {"data": {"tenant_claim": "resolved"}}
+
+    async def update(snapshot, *_args):
+        assert await rownd_config.resolve_plugin_config_snapshot(base, tenant, None, context) is snapshot
+        return response
+
+    monkeypatch.setattr(repo, "get_rownd_compat_user", read)
+    monkeypatch.setattr(implementation, "_handle_update_user", update)
+    monkeypatch.setattr(implementation, "_handle_update_user_field", update)
+    if route == "get_user":
+        await implementation.handle_get_user(base, session, cast(Any, response), context, request)
+    else:
+        await getattr(implementation, f"handle_{route}")(base, request, response, session, context)
+    resolve.assert_awaited_once_with({"tenant_id": tenant, "request": request, "user_context": context})
+
+
+async def test_profile_read_finish_cancels_pending_sibling_without_unretrieved_exception():
+    operation = ProfileReadOperation()
+    sibling_started = asyncio.Event()
+    unblock_sibling = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    messages = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, event: messages.append(event["message"]))
+
+    async def fail():
+        await sibling_started.wait()
+        raise RuntimeError("first read failed")
+
+    async def sibling():
+        sibling_started.set()
+        await unblock_sibling.wait()
+        raise RuntimeError("sibling failed")
+
+    other_read = asyncio.create_task(operation.read("mapping", "owner", sibling))
+    try:
+        with pytest.raises(RuntimeError, match="first read failed"):
+            await operation.read("user", "owner", fail)
+        operation.finish(False, None, None, True)
+        unblock_sibling.set()
+        await asyncio.wait({other_read})
+        assert other_read.cancelled()
+        assert not messages
+    finally:
+        await asyncio.gather(other_read, return_exceptions=True)
+        loop.set_exception_handler(previous_handler)
 
 
 @pytest.mark.parametrize(

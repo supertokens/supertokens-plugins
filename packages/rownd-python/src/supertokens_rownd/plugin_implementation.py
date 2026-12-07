@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from typing import Any, Awaitable, Callable, Optional, cast, get_args
 
 from supertokens_python import SupertokensConfig, is_recipe_initialized
@@ -168,7 +168,7 @@ async def handle_connected_sign_in_methods(
         assert_connected_sign_in_methods_enabled(config)
         app_variant_id = utils.get_requested_app_variant_id_from_request(request)
         rownd_config.assert_app_variant_is_configured(config, app_variant_id)
-        with rownd_config.bind_request_config(config):
+        with rownd_config.bind_request_config(config, tenant_id):
             if disconnect:
                 result = await disconnect_connected_sign_in_method(
                     session, config, app_variant_id, user_context, await utils.get_json_body(request),
@@ -227,7 +227,7 @@ async def handle_guest_login(
             "anon" if third_party_id == INSTANT_AUTH_METHOD_ID else "guest",
             uuid.uuid4(),
         )
-        with rownd_config.bind_request_config(config):
+        with rownd_config.bind_request_config(config, tenant_id):
             result = await repository.create_guest_session(
                 config,
                 request,
@@ -347,6 +347,23 @@ async def handle_migrate(
     response: BaseResponse,
     user_context: UserContext,
 ) -> BaseResponse:
+    with ExitStack() as configuration_scope:
+        return await _handle_migrate(
+            config, client, telemetry_client, supertokens_config, request, response, user_context,
+            configuration_scope,
+        )
+
+
+async def _handle_migrate(
+    config: RowndPluginConfig,
+    client: RowndClientProtocol,
+    telemetry_client: RowndTelemetryClient,
+    supertokens_config: SupertokensConfig,
+    request: BaseRequest,
+    response: BaseResponse,
+    user_context: UserContext,
+    configuration_scope: ExitStack,
+) -> BaseResponse:
     started_at = time.time()
     operation_id = str(uuid.uuid4())
     stage: MigrationStage = "request_parse"
@@ -378,9 +395,14 @@ async def handle_migrate(
             raise MigrationError(reason, "canonical_republish", error) from error
 
     try:
-        token = utils.parse_migration_authorization_header(request)
         stage = "configuration"
         tenant_id = utils.resolve_tenant_id(request)
+        user_context = utils.create_derived_user_context(user_context, {MIGRATION_REQUEST_ID: operation_id})
+        config = await rownd_config.resolve_plugin_config_snapshot(config, tenant_id, request, user_context)
+        configuration_scope.enter_context(rownd_config.bind_request_config(config, tenant_id))
+        stage = "request_parse"
+        token = utils.parse_migration_authorization_header(request)
+        stage = "configuration"
         app_variant_id = utils.get_requested_app_variant_id_from_request(request)
         rownd_config.assert_app_variant_is_configured(config, app_variant_id)
         stage = "token_validate"
@@ -480,7 +502,6 @@ async def handle_migrate(
             ))
 
         stage = "state_inspect"
-        user_context = utils.create_derived_user_context(user_context, {MIGRATION_REQUEST_ID: operation_id})
         from .migration_plan import read_completed_migration, create_completed_session
 
         plan = await read_completed_migration(config, source, user_context)
@@ -645,18 +666,19 @@ async def handle_get_user(
     telemetry_client: Optional[RowndTelemetryClient] = None,
 ) -> BaseResponse:
     session = require_session(session)
+    tenant_id = session.get_tenant_id(user_context)
     config = await rownd_config.resolve_plugin_config_snapshot(
-        config, session.get_tenant_id(user_context), request, user_context
+        config, tenant_id, request, user_context
     )
     if request is not None:
         rownd_config.assert_app_variant_is_configured(
             config, utils.get_requested_app_variant_id_from_request(request)
         )
-    with rownd_config.bind_request_config(config):
+    with rownd_config.bind_request_config(config, tenant_id):
         user = await repository.get_rownd_compat_user(
             session.get_user_id(user_context),
             config,
-            session.get_tenant_id(user_context),
+            tenant_id,
             user_context=user_context,
             include_activity=request is not None and request.get_query_param("include_activity") == "true",
             telemetry_client=telemetry_client,
@@ -784,10 +806,11 @@ async def handle_update_user(
     )
     if error:
         return utils.json_response(response, error, 409)
+    tenant_id = session.get_tenant_id(user_context)
     config = await rownd_config.resolve_plugin_config_snapshot(
-        config, session.get_tenant_id(user_context), request, user_context
+        config, tenant_id, request, user_context
     )
-    with rownd_config.bind_request_config(config):
+    with rownd_config.bind_request_config(config, tenant_id):
         return await _handle_update_user(config, request, response, session, user_context, body)
 
 
@@ -943,17 +966,18 @@ async def handle_get_user_field(
     field_name = request.get_query_param("field")
     if not field_name:
         return utils.json_response(response, compatibility.missing_field_response(), 400)
+    tenant_id = session.get_tenant_id(user_context)
     config = await rownd_config.resolve_plugin_config_snapshot(
-        config, session.get_tenant_id(user_context), request, user_context
+        config, tenant_id, request, user_context
     )
     rownd_config.assert_app_variant_is_configured(
         config, utils.get_requested_app_variant_id_from_request(request)
     )
-    with rownd_config.bind_request_config(config):
+    with rownd_config.bind_request_config(config, tenant_id):
         user = await repository.get_rownd_compat_user(
             session.get_user_id(user_context),
             config,
-            session.get_tenant_id(user_context),
+            tenant_id,
             user_context=user_context,
         )
     return utils.json_response(
@@ -976,10 +1000,11 @@ async def handle_update_user_field(
     )
     if error:
         return utils.json_response(response, error, 409)
+    tenant_id = session.get_tenant_id(user_context)
     config = await rownd_config.resolve_plugin_config_snapshot(
-        config, session.get_tenant_id(user_context), request, user_context
+        config, tenant_id, request, user_context
     )
-    with rownd_config.bind_request_config(config):
+    with rownd_config.bind_request_config(config, tenant_id):
         return await _handle_update_user_field(
             config, request, response, session, user_context, body
         )
