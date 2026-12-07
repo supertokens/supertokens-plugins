@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from supertokens_python.interfaces import GetUserIdMappingOkResult
+from supertokens_python.interfaces import CreateUserIdMappingOkResult, GetUserIdMappingOkResult
 
 from supertokens_rownd import mapped_session
 from supertokens_rownd.errors import MigrationError
@@ -227,6 +227,27 @@ async def test_mapping_rejects_inconsistent_reverse_before_session(monkeypatch):
     create.assert_not_awaited()
 
 
+async def test_mapped_session_does_not_issue_when_required_publication_fails(monkeypatch):
+    from supertokens_rownd import supertokens_repository as repo
+
+    publish = AsyncMock(side_effect=RuntimeError("Could not publish owner"))
+    claims = AsyncMock()
+    create = AsyncMock()
+    monkeypatch.setattr(mapped_session, "_owner", AsyncMock(return_value=("native", "rownd", "recipe", True)))
+    monkeypatch.setattr(repo, "build_rownd_session_claims", claims)
+    monkeypatch.setattr(mapped_session.session_asyncio, "create_new_session", create)
+    with pytest.raises(MigrationError) as error:
+        await mapped_session.create_mapped_session(
+            RowndPluginConfig(metadata_mode="canonical"), "rownd", "public", None,
+            object(), object(), {},  # type: ignore[arg-type]
+            before_session_create=publish,
+        )
+    assert isinstance(error.value.__cause__, RuntimeError)
+    publish.assert_awaited_once_with()
+    claims.assert_not_awaited()
+    create.assert_not_awaited()
+
+
 @pytest.mark.parametrize("target_complete,source_complete", [
     (None, None), (False, False), (True, False), (False, True), (True, True),
 ])
@@ -307,6 +328,57 @@ async def test_mapped_session_checks_tenant_and_revokes_on_owner_change(
             session.revoke_session.assert_not_awaited()
     else:
         create_mock.assert_not_awaited()
+
+
+@pytest.mark.parametrize("route", ["/auth/plugin/rownd/migrate", "/auth/plugin/migrate-session"])
+@pytest.mark.parametrize("core_lookup", ["absent", "mapped", "failure"])
+async def test_profile_404_is_terminal_only_if_core_confirms_absence(
+    core_url, rownd_client, monkeypatch, route, core_lookup
+):
+    from uuid import uuid4
+
+    from conftest import make_client, session_headers
+    from supertokens_python.asyncio import create_user_id_mapping
+    from supertokens_python.recipe.passwordless import asyncio as passwordless
+    from supertokens_python.recipe.session import asyncio as sessions
+    from supertokens_rownd import supertokens_repository as repo
+    from supertokens_rownd.rownd_repository import RowndProfileNotFoundError
+
+    rownd_client.user_id = "missing-" + uuid4().hex
+    rownd_client.fetch_error = RowndProfileNotFoundError()
+    client = make_client(core_url, rownd_client)
+    user = await passwordless.signinup("public", uuid4().hex + "@example.com", None)
+    if core_lookup == "mapped":
+        mapping = await create_user_id_mapping(user.user.id, rownd_client.user_id)
+        assert isinstance(mapping, CreateUserIdMappingOkResult)
+    session = await sessions.create_new_session_without_request_response(
+        "public", user.recipe_user_id, {}, {}, True
+    )
+    create_session = AsyncMock(wraps=repo.session_asyncio.create_new_session)
+    monkeypatch.setattr(repo.session_asyncio, "create_new_session", create_session)
+    if core_lookup == "failure":
+        monkeypatch.setattr(repo, "get_user", AsyncMock(side_effect=RuntimeError("Core unavailable")))
+
+    response = client.post(route, headers={**session_headers(), "Authorization": "Bearer legacy"})
+
+    if core_lookup == "absent":
+        assert response.status_code == 410
+        assert response.json() == {
+            "status": "ERROR",
+            "code": "LEGACY_USER_NOT_FOUND",
+            "message": "Your previous session could not be restored. Please sign in again.",
+        }
+    elif core_lookup == "mapped":
+        assert response.status_code == 401
+        assert response.json()["reason"] == "ROWND_USER_NOT_FOUND"
+    else:
+        assert response.status_code == 503
+        assert response.json()["reason"] == "CORE_UNAVAILABLE"
+    assert all(header not in response.headers for header in (
+        "set-cookie", "st-access-token", "st-refresh-token", "front-token",
+    ))
+    create_session.assert_not_awaited()
+    assert await sessions.get_session_information(session.get_handle()) is not None
 
 
 @pytest.mark.parametrize("route", ["/auth/plugin/rownd/migrate", "/auth/plugin/migrate-session"])

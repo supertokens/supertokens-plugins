@@ -8,20 +8,29 @@ from typing import Any, Iterator, List, Optional, cast
 
 from .constants import BUILTIN_SIGN_IN_METHOD_KEYS, DEFAULT_ROWND_SCHEMA
 from .errors import RowndPluginError
-from .types import JsonDict, RowndPluginConfig
+from .types import JsonDict, RowndConnectedSignInMethodsConfig, RowndPluginConfig
 
 
 _active_config: Optional[RowndPluginConfig] = None
-_request_config: ContextVar[Optional[RowndPluginConfig]] = ContextVar("rownd_request_config", default=None)
+_request_config: ContextVar[Optional[tuple[RowndPluginConfig, Optional[str]]]] = ContextVar(
+    "rownd_request_config", default=None,
+)
 
 
 def get_request_config(fallback: RowndPluginConfig) -> RowndPluginConfig:
-    return _request_config.get() or fallback
+    snapshot = _request_config.get()
+    return snapshot[0] if snapshot else fallback
+
+
+def get_metadata_mode(config: Optional[RowndPluginConfig] = None) -> str:
+    snapshot = _request_config.get()
+    config = config or (snapshot[0] if snapshot else _active_config)
+    return config.metadata_mode if config is not None else "compatibility"
 
 
 @contextmanager
-def bind_request_config(config: RowndPluginConfig) -> Iterator[None]:
-    token = _request_config.set(config)
+def bind_request_config(config: RowndPluginConfig, tenant_id: Optional[str] = None) -> Iterator[None]:
+    token = _request_config.set((config, tenant_id.strip() if tenant_id is not None else None))
     try:
         yield
     finally:
@@ -31,6 +40,13 @@ def bind_request_config(config: RowndPluginConfig) -> Iterator[None]:
 async def resolve_plugin_config_snapshot(
     config: RowndPluginConfig, tenant_id: str, request: Any, user_context: dict[str, Any]
 ) -> RowndPluginConfig:
+    tenant_id = tenant_id.strip()
+    requested_tenant = request.get_query_param("tenantId") if request is not None else None
+    if isinstance(requested_tenant, str) and requested_tenant.strip() not in ("", tenant_id):
+        raise RowndPluginError("Authoritative and requested tenant IDs do not match")
+    snapshot = _request_config.get()
+    if snapshot and snapshot[1] == tenant_id:
+        return snapshot[0]
     if config.resolve_config is None:
         return config
     dynamic = await config.resolve_config(
@@ -38,11 +54,16 @@ async def resolve_plugin_config_snapshot(
     )
     allowed = {
         "app_config", "sub_brands", "schema", "client_domains",
-        "cross_device_confirmation_bypass", "email_change",
+        "cross_device_confirmation_bypass", "email_change", "connected_sign_in_methods",
     }
     if not isinstance(dynamic, dict) or set(dynamic) - allowed:
         raise RowndPluginError("Invalid Rownd dynamic configuration")
-    overrides: dict[str, Any] = {key: value for key, value in dynamic.items() if value is not None}
+    overrides: dict[str, Any] = {}
+    if "connected_sign_in_methods" in dynamic:
+        overrides["connected_sign_in_methods"] = normalise_connected_sign_in_methods(dynamic["connected_sign_in_methods"])
+    overrides.update(
+        (key, value) for key, value in dynamic.items() if key != "connected_sign_in_methods" and value is not None
+    )
     if "email_change" in overrides:
         email_change = overrides["email_change"]
         if not isinstance(email_change, dict) or set(email_change) - {"max_session_age_seconds"}:
@@ -54,6 +75,15 @@ async def resolve_plugin_config_snapshot(
 
     _validate_config(resolved)
     return resolved
+
+
+def normalise_connected_sign_in_methods(value: object) -> RowndConnectedSignInMethodsConfig:
+    if not isinstance(value, dict):
+        raise ValueError("connected_sign_in_methods must be an object")
+    enabled = value.get("enabled")
+    if not isinstance(enabled, bool):
+        raise ValueError("connected_sign_in_methods.enabled must be a boolean")
+    return {"enabled": enabled}
 
 
 def set_active_rownd_config(config: RowndPluginConfig) -> None:
@@ -152,6 +182,7 @@ def build_app_config(
             "display_name": "Phone number",
             "type": "string",
             "user_visible": True,
+            "read_only": True,
         }
     if google_sign_in.get("enabled") and "google_id" not in schema:
         schema["google_id"] = {"display_name": "Google ID", "type": "string", "user_visible": False}

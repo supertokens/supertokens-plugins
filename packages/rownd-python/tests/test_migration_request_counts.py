@@ -90,7 +90,9 @@ def read_phases(core_url, monkeypatch):
     return phases, requests
 
 
-@pytest.mark.parametrize("kind,first_budget,stable_budget", [("email", 138, 28), ("provider", 148, 27)])
+# Initial bulk import checks policy on both sides of the Core write. The
+# completed-session path already has literal owner rows and keeps its budget.
+@pytest.mark.parametrize("kind,first_budget,stable_budget", [("email", 143, 28), ("provider", 153, 27)])
 def test_migration_request_budget(core_url, core_requests, read_phases, monkeypatch, kind, first_budget, stable_budget):
     rownd = MockRowndClient()
     rownd.user_id = "request-count-" + uuid4().hex
@@ -146,7 +148,8 @@ def test_migration_request_budget(core_url, core_requests, read_phases, monkeypa
         response = client.post("/auth/plugin/rownd/migrate", headers=auth_headers("synthetic"))
         assert response.status_code == 200, response.text
         report("provider-replacement", core_requests, len(fetches))
-        assert len(core_requests) <= 237
+        # Replacement also runs the SDK link guard and confirms its owner policy after linking.
+        assert len(core_requests) <= 254
         assert len(fetches) == 12
 
 

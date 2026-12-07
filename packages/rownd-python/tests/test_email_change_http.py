@@ -8,7 +8,8 @@ from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 import pytest
-from supertokens_python.asyncio import get_user, get_user_id_mapping, list_users_by_account_info
+from supertokens_python.asyncio import create_user_id_mapping, get_user, get_user_id_mapping, list_users_by_account_info
+from supertokens_python.interfaces import CreateUserIdMappingOkResult
 from supertokens_python.recipe.passwordless import asyncio as passwordless
 from supertokens_python.recipe.accountlinking import asyncio as linking
 from supertokens_python.recipe.multitenancy import asyncio as tenants
@@ -19,10 +20,11 @@ from supertokens_python.recipe.thirdparty import asyncio as thirdparty
 from supertokens_python.recipe.thirdparty.interfaces import ManuallyCreateOrUpdateUserOkResult
 from supertokens_python.recipe.thirdparty.types import UserInfo, UserInfoEmail
 from supertokens_python.recipe.usermetadata import asyncio as metadata
-from supertokens_python.types.base import AccountInfoInput
+from supertokens_python.types.base import AccountInfoInput, RecipeUserId
 from supertokens_python.utils import resolve
 
 from conftest import PersistentCore, auth_headers, make_client, reset_st, session_headers
+from supertokens_rownd import config as rownd_config
 from supertokens_rownd import plugin_implementation as impl
 from supertokens_rownd import rownd_compatibility as compatibility
 from supertokens_rownd import supertokens_repository as repository
@@ -861,6 +863,228 @@ async def _start_email_change(
     )
 
 
+@pytest.mark.parametrize(("mode", "interruption"), [
+    ("canonical", None), ("dual-write", None), ("canonical", "session"),
+    ("dual-write", "session"), ("canonical", "publication"), ("dual-write", "json-types"),
+    ("dual-write", "reconcile-json-types"),
+])
+async def test_mapped_email_change_publishes_to_sdk_record(core_url, rownd_client, mode, interruption, monkeypatch):
+    from test_disconnect_policy_integration import _email_sign_in
+
+    monkeypatch.setattr(rownd_config, "_active_config", None)
+    verification_links: list[str] = []
+    with pytest.warns(UserWarning, match="migration is disabled"):
+        client = make_client(
+            core_url, rownd_client, enable_email_verification=True,
+            email_verification_links=verification_links, raise_server_exceptions=True,
+            plugin_config={
+                "metadata_mode": mode, "disable_rownd_user_migration": True,
+                "email_change": {"retirement_mode": "observe" if interruption in {"session", "json-types"} else "enforce"},
+                "connected_sign_in_methods": {"enabled": mode == "canonical"},
+            },
+        )
+    suffix = uuid4().hex
+    sdk = f"rownd-{suffix}"
+    old_email, new_email = f"old-{suffix}@example.com", f"new-{suffix}@example.com"
+    owner = await passwordless.signinup("public", old_email, None)
+    native = owner.user.id
+    assert isinstance(await create_user_id_mapping(native, sdk, force=False), CreateUserIdMappingOkResult)
+    original = {
+        "data": {"user_id": sdk, "email": old_email},
+        "verified_data": {"email": old_email},
+        "attributes": {"rownd:app_variants": ["legacy"]},
+    }
+    await metadata.update_user_metadata(native, {
+        "original_rownd_user": original, "rownd_email_metadata_version": 1,
+        "rownd_email_recipe_user_id": sdk, "rownd_email_recipe_user_ids": {"public": sdk},
+        **({"typed_field": 1} if interruption in {"json-types", "reconcile-json-types"} else {}),
+    })
+    await metadata.update_user_metadata(sdk, {
+        "original_rownd_user": original,
+        **({"rownd_app_variants": {"public": ["overlay"]}} if mode == "canonical" else {}),
+    })
+    session = await sessions.create_new_session_without_request_response(
+        "public", RecipeUserId(sdk), {}, {}, True,
+    )
+    headers = auth_headers(session.get_access_token())
+    response = client.put(
+        "/auth/plugin/rownd/user", headers=headers, json={"data": {"email": new_email}},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["email"] == old_email
+    before_publication = (await metadata.get_user_metadata(sdk)).metadata
+    if interruption == "session":
+        monkeypatch.setattr(sessions, "create_new_session", AsyncMock(side_effect=RuntimeError("test session failure")))
+    query = parse_qs(urlparse(verification_links[-1]).query)
+    with monkeypatch.context() as fault:
+        if interruption == "publication":
+            publish = AsyncMock(side_effect=RuntimeError("test publication failure"))
+            fault.setattr(repository, "publish_verified_email_presentation_metadata", publish)
+        if interruption == "json-types":
+            build = repository.build_verified_email_metadata
+            fault.setattr(repository, "build_verified_email_metadata", lambda *args, **kwargs: {
+                **build(*args, **kwargs), "typed_field": True,
+            })
+        if interruption == "reconcile-json-types":
+            build = repository.build_verified_email_metadata
+            reconcile = repository.reconcile_committing_email_verification
+
+            async def reconcile_with_typed_field(*args):
+                with monkeypatch.context() as during_reconciliation:
+                    during_reconciliation.setattr(repository, "build_verified_email_metadata", lambda *args, **kwargs: {
+                        **build(*args, **kwargs), "typed_field": True,
+                    })
+                    await reconcile(*args)
+
+            fault.setattr(repository, "reconcile_committing_email_verification", reconcile_with_typed_field)
+        verified = client.post(
+            "/auth/user/email/verify",
+            params={"rowndPendingVerificationId": query["rowndPendingVerificationId"][0]},
+            headers={**headers, "rid": "emailverification"},
+            json={"method": "token", "token": query["token"][0]},
+        )
+    if interruption == "publication":
+        assert verified.json()["status"] == "GENERAL_ERROR", verified.text
+        assert not verified.headers.get("st-access-token")
+        pending = (await metadata.get_user_metadata(native)).metadata["rownd_pending_verification"]
+        assert pending[0]["status"] == "COMMITTING"
+        assert (await metadata.get_user_metadata(sdk)).metadata == before_publication
+        current = await get_user(sdk)
+        assert current is not None
+        old_recipe_id = next(
+            method.recipe_user_id.get_as_string() for method in current.login_methods
+            if method.email == old_email
+        )
+        await metadata.update_user_metadata(native, {
+            "rownd_email_recipe_user_id": old_recipe_id,
+            "rownd_email_recipe_user_ids": {"public": old_recipe_id},
+        })
+        disassociate = tenants.disassociate_user_from_tenant
+
+        async def after_publication(tenant_id, recipe_user_id, user_context):
+            stored = (await metadata.get_user_metadata(sdk)).metadata
+            assert stored["original_rownd_user"]["verified_data"]["email"] == new_email
+            assert recipe_user_id.get_as_string() == old_recipe_id
+            return await disassociate(tenant_id, recipe_user_id, user_context)
+
+        retire = AsyncMock(side_effect=after_publication)
+        monkeypatch.setattr(tenants, "disassociate_user_from_tenant", retire)
+        await repository.reconcile_committing_email_verification(sdk, pending[0], {})
+        retire.assert_awaited_once()
+        recovered = (await metadata.get_user_metadata(native)).metadata
+        assert recovered["rownd_pending_verification"] == []
+        assert recovered["rownd_email_recipe_user_ids"] == {"public": pending[0]["targetCanonicalRecipeUserId"]}
+        current = await get_user(sdk)
+        assert current is not None and old_email not in current.emails
+        relogin = await _email_sign_in(client, new_email)
+        assert relogin.json()["status"] == "OK", relogin.text
+        return
+    if interruption == "session":
+        assert verified.json()["status"] == "GENERAL_ERROR", verified.text
+        assert (await metadata.get_user_metadata(sdk)).metadata == before_publication
+        assert (await metadata.get_user_metadata(native)).metadata["original_rownd_user"] == original
+        return
+    assert verified.json() == {"status": "OK"}, verified.text
+    if interruption in {"json-types", "reconcile-json-types"}:
+        assert (await metadata.get_user_metadata(native)).metadata["typed_field"] is True
+    profile = client.get(
+        "/auth/plugin/rownd/user", headers=auth_headers(verified.headers["st-access-token"]),
+    )
+    assert profile.json()["data"]["email"] == new_email
+    assert profile.json()["verified_data"]["email"] == new_email
+    stored = (await metadata.get_user_metadata(sdk)).metadata
+    assert stored["original_rownd_user"] == {
+        **original, "data": {"user_id": sdk, "email": new_email},
+        "verified_data": {"email": new_email},
+    }
+    assert stored["rownd_email_metadata_version"] == 1
+    assert stored["rownd_email_recipe_user_ids"] == {"public": stored["rownd_email_recipe_user_id"]}
+    assert "rownd_pending_verification" not in stored
+    if mode == "canonical":
+        assert stored["rownd_app_variants"] == {"public": ["overlay"]}
+        assert (await metadata.get_user_metadata(native)).metadata["original_rownd_user"] == original
+        newest_email = f"newest-{suffix}@example.com"
+        headers = auth_headers(verified.headers["st-access-token"])
+        change = client.put("/auth/plugin/rownd/user", headers=headers, json={"data": {"email": newest_email}})
+        assert change.status_code == 200, change.text
+        query = parse_qs(urlparse(verification_links[-1]).query)
+        verified = client.post(
+            "/auth/user/email/verify", params={"rowndPendingVerificationId": query["rowndPendingVerificationId"][0]},
+            headers={**headers, "rid": "emailverification"}, json={"method": "token", "token": query["token"][0]},
+        )
+        assert verified.json() == {"status": "OK"}, verified.text
+        relogin = await _email_sign_in(client, newest_email)
+        assert relogin.json()["status"] == "OK", relogin.text
+        methods = client.get(
+            "/auth/plugin/rownd/user/sign-in-methods", headers=auth_headers(relogin.headers["st-access-token"]),
+        )
+        assert methods.status_code == 200, methods.text
+        assert any(
+            method["kind"] == "email" and method["identifier"] == newest_email
+            for method in methods.json()["methods"]
+        )
+        await metadata.update_user_metadata(native, {
+            "rownd_email_recipe_user_id": None, "rownd_email_recipe_user_ids": None,
+        })
+        other_tenant = f"other-{suffix}"
+        current_recipe = (await metadata.get_user_metadata(sdk)).metadata["rownd_email_recipe_user_id"]
+        await tenants.create_or_update_tenant(other_tenant, None)
+        assert (await tenants.associate_user_to_tenant(other_tenant, RecipeUserId(current_recipe))).status == "OK"
+        await metadata.update_user_metadata(native, {
+            "rownd_email_recipe_user_ids": {other_tenant: stored["rownd_email_recipe_user_id"]},
+        })
+        publish = repository.publish_verified_email_presentation_metadata
+
+        async def publish_after_other_tenant_commit(*args):
+            for record_id in (native, sdk):
+                await metadata.update_user_metadata(record_id, {
+                    "rownd_email_recipe_user_ids": {other_tenant: current_recipe},
+                })
+            return await publish(*args)
+
+        with monkeypatch.context() as race:
+            race.setattr(repository, "publish_verified_email_presentation_metadata", publish_after_other_tenant_commit)
+            same_email = client.put(
+                "/auth/plugin/rownd/user", headers=auth_headers(relogin.headers["st-access-token"]),
+                json={"data": {"email": newest_email}},
+            )
+        assert same_email.status_code == 200, same_email.text
+        sdk_state = (await metadata.get_user_metadata(sdk)).metadata
+        primary_state = (await metadata.get_user_metadata(native)).metadata
+        assert primary_state["rownd_email_recipe_user_ids"] == sdk_state["rownd_email_recipe_user_ids"]
+        assert primary_state["rownd_email_recipe_user_ids"] == {"public": current_recipe, other_tenant: current_recipe}
+
+
+@pytest.mark.parametrize("field_endpoint", [False, True])
+async def test_profile_email_change_returns_owned_email_error_code(core_url, rownd_client, field_endpoint):
+    links: list[str] = []
+    client = make_client(
+        core_url, rownd_client, enable_email_verification=True, email_verification_links=links
+    )
+    suffix = uuid4().hex
+    current_email, owned_email = f"a-{suffix}@example.com", f"b-{suffix}@example.com"
+    current = await passwordless.signinup("public", current_email, None)
+    await passwordless.signinup("public", owned_email, None)
+    session = await sessions.create_new_session_without_request_response(
+        "public", current.recipe_user_id, {}, {}, True
+    )
+
+    response = client.put(
+        "/auth/plugin/rownd/user" + ("/field?field=email" if field_endpoint else ""),
+        headers=auth_headers(session.get_access_token()),
+        json={"value": owned_email} if field_endpoint else {"data": {"email": owned_email}},
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "status": "ERROR",
+        "code": 409,
+        "error_code": "EMAIL_CHANGE_EMAIL_UNAVAILABLE",
+        "message": "email cannot be used for this account",
+    }
+    assert links == []
+
+
 @pytest.mark.parametrize("failure", ["link_rejected", "primary_user_error"])
 async def test_failed_completion_after_revoke_restores_original_session(
     core_url, rownd_client, monkeypatch, failure
@@ -884,7 +1108,10 @@ async def test_failed_completion_after_revoke_restores_original_session(
     response = scenario.verify()
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"status": "GENERAL_ERROR", "message": message}
+    expected = {"status": "GENERAL_ERROR", "message": message}
+    if failure == "link_rejected":
+        expected["error_code"] = "EMAIL_CHANGE_EMAIL_UNAVAILABLE"
+    assert response.json() == expected
     assert await sessions.get_session_information(scenario.session.get_handle()) is None
     restored_access = response.headers.get("st-access-token")
     assert restored_access
@@ -933,6 +1160,7 @@ async def test_failed_completion_does_not_restore_a_credential_enforce_mode_reje
     assert response.json() == {
         "status": "GENERAL_ERROR",
         "message": "email cannot be used for this account",
+        "error_code": "EMAIL_CHANGE_EMAIL_UNAVAILABLE",
     }
     assert response.headers.get("front-token") == "remove"
     assert not response.headers.get("st-access-token")
@@ -957,7 +1185,7 @@ async def test_failed_completion_during_cleanup_clears_client_session(
     assert response.status_code == 200, response.text
     assert response.json() == {
         "status": "GENERAL_ERROR",
-        "message": "email change cleanup incomplete; retry sign-in with the verified email",
+        "message": "email change cleanup incomplete; account reconciliation is required",
     }
     assert response.headers.get("front-token") == "remove"
     assert not response.headers.get("st-access-token")
@@ -1090,7 +1318,7 @@ async def test_pending_verification_changed_to_committing_is_preserved_without_u
     assert response.status_code == 200, response.text
     assert response.json() == {
         "status": "GENERAL_ERROR",
-        "message": "email change cleanup incomplete; retry sign-in with the verified email",
+        "message": "email change cleanup incomplete; account reconciliation is required",
     }
     assert response.headers.get("front-token") == "remove"
     assert not response.headers.get("st-access-token")

@@ -14,6 +14,7 @@ from supertokens_rownd import plugin, provider_session
 from supertokens_rownd import plugin_implementation, session_authentication
 from supertokens_rownd import supertokens_repository as repository
 from supertokens_rownd.admin_planning import AdministrativePolicyError
+from supertokens_rownd.authentication_operation import MIGRATION_REQUEST_ID
 from supertokens_rownd.errors import MigrationError, MigrationErrorReason
 from supertokens_rownd.migration import create_rownd_identity_snapshot
 from supertokens_rownd.migration_authority import _bind_authenticated_source
@@ -121,14 +122,15 @@ async def test_alias_issuance_rechecks_source_authority_and_canonical_binding(mo
         changed_owner["recipe_user_id"] = RecipeUserId("other-alias")
     resolver = AsyncMock(side_effect=[owner, changed_owner])
     monkeypatch.setattr(plugin_implementation, "resolve_consolidated_token_owner", resolver)
-    monkeypatch.setattr(repository, "record_rownd_app_variant_for_user", AsyncMock())
+    record_variant = AsyncMock()
+    monkeypatch.setattr(repository, "record_rownd_app_variant_for_user", record_variant)
     monkeypatch.setattr(repository, "build_rownd_session_claims", AsyncMock(return_value={}))
     scrub = Mock()
     monkeypatch.setattr(repository, "scrub_migration_session_response", scrub)
     session = SimpleNamespace(
         get_user_id=lambda context: "wrong" if changed == "session_owner" else "canonical",
         get_recipe_user_id=lambda context: RecipeUserId("alias"),
-        get_tenant_id=lambda context: "public",
+        get_tenant_id=lambda context: "tenant-a",
         revoke_session=AsyncMock(),
     )
 
@@ -140,11 +142,13 @@ async def test_alias_issuance_rechecks_source_authority_and_canonical_binding(mo
     monkeypatch.setattr(plugin_implementation.session_asyncio, "create_new_session", create)
     request, response = cast(Any, object()), cast(Any, object())
     context = {}
+    config = RowndPluginConfig()
     with pytest.raises(MigrationError):
         await plugin_implementation._create_consolidated_alias_session(
-            RowndPluginConfig(), original_source, owner, request, response, "public", None,
+            config, original_source, owner, request, response, "tenant-a", "blue",
             context, {}, reader, AsyncMock(),
         )
+    record_variant.assert_awaited_once_with(config, "canonical", "blue", context, tenant_id="tenant-a")
     session.revoke_session.assert_awaited_once_with(context)
     scrub.assert_called_once_with(response, request)
     assert session_authentication._proven_authentication.get() is False
@@ -225,7 +229,10 @@ async def test_alias_resolution_errors_keep_transport_classification_and_cleanup
     assert telemetry.events[0]["stage"] == expected[2]
     if phase == "after":
         create.assert_awaited_once()
-        session.revoke_session.assert_awaited_once_with(context)
+        session.revoke_session.assert_awaited_once()
+        rollback = session.revoke_session.await_args.args[0]
+        assert rollback["_default"] is context["_default"]
+        assert rollback[MIGRATION_REQUEST_ID] == response.body["operationId"]
         scrub.assert_called_once_with(response, request)
     else:
         create.assert_not_awaited()

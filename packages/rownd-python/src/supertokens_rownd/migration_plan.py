@@ -83,6 +83,7 @@ async def read_ordinary_snapshot(
 ) -> Optional[_OrdinarySnapshot]:
     """Read one bounded phase using only the SDK's ordinary GET cache."""
     from . import supertokens_repository as repo
+    from .disconnected_sign_in_identities import has_sign_in_method_policy
 
     assert_source_authority(source)
     if (not has_authenticated_source(source) or source.snapshot.app_variant_id is not None
@@ -102,7 +103,7 @@ async def read_ordinary_snapshot(
         return None
     if "rownd_migration_superseded" in source_record:
         raise MigrationError(MigrationErrorReason.IDENTITY_OWNED_BY_ANOTHER_USER, "state_inspect")
-    if not _ordinary_metadata(source_record, source):
+    if has_sign_in_method_policy(source_record) or not _ordinary_metadata(source_record, source):
         return None
     user = await repo.get_user(rownd_id, context)
     if user is None or len(user.login_methods) > 8:
@@ -121,7 +122,7 @@ async def read_ordinary_snapshot(
             return None
         records[identifier] = record
     # Stop before identity discovery for administrative or uncertain state.
-    if any(not _ordinary_metadata(record, source) for record in records.values()):
+    if any(has_sign_in_method_policy(record) or not _ordinary_metadata(record, source) for record in records.values()):
         return None
     for identifier in sorted(ids):
         for role in ("EXTERNAL", "SUPERTOKENS"):
@@ -240,6 +241,13 @@ class CompletedMigration:
     recipe_user_id: RecipeUserId
     ordinary: _OrdinarySnapshot
 
+    def has_published_presentation(self) -> bool:
+        sdk_id = self.ordinary.user().id
+        return any(
+            "original_rownd_user" in json.loads(record)
+            for identifier, record in self.ordinary.records if identifier == sdk_id
+        )
+
 
 async def read_completed_migration(
     config: RowndPluginConfig, source: FreshMigrationSource, context: UserContext,
@@ -296,6 +304,7 @@ async def _validate_session_binding(source: FreshMigrationSource, state: _Ordina
     from . import supertokens_repository as repo
     from .admin_orphan import ORPHAN_KEY
     from .admin_publication import PUBLICATION_KEY
+    from .disconnected_sign_in_identities import assert_no_policy_in_metadata
     from .provider_migration import _ledger_id
 
     assert_source_authority(source)
@@ -321,6 +330,7 @@ async def _validate_session_binding(source: FreshMigrationSource, state: _Ordina
         raw = await _read_literal_metadata(identifier, context)
         if raw is None:
             raise invalid()
+        assert_no_policy_in_metadata(state.target if identifier == state.source_id else identifier, raw)
         if "rownd_migration_superseded" in raw:
             raise MigrationError(MigrationErrorReason.IDENTITY_OWNED_BY_ANOTHER_USER, "session_create")
         orphan = raw.get(ORPHAN_KEY)
@@ -429,9 +439,11 @@ async def create_completed_session(
     context = repo.create_derived_user_context(context, {_EVIDENCE_KEY: evidence})
 
     async def validate() -> None:
+        from .errors import DisconnectedSignInMethodError
+
         try:
             await _validate_session_binding(source, plan.ordinary, context)
-        except MigrationError:
+        except (DisconnectedSignInMethodError, MigrationError):
             raise
         except Exception as error:
             reason = (MigrationErrorReason.CORE_UNAVAILABLE if repo._is_recognizable_core_outage(error)
@@ -465,11 +477,13 @@ async def create_completed_session(
             await _finish_cancelled_session_cleanup(revoke)
         raise
     except Exception as error:
+        from .errors import DisconnectedSignInMethodError
+
         if session is not None:
             with suppress(Exception):
                 await session.revoke_session(context)
         repo.scrub_migration_session_response(response, request)
-        if isinstance(error, MigrationError):
+        if isinstance(error, (DisconnectedSignInMethodError, MigrationError)):
             raise
         raise MigrationError(MigrationErrorReason.SESSION_CREATION_FAILED, "session_create", error) from error
     finally:

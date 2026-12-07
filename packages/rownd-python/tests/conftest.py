@@ -285,16 +285,19 @@ def make_client(
     passwordless_links: Optional[list[str]] = None,
     raise_server_exceptions: bool = False,
     api_domain: str = "http://testserver",
+    configure_account_linking: bool = False,
+    enable_user_roles: bool = False,
+    enable_totp: bool = False,
 ) -> TestClientWithNoCookieJar:
     app = FastAPI()
     app.add_middleware(get_middleware())
 
-    effective_plugin_config = dict(plugin_config or {})
+    effective_plugin_config = {
+        "rownd_app_key": "test-key", "rownd_app_secret": "test-secret", **(plugin_config or {}),
+    }
     if enable_email_verification and "app_config" not in effective_plugin_config:
         effective_plugin_config["app_config"] = {"signInMethods": [{"method": "email"}]}
     rownd_config = RowndPluginConfig(
-        rownd_app_key="test-key",
-        rownd_app_secret="test-secret",
         api_base_path="/auth",
         api_domain=api_domain,
         app_name="Test App",
@@ -302,8 +305,13 @@ def make_client(
         **effective_plugin_config,
     )
 
+    async def default_linking(*_):
+        from supertokens_python.recipe.accountlinking.types import ShouldNotAutomaticallyLink
+
+        return ShouldNotAutomaticallyLink()
+
     recipes = [
-        accountlinking.init(),
+        accountlinking.init(should_do_automatic_account_linking=default_linking if configure_account_linking else None),
         session.init(anti_csrf="NONE"),
         usermetadata.init(),
         passwordless.init(
@@ -352,6 +360,14 @@ def make_client(
         from supertokens_python.recipe import emailpassword
 
         recipes.append(emailpassword.init())
+    if enable_user_roles:
+        from supertokens_python.recipe import userroles
+
+        recipes.append(userroles.init())
+    if enable_totp:
+        from supertokens_python.recipe import multifactorauth, totp
+
+        recipes.extend([multifactorauth.init(), totp.init()])
 
     supertokens_init(
         app_info=InputAppInfo(

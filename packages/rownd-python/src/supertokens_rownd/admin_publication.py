@@ -9,6 +9,7 @@ from supertokens_python.types import RecipeUserId
 
 from .admin_core import AdministrativeCore, method_identity, same_json
 from .admin_planning import AdministrativePolicyError, POLICY_MARKERS
+from .disconnected_sign_in_identities import assert_no_policy_in_metadata
 from .rownd_compatibility import is_rownd_email_verified
 from .rownd_repository import valid_lookup_id
 from .supertokens_repository import login_method_matches_import
@@ -46,6 +47,7 @@ async def single_owner_snapshot(store: AdministrativeCore, target: str, source_i
     cells = []
     for literal in sorted(literals):
         raw = await store.raw(literal)
+        assert_no_policy_in_metadata(target if literal == source_id else literal, raw)
         markers.append({"id": literal, "values": {k: v for k, v in raw.items() if k in POLICY_MARKERS}})
         for email in sorted({r["email"] for r in recipes if r.get("email")}):
             cells.append({"id": literal, "email": email, "verified": await verification.is_email_verified(RecipeUserId(literal), email, store.context)})

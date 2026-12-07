@@ -837,6 +837,9 @@ async def test_raw_provider_overlap_requires_exact_positive_provenance(monkeypat
     monkeypatch.setattr(repository, "get_raw_user_metadata", AsyncMock(return_value=metadata))
     monkeypatch.setattr(repository, "inspect_linked_user_metadata", AsyncMock(return_value={
         "rownd_metadata_source_user_id": "rownd-1",
+        "primary_user_id": "rownd-1",
+        "linked_metadata": [],
+        "sdk_metadata": metadata,
     }))
     state = await repository.read_fresh_migration_snapshot(identity_source, {})
     assert state.mapping.raw_id_inspection.same_identity_graph is (provenance == "rownd-1")
@@ -4835,8 +4838,10 @@ async def test_session_preparation_source_change_restarts_before_session_creatio
     async def session_method(_source: Any, target: PinnedMigrationTarget, *_args: Any, **_kwargs: Any):
         return RecipeUserId("%s-recipe" % target.user_id)
 
-    async def record_variant(_config: Any, target_id: str, *_args: Any):
+    async def record_variant(_config: Any, target_id: str, variant: str, *_args: Any, tenant_id: str):
         nonlocal current_source
+        assert variant == "blue"
+        assert tenant_id == "tenant-a"
         prepared_targets.append(("metadata", target_id))
         if change_during == "app_variant_metadata" and target_id == target_a.user_id:
             current_source = source_b
@@ -4882,7 +4887,7 @@ async def test_session_preparation_source_change_restarts_before_session_creatio
         cast(Any, SimpleNamespace()),
         cast(Any, SimpleNamespace()),
         "tenant-a",
-        None,
+        "blue",
         {},
         migration_state,
         read_source,

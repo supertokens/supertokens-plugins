@@ -7,6 +7,13 @@ PLUGIN_VERSION = "1.0.3"
 PLUGIN_SDK_VERSION = ">=0.31.3"
 HANDLE_BASE_PATH = "/plugin/rownd"
 PUBLIC_TENANT_ID = "public"
+ROWND_PROFILE_AUTHORITY_PREFIX = "rownd_profile_authority:"
+ROWND_APP_VARIANTS_KEY = "rownd_app_variants"
+PRESENTATION_EMAIL_STATE_FIELDS = (
+    "rownd_email_metadata_version",
+    "rownd_email_recipe_user_id",
+    "rownd_email_recipe_user_ids",
+)
 
 GUEST_AUTH_METHOD_ID = "guest"
 INSTANT_AUTH_METHOD_ID = "instant"
@@ -25,12 +32,15 @@ ROWND_JWT_CLAIMS: Mapping[str, str] = MappingProxyType(
 
 JWT_REGISTERED_CLAIMS = frozenset({"iss", "sub", "aud", "exp", "nbf", "iat", "jti"})
 
+PASSWORDLESS_RECEIPT_BINDING = "rownd_passwordless_binding"
+
 RESERVED_SESSION_CLAIMS = frozenset(
     {
         *JWT_REGISTERED_CLAIMS,
         "app_user_id",
         "auth_level",
         "rownd_session_authentication",
+        PASSWORDLESS_RECEIPT_BINDING,
         "is_verified_user",
         "is_anonymous",
         "anonymous_id",
@@ -99,6 +109,7 @@ INTERNAL_METADATA_FIELDS = {
     "rownd_email_recipe_user_id",
     "rownd_email_recipe_user_ids",
     "rownd_migration_complete",
+    "rownd_migration_placeholder_provenance_override",
     "rownd_migration_target",
     "rownd_migration_canonical_target",
     "rownd_migration_superseded",

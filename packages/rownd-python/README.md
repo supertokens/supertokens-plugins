@@ -5,6 +5,43 @@ Rownd migration plugin for `supertokens_python`.
 Requires Python **3.9+** and SuperTokens Python SDK **0.31.3+**. CLI profile
 add/remove operations additionally require Unix `fcntl` file locking.
 
+## Connected sign-in methods (opt-in)
+
+Deploy enforcement to **every backend that shares a Core**, with management
+disabled, before enabling management anywhere. Then deploy a compatible Hub and
+set `connected_sign_in_methods={"enabled": True}` in the plugin config (or return
+it from `resolve_config` per tenant). Session, UserMetadata, Passwordless,
+AccountLinking, and Multitenancy must be initialized. When available,
+`GET /plugin/rownd/app-config` advertises
+`plugin_capabilities.connected_sign_in_methods.version: 1`.
+
+These routes are relative to `api_base_path`, require a database-checked session,
+and return `Cache-Control: no-store`; app config is also never cached.
+
+- `GET /plugin/rownd/user/sign-in-methods` lists the session tenant's methods with
+  opaque IDs, eligibility, and the retained email needed for reauthentication.
+  Email and phone rows are read-only. Eligible SSO rows require a verified
+  canonical Passwordless email that remains enabled in the tenant and app variant.
+- `POST /plugin/rownd/user/sign-in-methods/disconnect` takes `method_id`,
+  `expected_user_id`, and `expected_tenant_id`. Only real SSO methods scoped to
+  the current tenant can be disconnected. The initiating session must come
+  from signing in with the retained email within the last 10 minutes. The list
+  returns `reauthentication_valid_for_ms` and `reauthentication_valid_until` while
+  the proof is fresh. Success returns `{"status":"OK","signed_out":true}` and
+  revokes all account sessions across tenants without deleting the account.
+
+Errors return `status`, `code`, `error_code`, and `message`: 404 for unavailable
+management, 403 for reauthentication required, and 409 for conflicting state or
+incomplete cleanup. If removal is interrupted, sign in with the retained email
+and retry the `pending_disconnect` row. Disconnect is permanent for the
+identity on that account; neither sign-in nor linking can re-add it.
+
+Disabling management removes the capability and makes the routes return 404,
+but **disconnect policies and their enforcement persist**. Do not clear policy
+or identity-index records or roll back to a build that ignores them. Previously
+issued tokens can still pass stateless verification until expiry; use
+`check_database=True` for sensitive routes.
+
 ## Administrative reconciliation
 
 After initializing SuperTokens with this plugin, backend code can inspect or
@@ -403,7 +440,10 @@ administrative validation reports a blocked policy outcome. These checks do not 
 the separate `ROWND_USER_DISABLED` reason.
 
 A missing Rownd user returns `ROWND_USER_NOT_FOUND` (HTTP 401, `retryable: false`),
-not a successful no-op, on both migration routes.
+not a successful no-op, on both migration routes. If the authenticated user's initial
+Rownd profile request returns HTTP 404 and a fresh SuperTokens lookup confirms the user
+doesn't exist there either, the response is HTTP 410 with `status: "ERROR"`,
+`code: "LEGACY_USER_NOT_FOUND"`, and a `message` asking the user to sign in again.
 
 Recognized Core transport failures and SDK 0.31.3-wrapped HTTP 5xx errors become
 `CORE_UNAVAILABLE` (HTTP 503, `retryable: true`) when reconciliation cannot establish
@@ -646,6 +686,7 @@ The plugin exposes Rownd-compatible user/session behavior for migrated and new S
 - Passwordless and third-party sign-in refresh Rownd session claims after account linking while preserving the linked guest's `anonymous_id`.
 
 - Compatibility reads combine metadata from the primary and linked recipe users. Profile and metadata writes target the primary user without relocating linked Rownd metadata.
+- **Breaking:** `GET /plugin/rownd/user` returns `meta.last_sign_in`, `meta.last_active`, and `meta.last_sign_in_method` as `null` by default. Pass `?include_activity=true` to derive them from active sessions, with the existing account fallback when no session is available. `profile=lightweight-v1` is ignored. `PUT /plugin/rownd/user/meta` ignores these three derived fields.
 - Google and Apple third-party login methods are exposed as `google_id` and `apple_id` in Rownd-compatible user payloads.
 - OAuth2 Provider tokens and userinfo responses include Rownd claims plus standard `email`, `phone`, and `profile` claims when those scopes are requested.
 - OAuth2 `resource=app:*` requests are translated to SuperTokens `audience=app:*` for Rownd-compatible OAuth clients.
@@ -683,6 +724,77 @@ an old completed administrative checkpoint, even if it is malformed. In-flight m
 publication and orphan recovery still block unsafe native session issuance.
 `rownd_session_authentication` is internal state, not a configurable claim or a
 user-context flag for upgrading authentication.
+
+### Metadata modes
+
+Set `metadata_mode` at plugin startup. It cannot be overridden by `resolve_config`.
+
+| Mode | Presentation reads | Presentation writes |
+| --- | --- | --- |
+| `"compatibility"` (default) | Discover mappings and merge linked and alias metadata. | Use the legacy records. |
+| `"dual-write"` | Same as compatibility. | Also mirror changes to the SDK-visible `user.id` when different from the legacy write target. |
+| `"canonical"` | Read only the literal SDK-visible `user.id` record; missing data does not trigger a fallback. | Write presentation at `user.id`. |
+
+Automatic account linking works in all modes. In canonical mode, a successful
+SDK link copies missing presentation fields from the donor into the primary
+owner's record without overwriting primary authoritative edits or deletions. An
+unmarked deletion can be filled from the donor. In dual-write,
+a successful link with donor metadata triggers republish. Metadata writes
+outside the plugin are not mirrored.
+
+Migration can stay enabled in both modes. Credentialed `/plugin/rownd/migrate`
+and `/plugin/migrate-session` publish presentation on the SDK-visible `user.id`.
+In canonical mode, republish must succeed before session creation. An already
+published owner on a no-op migration is left alone. In dual-write, republish
+runs after owner processing, even if the request later failed. Non-dry-run
+`reconcile_user` also attempts republish when the owner changed or the run made
+partial progress. Credential-free session exchange does not write metadata
+or republish.
+
+Republish leaves migration and credential state untouched. It refuses owners
+with unsupported checkpoints, retirement or orphan state, pending verification,
+conflicting targets, ambiguous originals or email selection, reserved-key
+collisions, or JSON that cannot round-trip in Core. A refusal or write failure
+is logged without changing the migration outcome in dual-write, but fails the
+request in canonical. Retrying cannot clear a refusal caused by persisted state.
+Owners with unsupported `rownd_migration_admin_*` receipts, or with a canonical
+authority marker on the mapped SDK record whose value differs from the internal
+primary, fail migration and `reconcile_user` when republish is required. Resolve
+the conflicting state and publish those owners offline. The final drained
+verification is still required: runtime republish does not verify the full
+ownership graph.
+
+Canonical writes use `rownd_profile_authority:<field>` markers for independent
+profile edits and deletions. The `rownd_app_variants` object stores variant lists
+by tenant (`"public"` for the default tenant), separately from
+`original_rownd_user`. A scope entry, even an empty list, replaces the legacy
+list for that scope. Both opt-in modes reject client writes to these and other
+internal keys; dual-write also rejects null identity fields.
+
+To switch an existing deployment:
+
+1. Deploy in dual-write mode. Migration may stay enabled.
+2. Publish every owner's compatibility presentation to their **current
+   SDK-visible `user.id`**, including mapped users. The projection is
+   `get_canonical_presentation_metadata` in `supertokens_rownd.rownd_compatibility`.
+   Remove stale presentation keys absent from the projection. Do not copy
+   migration checkpoints, pending verification, or credential authority.
+3. Pause and drain writers, including migration. Compare both modes' profiles per tenant, configured
+   session claims, OAuth claims, and email selection. Republish mismatches.
+4. Restart in canonical mode. Migration and automatic linking may stay enabled.
+
+Dual-write mirrors profile fields, the legacy authority list, email selectors
+and the presentation fields of `original_rownd_user`. It does not write
+canonical-only markers or variant overlays. A failed mirror fails the request
+after the compatibility write has landed; repeating the write can repair it.
+Sign-in with an app variant also retries its variant mirror, even if the
+variant is already present. A repair-only failure does not block sign-in.
+Concurrent writes can drift: there is no compare-and-set. Do not skip the
+drained verification step. Writes outside the plugin are not mirrored.
+
+Before reverting from canonical to compatibility, resynchronize legacy records,
+folding per-field markers into `rownd_profile_authoritative_fields` and scoped
+variant overlays into the corresponding `original_rownd_user` attributes.
 
 ### Email Changes
 

@@ -1618,6 +1618,8 @@ def test_clear_supertokens_core_call_cache_handles_known_cache_keys():
 async def test_existing_thirdparty_owner_is_compared_in_internal_id_space(
     monkeypatch: pytest.MonkeyPatch,
 ):
+    from unittest.mock import AsyncMock
+
     recipe_user_id = RecipeUserId("thirdparty-recipe-user")
     user_context = {"_default": {"coreCallCache": {"mapping": "UNKNOWN_MAPPING_ERROR"}}}
 
@@ -1635,6 +1637,8 @@ async def test_existing_thirdparty_owner_is_compared_in_internal_id_space(
 
     monkeypatch.setattr(impl.thirdparty_asyncio, "manually_create_or_update_user", create_or_update)
     monkeypatch.setattr(impl, "get_user_id_mapping", get_mapping)
+    index_check = AsyncMock()
+    monkeypatch.setattr(impl, "assert_sign_in_identity_not_indexed", index_check)
 
     result = await impl.create_missing_login_method(
         {
@@ -1649,6 +1653,8 @@ async def test_existing_thirdparty_owner_is_compared_in_internal_id_space(
     )
 
     assert result == (recipe_user_id, False)
+    assert index_check.await_args is not None
+    assert index_check.await_args.args[:3] == ("public", "google", "google-user-id")
 
 
 async def test_ensure_primary_user_rejects_concurrent_link_to_foreign_primary(
@@ -2088,14 +2094,14 @@ async def test_rownd_compat_user_uses_latest_session_for_last_sign_in_method(
             ],
         )
 
-    async def get_latest_session_info(user_id: str, tenant_id: str, user_context=None):
+    async def get_latest_session_info(user_id: str, tenant_id: str, user_context=None, *, operation=None):
         assert tenant_id == "public"
         return SimpleNamespace(
             recipe_user_id=SimpleNamespace(get_as_string=lambda: "passwordless-recipe-user"),
             time_created=6000,
         )
 
-    async def inspect(user_id: str, user_context=None, user_override=None):
+    async def inspect(user_id: str, user_context=None, user_override=None, *, operation=None):
         return {
             "user": user_override or await get_user(user_id, user_context),
             "combined_metadata": await get_user_metadata(user_id),
@@ -2104,7 +2110,7 @@ async def test_rownd_compat_user_uses_latest_session_for_last_sign_in_method(
     monkeypatch.setattr(impl, "inspect_linked_user_metadata", inspect)
     monkeypatch.setattr(impl, "get_latest_session_info", get_latest_session_info)
 
-    user = await get_rownd_compat_user("st-user")
+    user = await get_rownd_compat_user("st-user", include_activity=True)
     meta = as_json_dict(user.get("meta"))
 
     assert meta["first_sign_in_method"] == "email"
@@ -2164,18 +2170,13 @@ async def test_rownd_compat_user_includes_provider_id_for_imported_linked_user(
             ],
         )
 
-    async def get_latest_session_info(user_id: str, tenant_id: str, user_context=None):
-        assert tenant_id == "public"
-        return None
-
-    async def inspect(user_id: str, user_context=None, user_override=None):
+    async def inspect(user_id: str, user_context=None, user_override=None, *, operation=None):
         return {
             "user": user_override or await get_user(user_id, user_context),
             "combined_metadata": await get_user_metadata(user_id),
         }
 
     monkeypatch.setattr(impl, "inspect_linked_user_metadata", inspect)
-    monkeypatch.setattr(impl, "get_latest_session_info", get_latest_session_info)
 
     user = await get_rownd_compat_user("st-user")
     data = as_json_dict(user.get("data"))
@@ -2231,17 +2232,13 @@ async def test_rownd_compat_user_prefers_canonical_email_method(
             ],
         )
 
-    async def get_latest_session_info(user_id: str, tenant_id: str, user_context=None):
-        return None
-
-    async def inspect(user_id: str, user_context=None, user_override=None):
+    async def inspect(user_id: str, user_context=None, user_override=None, *, operation=None):
         return {
             "user": user_override or await get_user(user_id, user_context),
             "combined_metadata": await get_user_metadata(user_id),
         }
 
     monkeypatch.setattr(impl, "inspect_linked_user_metadata", inspect)
-    monkeypatch.setattr(impl, "get_latest_session_info", get_latest_session_info)
 
     user = await get_rownd_compat_user("st-user")
 

@@ -174,6 +174,8 @@ async def test_blocked_migration_aliases_return_422_without_session(
     path: str,
     reason: MigrationErrorReason,
 ):
+    from supertokens_rownd import mapped_session
+
     telemetry_client = CapturingTelemetryClient()
     client = make_client(
         "http://localhost:3567", rownd_client,
@@ -182,6 +184,7 @@ async def test_blocked_migration_aliases_return_422_without_session(
     create_session = AsyncMock()
     monkeypatch.setattr(session_asyncio, "create_new_session", create_session)
     monkeypatch.setattr(migration_plan, "read_completed_migration", AsyncMock(return_value=None))
+    monkeypatch.setattr(mapped_session, "has_mapped_disconnect_policy", AsyncMock(return_value=False))
     monkeypatch.setattr(impl, "read_fresh_migration_snapshot", AsyncMock())
     monkeypatch.setattr(impl, "get_raw_user_metadata", AsyncMock(return_value={}))
     monkeypatch.setattr(
@@ -4613,6 +4616,7 @@ async def test_email_change_rejects_global_owner(
         "status": "ERROR",
         "code": 409,
         "message": "email cannot be used for this account",
+        "error_code": "EMAIL_CHANGE_EMAIL_UNAVAILABLE",
     }
     metadata = await usermetadata_asyncio.get_user_metadata(changing_user.user.id)
     assert "rownd_pending_verification" not in metadata.metadata
@@ -5747,6 +5751,7 @@ async def test_marked_email_change_fails_closed_when_target_becomes_owned_before
     assert verify_res.json() == {
         "status": "GENERAL_ERROR",
         "message": "email cannot be used for this account",
+        "error_code": "EMAIL_CHANGE_EMAIL_UNAVAILABLE",
     }
     unchanged_user = await get_user(sign_in.user.id)
     assert unchanged_user is not None
@@ -7355,7 +7360,7 @@ async def test_metadata_structure_preserved_after_user_and_meta_updates(
     assert primary_metadata.metadata == {
         "first_name": "John",
         "custom_field": "custom_value",
-        "rownd_profile_authoritative_fields": ["custom_field", "first_name"],
+        "rownd_profile_authoritative_fields": ["first_name", "custom_field"],
         "rownd_email_recipe_user_id": "py-metadata-structure-user",
         "rownd_email_recipe_user_ids": {"public": "py-metadata-structure-user"},
         "rownd_migration_complete": True,

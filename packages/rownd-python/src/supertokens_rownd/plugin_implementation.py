@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 import uuid
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from typing import Any, Awaitable, Callable, Optional, cast, get_args
 
 from supertokens_python import SupertokensConfig, is_recipe_initialized
@@ -22,8 +22,19 @@ from . import supertokens_repository as repository
 from . import utils
 from .admin_planning import AdministrativePolicyError
 from .admin_validation import resolve_consolidated_token_owner
+from .canonical_republish import CanonicalRepublishRefusal, republish_after_migration
+from .authentication_operation import MIGRATION_REQUEST_ID
 from .constants import GUEST_AUTH_METHOD_ID, INSTANT_AUTH_METHOD_ID
-from .errors import MigrationError, MigrationErrorReason, RowndEmailChangeError, RowndPluginError
+from .connected_sign_in_methods import (
+    assert_connected_sign_in_methods_enabled,
+    connected_sign_in_methods_are_available,
+    disconnect_connected_sign_in_method,
+    list_connected_sign_in_methods,
+)
+from .errors import (
+    DisconnectedSignInMethodError, MigrationError, MigrationErrorReason, RowndEmailChangeError,
+    RowndPluginError, RowndSignInMethodError,
+)
 from .logger import log_debug, log_warning
 from .migration import create_rownd_identity_snapshot
 from .migration_authority import (
@@ -35,12 +46,14 @@ from .migration_authority import (
 from .rownd_repository import (
     RowndAPIError,
     RowndAPIErrorReason,
+    RowndProfileNotFoundError,
     RowndTokenValidationError,
     RowndTokenValidationReason,
     valid_lookup_id,
     validate_profile_token_cutoff,
 )
 from .session_authentication import proven_session_authentication
+from .sign_in_method_policy_log import log_policy_event
 from .types import JsonDict, MigrationStage, RowndClientProtocol, RowndPluginConfig, RowndTelemetryClient, RowndTokenInfo
 
 
@@ -71,6 +84,8 @@ _ROWND_API_REASON_MAP = {
 
 
 def migration_error_response(error: MigrationError, operation_id: str) -> JsonDict:
+    if error.reason is MigrationErrorReason.LEGACY_USER_NOT_FOUND:
+        return {"status": "ERROR", "code": error.reason.value, "message": error.public_message}
     return {
         "status": "ERROR",
         "code": error.http_status,
@@ -113,8 +128,12 @@ async def handle_validate_passwordless_confirmation_bypass(
 
 
 async def handle_app_config(
-    config: RowndPluginConfig, request: BaseRequest, response: BaseResponse
+    config: RowndPluginConfig, request: BaseRequest, response: BaseResponse, user_context: UserContext,
 ) -> BaseResponse:
+    response.set_header("Cache-Control", "no-store")
+    config = await rownd_config.resolve_plugin_config_snapshot(
+        config, utils.resolve_tenant_id(request), request, user_context,
+    )
     app_variant_id = utils.get_requested_app_variant_id_from_request(request)
     app_config = rownd_config.build_app_config(config, app_variant_id)
     if app_config is None:
@@ -125,7 +144,59 @@ async def handle_app_config(
             {"status": "ERROR", "reason": "UNKNOWN_APP_VARIANT", "message": message},
             400,
         )
-    return utils.json_response(response, {"status": "OK", **app_config})
+    result = {"status": "OK", **app_config}
+    if connected_sign_in_methods_are_available(config):
+        result["plugin_capabilities"] = {"connected_sign_in_methods": {"version": 1}}
+    return utils.json_response(response, result)
+
+
+async def handle_connected_sign_in_methods(
+    config: RowndPluginConfig, request: BaseRequest, response: BaseResponse,
+    session: Optional[SessionContainer], user_context: UserContext, *, disconnect: bool = False,
+) -> BaseResponse:
+    response.set_header("Cache-Control", "no-store")
+    try:
+        if session is None:
+            raise RowndPluginError("Connected sign-in methods require a session")
+        tenant_id = session.get_tenant_id(user_context)
+        requested_tenant = request.get_query_param("tenantId")
+        if requested_tenant is not None and requested_tenant != tenant_id:
+            raise RowndSignInMethodError(
+                "SIGN_IN_METHOD_ACCOUNT_CHANGED", 409, "The requested tenant does not match your session.",
+            )
+        config = await rownd_config.resolve_plugin_config_snapshot(config, tenant_id, request, user_context)
+        assert_connected_sign_in_methods_enabled(config)
+        app_variant_id = utils.get_requested_app_variant_id_from_request(request)
+        rownd_config.assert_app_variant_is_configured(config, app_variant_id)
+        with rownd_config.bind_request_config(config, tenant_id):
+            if disconnect:
+                result = await disconnect_connected_sign_in_method(
+                    session, config, app_variant_id, user_context, await utils.get_json_body(request),
+                )
+            else:
+                result = await list_connected_sign_in_methods(session, config, app_variant_id, user_context)
+    except Exception as error:
+        status = 409
+        reauthentication = None
+        if isinstance(error, DisconnectedSignInMethodError):
+            code, message = error.code, str(error)
+        elif isinstance(error, RowndEmailChangeError):
+            code, message = "SIGN_IN_METHOD_EMAIL_CHANGE_PENDING", str(error)
+        elif isinstance(error, RowndSignInMethodError):
+            code, status, message = error.error_code, error.http_status, str(error)
+            reauthentication = error.reauthentication
+        else:
+            code = "SIGN_IN_METHOD_OPERATION_INCOMPLETE"
+            message = "The operation did not complete. Reload your sign-in methods and retry after signing in with email."
+        log_policy_event(
+            "rownd_sign_in_methods_request_failed", code, "disconnect" if disconnect else "list",
+            session.get_user_id(user_context) if session else None,
+        )
+        result = {"status": "ERROR", "code": status, "error_code": code, "message": message}
+        if reauthentication:
+            result["reauthentication"] = reauthentication
+        return utils.json_response(response, result, status)
+    return utils.json_response(response, result)
 
 
 async def handle_guest_login(
@@ -156,7 +227,7 @@ async def handle_guest_login(
             "anon" if third_party_id == INSTANT_AUTH_METHOD_ID else "guest",
             uuid.uuid4(),
         )
-        with rownd_config.bind_request_config(config):
+        with rownd_config.bind_request_config(config, tenant_id):
             result = await repository.create_guest_session(
                 config,
                 request,
@@ -187,7 +258,7 @@ async def _resolve_consolidated_owner(
         return await resolve_consolidated_token_owner(
             rownd_user_id, tenant_id, user_context, fetch_fresh_profile,
         )
-    except (MigrationError, AdministrativePolicyError):
+    except (DisconnectedSignInMethodError, MigrationError, AdministrativePolicyError):
         raise
     except Exception as error:
         reason = (MigrationErrorReason.CORE_UNAVAILABLE
@@ -208,6 +279,8 @@ async def _create_consolidated_alias_session(
     migration_state: JsonDict,
     read_fresh_source: Callable[[], Awaitable[Optional[repository.FreshMigrationSource]]],
     fetch_fresh_profile: Callable[[str], Awaitable[Optional[JsonDict]]],
+    *,
+    before_session_create: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> None:
     async def validated_profile(rownd_id: str) -> Optional[JsonDict]:
         if rownd_id != source.snapshot.rownd_user_id:
@@ -234,7 +307,11 @@ async def _create_consolidated_alias_session(
         raise MigrationError(MigrationErrorReason.SOURCE_IDENTITY_INVALID, "state_inspect")
     assert_source_authority(source)
     canonical_id = owner["canonical_rownd_id"]
-    await repository.record_rownd_app_variant_for_user(config, canonical_id, app_variant_id, user_context)
+    if before_session_create is not None:
+        await before_session_create()
+    await repository.record_rownd_app_variant_for_user(
+        config, canonical_id, app_variant_id, user_context, tenant_id=tenant_id,
+    )
     claims = await repository.build_rownd_session_claims(config, canonical_id, {}, app_variant_id, user_context)
     await validate_binding()
     session = None
@@ -255,7 +332,7 @@ async def _create_consolidated_alias_session(
             with suppress(Exception):
                 await session.revoke_session(user_context)
         repository.scrub_migration_session_response(response, request)
-        if isinstance(error, (MigrationError, AdministrativePolicyError)):
+        if isinstance(error, (DisconnectedSignInMethodError, MigrationError, AdministrativePolicyError)):
             raise
         raise MigrationError(MigrationErrorReason.SESSION_CREATION_FAILED, "session_create", error) from error
     migration_state.update(path="consolidated_alias", supertokens_user_id=canonical_id)
@@ -270,21 +347,62 @@ async def handle_migrate(
     response: BaseResponse,
     user_context: UserContext,
 ) -> BaseResponse:
+    with ExitStack() as configuration_scope:
+        return await _handle_migrate(
+            config, client, telemetry_client, supertokens_config, request, response, user_context,
+            configuration_scope,
+        )
+
+
+async def _handle_migrate(
+    config: RowndPluginConfig,
+    client: RowndClientProtocol,
+    telemetry_client: RowndTelemetryClient,
+    supertokens_config: SupertokensConfig,
+    request: BaseRequest,
+    response: BaseResponse,
+    user_context: UserContext,
+    configuration_scope: ExitStack,
+) -> BaseResponse:
     started_at = time.time()
     operation_id = str(uuid.uuid4())
     stage: MigrationStage = "request_parse"
     tenant_id: Optional[str] = None
     rownd_user_id = None
+    republish_owner: Optional[str] = None
+    republish_attempted = False
     migration_state: JsonDict = {}
     migration_error: Optional[MigrationError] = None
     terminal_outcome = "error"
     terminal_http_status = 500
     terminal_retryable = True
     terminal_reason: Optional[MigrationErrorReason] = MigrationErrorReason.INTERNAL_ERROR
+
+    async def publish_before_session(owner_id: str, already_published: bool = False) -> None:
+        nonlocal republish_attempted
+        republish_attempted = True
+        if already_published:
+            return
+        try:
+            await republish_after_migration(owner_id, user_context, config)
+        except CanonicalRepublishRefusal as error:
+            raise MigrationError(MigrationErrorReason.MIGRATION_STATE_INVALID, "canonical_republish", error) from error
+        except Exception as error:
+            reason = (
+                MigrationErrorReason.CORE_UNAVAILABLE if repository._is_recognizable_core_outage(error)
+                else MigrationErrorReason.INTERNAL_ERROR
+            )
+            raise MigrationError(reason, "canonical_republish", error) from error
+
     try:
-        token = utils.parse_migration_authorization_header(request)
         stage = "configuration"
         tenant_id = utils.resolve_tenant_id(request)
+        user_context = utils.create_derived_user_context(user_context, {MIGRATION_REQUEST_ID: operation_id})
+        config = await rownd_config.resolve_plugin_config_snapshot(config, tenant_id, request, user_context)
+        configuration_scope.enter_context(rownd_config.bind_request_config(config, tenant_id))
+        stage = "request_parse"
+        token = utils.parse_migration_authorization_header(request)
+        stage = "configuration"
         app_variant_id = utils.get_requested_app_variant_id_from_request(request)
         rownd_config.assert_app_variant_is_configured(config, app_variant_id)
         stage = "token_validate"
@@ -320,12 +438,28 @@ async def handle_migrate(
             return utils.json_response(response, {"status": "OK"})
         stage = "rownd_profile_fetch"
 
-        async def fetch_fresh_profile(profile_id: str) -> Optional[JsonDict]:
+        async def fetch_fresh_profile(profile_id: str, *, initial: bool = False) -> Optional[JsonDict]:
             try:
-                profile = await client.fetch_optional_user_info(profile_id)
+                # The built-in client's required lookup preserves the HTTP 404;
+                # optional reconciliation reads and custom clients may just return None.
+                profile = await (
+                    client.fetch_user_info(profile_id)
+                    if initial and config.rownd_client is None
+                    else client.fetch_optional_user_info(profile_id)
+                )
                 if profile is not None:
                     validate_profile_token_cutoff(profile, issued_at)
                 return profile
+            except RowndProfileNotFoundError as err:
+                if initial:
+                    utils.clear_supertokens_core_call_cache(user_context)
+                    try:
+                        existing_user = await repository.get_user(profile_id, user_context)
+                    except Exception as core_error:
+                        raise MigrationError(MigrationErrorReason.CORE_UNAVAILABLE, stage, core_error) from core_error
+                    if existing_user is None:
+                        raise MigrationError(MigrationErrorReason.LEGACY_USER_NOT_FOUND, stage, err) from err
+                return None
             except RowndTokenValidationError as err:
                 raise MigrationError(MigrationErrorReason.TOKEN_CLAIMS_INVALID, "rownd_profile_fetch", err) from err
             except RowndAPIError as err:
@@ -337,7 +471,7 @@ async def handle_migrate(
                     MigrationErrorReason.ROWND_UNAVAILABLE, "rownd_profile_fetch", err
                 ) from err
 
-        rownd_user = await fetch_fresh_profile(rownd_user_id)
+        rownd_user = await fetch_fresh_profile(rownd_user_id, initial=True)
         if rownd_user is None:
             raise MigrationError(
                 MigrationErrorReason.ROWND_USER_NOT_FOUND, "rownd_profile_fetch"
@@ -372,6 +506,8 @@ async def handle_migrate(
 
         plan = await read_completed_migration(config, source, user_context)
         owner = None
+        from .mapped_session import create_mapped_session, has_mapped_disconnect_policy
+
         if plan is None:
             # The entry reader already opened this fresh, read-only SDK phase.
             # Keep its literal reads through conservative fallback discovery.
@@ -379,14 +515,30 @@ async def handle_migrate(
             owner = await _resolve_consolidated_owner(
                 rownd_user_id, tenant_id, user_context, fetch_fresh_profile,
             )
+        owner_id: str = owner["canonical_rownd_id"] if owner is not None else rownd_user_id
+        republish_owner = owner_id
+        canonical = config.metadata_mode == "canonical"
+
+        async def publish_owner(already_published: bool = False) -> None:
+            await publish_before_session(owner_id, already_published)
+
+        session_hooks = {"before_session_create": publish_owner} if canonical else {}
         if plan is not None:
+            if canonical:
+                await publish_owner(plan.has_published_presentation())
             result = await create_completed_session(config, source, plan, request, response, user_context)
             migration_state.update(path="already_complete", target_source="mapping", supertokens_user_id=result)
         elif owner is not None:
             await _create_consolidated_alias_session(
                 config, source, owner, request, response, tenant_id, app_variant_id,
-                user_context, migration_state, read_fresh_source, fetch_fresh_profile,
+                user_context, migration_state, read_fresh_source, fetch_fresh_profile, **session_hooks,
             )
+        elif await has_mapped_disconnect_policy(rownd_user_id, user_context):
+            result = await create_mapped_session(
+                config, rownd_user_id, tenant_id, app_variant_id, request, response, user_context,
+                **session_hooks,
+            )
+            migration_state.update(path="already_complete", target_source="mapping", supertokens_user_id=result)
         else:
             await repository.migrate_rownd_user_and_create_session(
                 config,
@@ -400,6 +552,7 @@ async def handle_migrate(
                 user_context,
                 migration_state,
                 read_fresh_source,
+                **session_hooks,
             )
         stage = "session_create"
         result = utils.json_response(response, {"status": "OK"})
@@ -414,6 +567,11 @@ async def handle_migrate(
         terminal_retryable = True
         terminal_reason = None
         raise
+    except DisconnectedSignInMethodError as err:
+        terminal_http_status = 409
+        terminal_retryable = False
+        terminal_reason = MigrationErrorReason.DISCONNECT_RESTORATION_BLOCKED
+        return utils.json_response(response, {"status": "ERROR", "error_code": err.code, "message": str(err)}, 409)
     except Exception as err:
         migration_error = (
             err
@@ -440,6 +598,16 @@ async def handle_migrate(
             terminal_reason = None
             raise
     finally:
+        if republish_owner is not None and not republish_attempted and terminal_outcome != "cancelled":
+            if config.metadata_mode == "dual-write":
+                await republish_after_migration(republish_owner, user_context, config)
+            elif config.metadata_mode == "canonical" and terminal_outcome == "error":
+                try:
+                    await republish_after_migration(republish_owner, user_context, config)
+                except Exception as error:
+                    _logger.warning(
+                        "RowndMigrationPlugin: fallback canonical republish failed (%s)", type(error).__name__,
+                    )
         terminal_stage = migration_error.stage if migration_error is not None else stage
         # Reject custom string rendering as well as values outside the closed stage set.
         if type(terminal_stage) is not str or terminal_stage not in get_args(MigrationStage):
@@ -467,6 +635,13 @@ async def handle_migrate(
         )
 
 
+def _email_change_error_response(response: BaseResponse, error: RowndEmailChangeError) -> BaseResponse:
+    body = {"status": "ERROR", "code": error.http_status, "message": str(error)}
+    if error.error_code is not None:
+        body["error_code"] = error.error_code
+    return utils.json_response(response, body, error.http_status)
+
+
 def require_session(session: Optional[SessionContainer]) -> SessionContainer:
     if session is None:
         raise RowndPluginError("Session not found")
@@ -487,21 +662,26 @@ async def handle_get_user(
     response: BaseResponse,
     user_context: UserContext,
     request: Optional[BaseRequest] = None,
+    *,
+    telemetry_client: Optional[RowndTelemetryClient] = None,
 ) -> BaseResponse:
     session = require_session(session)
+    tenant_id = session.get_tenant_id(user_context)
     config = await rownd_config.resolve_plugin_config_snapshot(
-        config, session.get_tenant_id(user_context), request, user_context
+        config, tenant_id, request, user_context
     )
     if request is not None:
         rownd_config.assert_app_variant_is_configured(
             config, utils.get_requested_app_variant_id_from_request(request)
         )
-    with rownd_config.bind_request_config(config):
+    with rownd_config.bind_request_config(config, tenant_id):
         user = await repository.get_rownd_compat_user(
             session.get_user_id(user_context),
             config,
-            session.get_tenant_id(user_context),
+            tenant_id,
             user_context=user_context,
+            include_activity=request is not None and request.get_query_param("include_activity") == "true",
+            telemetry_client=telemetry_client,
         )
     return utils.json_response(response, {"status": "OK", **user})
 
@@ -579,12 +759,6 @@ async def validate_expected_profile_owner(
         expected_tenant = context.get("rowndExpectedTenantId")
         if not isinstance(expected, str) or not expected.strip():
             mismatch = True
-        else:
-            owner = await repository.get_internal_primary_user_id(
-                session.get_user_id(user_context), user_context
-            )
-            expected_owner = await repository.get_internal_primary_user_id(expected, user_context)
-            mismatch = mismatch or owner is None or expected_owner != owner
         if "rowndExpectedTenantId" in context:
             mismatch = (
                 mismatch
@@ -592,6 +766,22 @@ async def validate_expected_profile_owner(
                 or not expected_tenant
                 or expected_tenant != tenant_id
             )
+        if not mismatch and isinstance(expected, str):
+            session_user_id = session.get_user_id(user_context)
+            # Keep the owner check fresh without flushing the rest of the request's reads.
+            owner_context = utils.create_uncached_user_context(user_context)
+            owner = await repository.get_user(session_user_id, owner_context)
+            expected_owner = (
+                owner if expected == session_user_id or owner is None
+                else await repository.get_user(expected, owner_context)
+            )
+            mismatch = owner is None or expected_owner is None
+            if owner is not None and expected_owner is not None and owner.id != expected_owner.id:
+                owner_mapping = await repository.get_primary_user_mapping(owner.id, owner_context)
+                expected_mapping = await repository.get_primary_user_mapping(expected_owner.id, owner_context)
+                mismatch = (owner_mapping.supertokens_user_id if owner_mapping else owner.id) != (
+                    expected_mapping.supertokens_user_id if expected_mapping else expected_owner.id
+                )
     if mismatch:
         return {
             "status": "ERROR",
@@ -616,10 +806,11 @@ async def handle_update_user(
     )
     if error:
         return utils.json_response(response, error, 409)
+    tenant_id = session.get_tenant_id(user_context)
     config = await rownd_config.resolve_plugin_config_snapshot(
-        config, session.get_tenant_id(user_context), request, user_context
+        config, tenant_id, request, user_context
     )
-    with rownd_config.bind_request_config(config):
+    with rownd_config.bind_request_config(config, tenant_id):
         return await _handle_update_user(config, request, response, session, user_context, body)
 
 
@@ -637,13 +828,17 @@ async def _handle_update_user(
     data = rownd_config.as_json_dict(body.get("data"))
     email = data.get("email")
     if "email" in data and (not isinstance(email, str) or not email.strip()):
+        if compatibility.is_dual_write_identity_deletion("email", email, config.metadata_mode):
+            return utils.json_response(
+                response, {"status": "ERROR", "code": 403, "message": "field is not writable: email"}, 403,
+            )
         return utils.json_response(
             response,
             {"status": "ERROR", "code": 400, "message": "email must be a non-empty string"},
             400,
         )
     data_without_email = {key: value for key, value in data.items() if key != "email"}
-    permission_error = compatibility.validate_writable_fields(config, list(data.keys()))
+    permission_error = compatibility.validate_writable_fields(config, data)
     if permission_error:
         code = permission_error.get("code")
         return utils.json_response(
@@ -685,25 +880,23 @@ async def _handle_update_user(
                 },
             )
         except RowndEmailChangeError as error:
-            return utils.json_response(
-                response,
-                {"status": "ERROR", "code": error.http_status, "message": str(error)},
-                error.http_status,
-            )
+            return _email_change_error_response(response, error)
     if data_without_email:
-        await repository.update_user_data(
+        user = await repository.update_user_data(
             config,
             session.get_user_id(user_context),
             data_without_email,
             session.get_tenant_id(user_context),
             user_context,
+            preserve_response_selector=True,
         )
-    user = await repository.get_rownd_compat_user(
-        session.get_user_id(user_context),
-        config,
-        session.get_tenant_id(user_context),
-        user_context=user_context,
-    )
+    else:
+        user = await repository.get_rownd_compat_user(
+            session.get_user_id(user_context),
+            config,
+            session.get_tenant_id(user_context),
+            user_context=user_context,
+        )
     return utils.json_response(response, {"status": "OK", **user})
 
 
@@ -720,10 +913,17 @@ async def handle_get_user_meta(
 ) -> BaseResponse:
     session = require_session(session)
     user_id = session.get_user_id(user_context)
-    metadata = await repository.get_user_metadata(user_id, user_context)
+    inspection = await repository.inspect_user_presentation_metadata(user_id, user_context)
+    metadata = cast(JsonDict, inspection["combined_metadata"])
     return utils.json_response(
         response,
-        {"status": "OK", "id": user_id, "meta": compatibility.public_metadata(metadata)},
+        {
+            "status": "OK",
+            "id": user_id,
+            "meta": compatibility.public_metadata(
+                metadata, canonical=rownd_config.get_metadata_mode() == "canonical",
+            ),
+        },
     )
 
 
@@ -735,10 +935,11 @@ async def handle_update_user_meta(
 ) -> BaseResponse:
     session = require_session(session)
     meta = rownd_config.as_json_dict((await utils.get_json_body(request)).get("meta"))
-    internal_field = next(
-        (key for key in meta if compatibility.is_internal_metadata_field(key)), None
-    )
-    if internal_field:
+    mode = rownd_config.get_metadata_mode()
+    internal_field = next((
+        key for key, value in meta.items() if not compatibility.can_update_meta_field(key, value, mode)
+    ), None)
+    if internal_field is not None:
         return utils.json_response(
             response,
             {
@@ -765,17 +966,18 @@ async def handle_get_user_field(
     field_name = request.get_query_param("field")
     if not field_name:
         return utils.json_response(response, compatibility.missing_field_response(), 400)
+    tenant_id = session.get_tenant_id(user_context)
     config = await rownd_config.resolve_plugin_config_snapshot(
-        config, session.get_tenant_id(user_context), request, user_context
+        config, tenant_id, request, user_context
     )
     rownd_config.assert_app_variant_is_configured(
         config, utils.get_requested_app_variant_id_from_request(request)
     )
-    with rownd_config.bind_request_config(config):
+    with rownd_config.bind_request_config(config, tenant_id):
         user = await repository.get_rownd_compat_user(
             session.get_user_id(user_context),
             config,
-            session.get_tenant_id(user_context),
+            tenant_id,
             user_context=user_context,
         )
     return utils.json_response(
@@ -798,10 +1000,11 @@ async def handle_update_user_field(
     )
     if error:
         return utils.json_response(response, error, 409)
+    tenant_id = session.get_tenant_id(user_context)
     config = await rownd_config.resolve_plugin_config_snapshot(
-        config, session.get_tenant_id(user_context), request, user_context
+        config, tenant_id, request, user_context
     )
-    with rownd_config.bind_request_config(config):
+    with rownd_config.bind_request_config(config, tenant_id):
         return await _handle_update_user_field(
             config, request, response, session, user_context, body
         )
@@ -822,7 +1025,7 @@ async def _handle_update_user_field(
     app_variant_id = utils.get_requested_app_variant_id_from_request(request)
     rownd_config.assert_app_variant_is_configured(config, app_variant_id)
     value = body.get("value")
-    permission_error = compatibility.validate_writable_fields(config, [field_name])
+    permission_error = compatibility.validate_writable_fields(config, {field_name: value})
     if permission_error:
         code = permission_error.get("code")
         return utils.json_response(
@@ -855,11 +1058,7 @@ async def _handle_update_user_field(
                 {"status": "OK", **user, "email_verification_pending": changes_email},
             )
         except RowndEmailChangeError as error:
-            return utils.json_response(
-                response,
-                {"status": "ERROR", "code": error.http_status, "message": str(error)},
-                error.http_status,
-            )
+            return _email_change_error_response(response, error)
     user = await repository.update_user_data(
         config,
         session.get_user_id(user_context),

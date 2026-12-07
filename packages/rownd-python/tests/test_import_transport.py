@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -57,7 +58,9 @@ def cached_context():
 
 
 @pytest.mark.asyncio
-async def test_import_streams_success_with_bounded_request_and_cleans_cache(import_transport):
+async def test_import_streams_success_with_bounded_request_and_cleans_cache(import_transport, monkeypatch):
+    guard = AsyncMock()
+    monkeypatch.setattr(repository, "assert_no_disconnected_sign_in_methods", guard)
     install, clients, requests = import_transport
     stream = ImportStream([b'{"status":"OK",', b'"user":{"id":"user"}}'])
     install(httpx.Response(200, stream=stream))
@@ -66,6 +69,7 @@ async def test_import_streams_success_with_bounded_request_and_cleans_cache(impo
     assert await repository.import_user(
         {}, SupertokensConfig("http://core/", api_key="secret-key"), context,
     ) == {"id": "user"}
+    guard.assert_awaited_once_with("user", context)
 
     assert stream.closed and clients[0].is_closed
     assert context["_default"]["core_call_cache"] == {}

@@ -23,6 +23,7 @@ from .admin_metadata import inspect_occupied_metadata
 from .admin_source import source_evidence
 from .admin_lineage import record_successful_profile, require_single_owner_tenant_transition, completed_tenant_memberships
 from .admin_finalization import FINAL_KEY, finish
+from .canonical_republish import republish_after_migration
 from .admin_planning import (
     OWNER_PLAN_KEY,
     AdministrativePolicyError,
@@ -36,6 +37,7 @@ from .admin_planning import (
     validate_profile,
 )
 from .config import get_active_rownd_config
+from .identity import provider_subject
 from . import config as configuration
 from .rownd_repository import RowndClient, valid_lookup_id
 from .rownd_compatibility import is_rownd_email_verified
@@ -44,6 +46,7 @@ from .supertokens_repository import (
     import_user,
     login_method_matches_import,
 )
+from .types import RowndPluginConfig
 JsonDict = dict[str, Any]
 
 
@@ -52,9 +55,10 @@ class _SourceNotFound(Exception):
 
 
 class Reconciliation:
-    def __init__(self, client: Any, core_config: Any, context: JsonDict,
+    def __init__(self, config: RowndPluginConfig, core_config: Any, context: JsonDict,
                  tenant_id: str, result: JsonDict, on_progress: Optional[Callable[..., Any]]):
-        self.client = client
+        self.config = config
+        self.client = config.rownd_client or RowndClient(config)
         self.core_config = core_config
         self.context = context
         self.tenant_id = tenant_id
@@ -86,6 +90,9 @@ class Reconciliation:
                 raise AdministrativePolicyError("Rownd source changed before reconciliation completion")
 
     async def discover(self, users: list[Any], initial: list[JsonDict]) -> tuple[dict[str, Any], list[JsonDict]]:
+        from .disconnected_sign_in_identities import has_sign_in_method_policy
+        from .errors import DisconnectedSignInMethodError
+
         owners = await self.store.owners(users)
         candidates: dict[str, JsonDict] = {c["rownd_user_id"]: c for c in initial}
         checkpoint_candidates: dict[str, JsonDict] = {}
@@ -97,7 +104,13 @@ class Reconciliation:
                     literals.update((mapping["id"], mapping["alias"]))
             for literal in sorted(literals):
                 raw = await self.store.raw(literal)
+                if has_sign_in_method_policy(raw):
+                    raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
                 checkpoint = read_owner_plan(raw)
+                if checkpoint:
+                    for member in checkpoint["initial"]["graph"]:
+                        if member["owner"] != literal and has_sign_in_method_policy(await self.store.raw(member["owner"])):
+                            raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
                 if checkpoint and checkpoint["status"] == "COMPLETE":
                     await validate_admin_completed_plan(self, checkpoint)
                 if checkpoint and checkpoint["status"] != "COMPLETE":
@@ -120,6 +133,8 @@ class Reconciliation:
                 for source_id in source_ids:
                     await self.store.namespace(source_id)
                     source_metadata = await self.store.raw(source_id)
+                    if has_sign_in_method_policy(source_metadata):
+                        raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
                     retirement = source_metadata.get("rownd_migration_superseded")
                     source_mapping = await self.store.mapping(source_id)
                     if isinstance(retirement, dict) and source_mapping is None:
@@ -183,10 +198,13 @@ class Reconciliation:
         raise AmbiguousElection(candidates)
 
     async def prepare(self, source_id: Optional[str], selected_id: Optional[str], email: Optional[str]) -> tuple[JsonDict, Optional[JsonDict], Optional[str]]:
+        from .disconnected_sign_in_identities import assert_no_disconnected_sign_in_methods, assert_sign_in_identity_not_indexed
+
         users: list[Any] = []
         initial = []
         constrained = None
         if selected_id:
+            await assert_no_disconnected_sign_in_methods(selected_id, self.context)
             selected = await self.store.user(selected_id)
             if selected:
                 constrained = await self.store.immutable(selected.id)
@@ -196,6 +214,7 @@ class Reconciliation:
             if not users:
                 raise AdministrativePolicyError("No existing SuperTokens email owner found; use a Rownd user ID to import a user")
         if source_id:
+            await assert_no_disconnected_sign_in_methods(source_id, self.context)
             await self.store.namespace(source_id)
             raw = await self.store.raw(source_id)
             orphan_receipt = raw.get(ORPHAN_KEY)
@@ -260,6 +279,10 @@ class Reconciliation:
         more_users = list(owners.values())
         for candidate in candidates:
             more_users.extend(await self.identity_users(self.profiles[candidate["rownd_user_id"]]))
+            await assert_no_disconnected_sign_in_methods(candidate["rownd_user_id"], self.context)
+            for provider in ("google", "apple"):
+                if subject := provider_subject(self.profiles[candidate["rownd_user_id"]], provider):
+                    await assert_sign_in_identity_not_indexed(self.tenant_id, provider, subject, self.context)
         owners, candidates = await self.discover(more_users, candidates)
         checkpoints = [read_owner_plan(await self.store.raw(owner)) for owner in owners]
         pending = [p for p in checkpoints if p and p["status"] != "COMPLETE"]
@@ -422,6 +445,8 @@ class Reconciliation:
         return source, checkpoint, target
 
     async def execute_owner(self, plan: JsonDict) -> None:
+        from .disconnected_sign_in_identities import assert_no_disconnected_sign_in_methods_at_internal_owner
+
         await self.source_guard()
         if plan["status"] == "RECONCILING":
             return
@@ -431,6 +456,10 @@ class Reconciliation:
         expected_saved = copy.deepcopy(existing)
 
         async def unchanged() -> None:
+            for owner in {plan["target"], *(member["owner"] for member in plan["initial"]["graph"])}:
+                await assert_no_disconnected_sign_in_methods_at_internal_owner(
+                    owner, self.context, plan["target"], fresh=True,
+                )
             if not same_json((await self.store.raw(plan["target"])).get(OWNER_PLAN_KEY), expected_saved):
                 raise AdministrativePolicyError("Owner checkpoint changed concurrently")
 
@@ -485,6 +514,7 @@ class Reconciliation:
     async def run(self, source_id: Optional[str], selected_id: Optional[str], email: Optional[str], dry_run: bool) -> JsonDict:
         await self.progress("discovery")
         from .admin_lifecycle import recover_lifecycle
+        from .disconnected_sign_in_identities import assert_no_disconnected_sign_in_methods
 
         lifecycle_source = source_id
         if lifecycle_source is None and selected_id:
@@ -492,6 +522,7 @@ class Reconciliation:
             lifecycle_source = selected_mapping["alias"] if selected_mapping else None
         lifecycle_actions = []
         if lifecycle_source:
+            await assert_no_disconnected_sign_in_methods(lifecycle_source, self.context)
             binding = await self.store.mapping(lifecycle_source)
             if binding and await self.store.user(binding["id"]) is not None:
                 lifecycle_actions = await recover_lifecycle(self, lifecycle_source, binding["id"], dry_run)
@@ -686,11 +717,15 @@ async def reconcile_user(*, rownd_user_id: Optional[str] = None,
                          user_context: Optional[JsonDict] = None, dry_run: bool = False,
                          on_progress: Optional[Callable[..., Any]] = None) -> JsonDict:
     """Reconcile a fresh server-side Rownd profile. Result keys match the Node API."""
+    from .errors import DisconnectedSignInMethodError
+    from .disconnected_sign_in_identities import read_only_sign_in_method_policy
+
     result: JsonDict = {"status": "ERROR", "changed": False, "actions": []}
     if dry_run:
         result.update(dryRun=True, snapshotOnly=True, canReconcile=False, matchesSource=False,
                       proposedActions=[], blockers=[], requiresExecutionProof=[], missingMethods=[])
     operation = None
+    failed = True
     try:
         if sum(value is not None for value in (rownd_user_id, supertokens_user_id, email)) != 1:
             raise ValueError("Exactly one of rownd_user_id, supertokens_user_id, email is required")
@@ -707,25 +742,46 @@ async def reconcile_user(*, rownd_user_id: Optional[str] = None,
         resolve_config = getattr(configuration, "resolve_plugin_config_snapshot", None)
         if resolve_config is not None:
             config = await resolve_config(config, tenant_id, None, context)
-        client = config.rownd_client or RowndClient(config)
         result.update({k: v for k, v in {"requested_rownd_user_id": rownd_user_id,
                                       "requested_supertokens_user_id": supertokens_user_id}.items() if v is not None})
-        operation = Reconciliation(client, core_config, context, tenant_id, result, on_progress)
+        operation = Reconciliation(config, core_config, context, tenant_id, result, on_progress)
         bind_config = getattr(configuration, "bind_request_config", None)
-        with bind_config(config) if bind_config else nullcontext():
-            return await operation.run(rownd_user_id, supertokens_user_id, email.strip().lower() if email else None, dry_run)
+        with (bind_config(config, tenant_id) if bind_config else nullcontext()), (
+            read_only_sign_in_method_policy() if dry_run else nullcontext()
+        ):
+            result = await operation.run(rownd_user_id, supertokens_user_id, email.strip().lower() if email else None, dry_run)
+        failed = False
     except AmbiguousElection as error:
         result.update(status="AMBIGUOUS", candidates=[c for c in error.candidates if c.get("supertokens_user_id")],
                       election={"candidates": error.candidates, "basis": "latest_valid_activity"}, message=str(error))
     except _SourceNotFound as error:
         result.update(status="NOT_FOUND", message=str(error))
+    except DisconnectedSignInMethodError:
+        code = "DISCONNECT_RESTORATION_BLOCKED"
+        result.update(status="BLOCKED", error_code=code, message=str(DisconnectedSignInMethodError(code)))
+        if dry_run:
+            result["blockers"] = [{"code": code}]
     except Exception as error:
         policy = isinstance(error, AdministrativePolicyError)
         result.update(status="BLOCKED" if policy else "ERROR", message=str(error))
         if dry_run:
             result["blockers"] = [{"code": "POLICY_BLOCKED" if policy else "OBSERVATION_FAILED"}]
-    if operation and operation.mutation_started:
-        result.update(partialProgress=True, changed=None)
-    else:
-        result["partialProgress"] = False
+    if failed:
+        partial_progress = operation is not None and operation.mutation_started
+        result["partialProgress"] = partial_progress
+        if partial_progress:
+            result["changed"] = None
+    if operation is not None:
+        await _republish_reconciled_owner(operation, result, dry_run)
     return result
+
+
+async def _republish_reconciled_owner(
+    operation: Reconciliation, result: JsonDict, dry_run: bool,
+) -> None:
+    owner = result.get("rownd_user_id")
+    if (
+        operation.config.metadata_mode in ("dual-write", "canonical") and not dry_run and isinstance(owner, str)
+        and (result.get("changed") is not False or result.get("partialProgress") is True)
+    ):
+        await republish_after_migration(owner, operation.context, operation.config)

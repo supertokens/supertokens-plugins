@@ -11,6 +11,7 @@ from .identity import provider_subject
 from .migration import PinnedMigrationTarget
 from .migration_authority import assert_source_authority, authenticated_source_email
 from .provider_migration import assert_source_binding
+from .types import JsonDict
 from .utils import clear_supertokens_core_call_cache
 
 if TYPE_CHECKING:
@@ -24,7 +25,7 @@ def _invalid():
 async def repair_current_email(
     source: FreshMigrationSource, target: PinnedMigrationTarget, context: UserContext,
     read_fresh_source: Callable[[], Awaitable[Optional[FreshMigrationSource]]],
-) -> None:
+) -> bool:
     from . import supertokens_repository as repo
 
     assert_source_authority(source)
@@ -34,6 +35,13 @@ async def repair_current_email(
         (target.user_id + "\0" + tenant).encode()).hexdigest()
     stored = await repo.get_raw_user_metadata(ledger_id, context)
     plan: Any = stored.get("plan")
+    repaired = False
+
+    async def write_repair(user_id: str, updates: JsonDict) -> None:
+        nonlocal repaired
+        repaired = True
+        await repo.usermetadata_asyncio.update_user_metadata(user_id, updates, context)
+
     if isinstance(plan, dict) and plan.get("state") == "removing":
         if (plan.get("target") != target.user_id or plan.get("rownd_id") != rownd_id
             or plan.get("tenant") != tenant or not isinstance(plan.get("methods"), list)
@@ -67,7 +75,7 @@ async def repair_current_email(
                 raise _invalid()
             replacement_record = {"recipe": candidate.recipe_user_id.get_as_string(), "joined": candidate.time_joined}
             plan = {**plan, "replacement": replacement_record}
-            await repo.usermetadata_asyncio.update_user_metadata(ledger_id, {"plan": plan}, context)
+            await write_repair(ledger_id, {"plan": plan})
         replacement = next((method for method in user.login_methods
                             if method.recipe_user_id.get_as_string() == replacement_record.get("recipe")
                             and method.time_joined == replacement_record.get("joined")
@@ -81,9 +89,9 @@ async def repair_current_email(
         canonical = repo.rownd_compatibility.get_canonical_email_recipe_user_id(latest, tenant)
         if canonical not in previous_recipes | {replacement.recipe_user_id.get_as_string()}:
             raise _invalid()
-        await repo.usermetadata_asyncio.update_user_metadata(target.user_id, {"rownd_email_recipe_user_ids": {
+        await write_repair(target.user_id, {"rownd_email_recipe_user_ids": {
             **repo.as_json_dict(latest.get("rownd_email_recipe_user_ids")), tenant: replacement.recipe_user_id.get_as_string(),
-        }}, context)
+        }})
         # The removing checkpoint was authorized before source drift. Finish only
         # its exact recorded retirements; it grants no authority over the new email.
         for record in plan["methods"]:
@@ -118,12 +126,12 @@ async def repair_current_email(
                and tenant in method.tenant_ids for method in user.login_methods):
             raise _invalid()
         plan = {**plan, "state": "complete"}
-        await repo.usermetadata_asyncio.update_user_metadata(ledger_id, {"plan": plan}, context)
+        await write_repair(ledger_id, {"plan": plan})
         user = await assert_source_binding(target.user_id, rownd_id, context)
     email_identity = next((identity for identity in source.snapshot.expected_identities
                            if identity.identifier_type == "email"), None)
     if email_identity is None:
-        return
+        return repaired
     tenant, rownd_id = source.snapshot.tenant_id, source.snapshot.rownd_user_id
     email = email_identity.identifier
     metadata = await repo.get_user_metadata(target.user_id, context)
@@ -174,7 +182,7 @@ async def repair_current_email(
 
     if plan is None:
         if not previous or previous == email or data.get("user_id") != rownd_id:
-            return
+            return repaired
         provider = next((method for method in methods
             if method.recipe_id == "thirdparty"
             and method.third_party is not None
@@ -183,11 +191,11 @@ async def repair_current_email(
             and provider_subject(original, method.third_party.id) == method.third_party.user_id), None)
         obsolete = [method for method in methods if method.recipe_id == "passwordless" and method.has_same_email_as(previous)]
         if not obsolete:
-            return
+            return repaired
         if provider is None or provider.third_party is None:
             if any(method.third_party and method.third_party.id == "apple" for method in methods):
                 raise _invalid()
-            return
+            return repaired
         if not email_identity.verified:
             raise _invalid()
         if any(method.recipe_id in {"passwordless", "emailpassword"} and method.email
@@ -197,7 +205,7 @@ async def repair_current_email(
                 "previous": previous, "provider": provider.third_party.id, "subject": provider.third_party.user_id,
                 "methods": [{"recipe": method.recipe_user_id.get_as_string(), "joined": method.time_joined} for method in obsolete],
                 "state": "prepared", "history": history}
-        await repo.usermetadata_asyncio.update_user_metadata(ledger_id, {"plan": plan}, context)
+        await write_repair(ledger_id, {"plan": plan})
     if (not isinstance(plan, dict) or plan.get("target") != target.user_id
         or plan.get("rownd_id") != rownd_id or plan.get("tenant") != tenant
         or plan.get("state") not in {"prepared", "removing", "complete"}
@@ -206,13 +214,13 @@ async def repair_current_email(
     plan = cast(Dict[str, Any], plan)
     if plan["state"] == "complete":
         if not any(method.recipe_id == "passwordless" and method.has_same_email_as(plan.get("previous")) for method in methods):
-            return
+            return repaired
     if plan.get("email") != email:
         raise _invalid()
     replacement = next((method for method in methods if method.recipe_id == "passwordless"
                          and method.has_same_email_as(email) and method.verified), None)
     if replacement is None:
-        return
+        return repaired
     fresh = await read_fresh_source()
     if fresh is None or fresh.snapshot != source.snapshot:
         raise _invalid()
@@ -245,13 +253,13 @@ async def repair_current_email(
             raise _invalid()
         retiring.append(method)
     plan = {**plan, "replacement": {"recipe": replacement.recipe_user_id.get_as_string(), "joined": replacement.time_joined}}
-    await repo.usermetadata_asyncio.update_user_metadata(ledger_id, {"plan": {**plan, "state": "removing"}}, context)
-    await repo.usermetadata_asyncio.update_user_metadata(target.user_id, {
+    await write_repair(ledger_id, {"plan": {**plan, "state": "removing"}})
+    await write_repair(target.user_id, {
         "rownd_email_recipe_user_ids": {
             **repo.as_json_dict(latest.get("rownd_email_recipe_user_ids")),
             tenant: replacement.recipe_user_id.get_as_string(),
         },
-    }, context)
+    })
     result = await repo.passwordless_asyncio.revoke_all_codes(tenant_id=tenant, email=plan["previous"], user_context=context)
     if not isinstance(result, RevokeAllCodesOkResult):
         raise _invalid()
@@ -274,4 +282,5 @@ async def repair_current_email(
             and method.recipe_id == "passwordless" for method in after.login_methods)
         or not any(method.recipe_user_id == replacement.recipe_user_id and tenant in method.tenant_ids for method in after.login_methods)):
         raise _invalid()
-    await repo.usermetadata_asyncio.update_user_metadata(ledger_id, {"plan": {**plan, "state": "complete"}}, context)
+    await write_repair(ledger_id, {"plan": {**plan, "state": "complete"}})
+    return repaired

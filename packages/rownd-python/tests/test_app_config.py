@@ -3,6 +3,27 @@ import logging
 import pytest
 
 from conftest import MockRowndClient, make_client, TestClientWithNoCookieJar
+from supertokens_rownd.rownd_compatibility import can_update_user_data_field
+from supertokens_rownd.types import RowndPluginConfig
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_phone_schema_field_is_read_only_unless_configured(rownd_client, configured):
+    schema = (
+        {"phone_number": {"display_name": "Mobile", "type": "string", "user_visible": True}}
+        if configured else {}
+    )
+    config = {"app_config": {"signInMethods": [{"method": "phone"}]}, "schema": schema}
+    client = make_client("http://127.0.0.1:1", rownd_client, plugin_config=config)
+
+    response = client.get("/auth/plugin/rownd/app-config")
+
+    assert response.status_code == 200
+    phone = response.json()["app"]["schema"]["phone_number"]
+    assert phone["display_name"] == ("Mobile" if configured else "Phone number")
+    assert phone["user_visible"] is True
+    assert phone["read_only"] is not configured
+    assert can_update_user_data_field(RowndPluginConfig(schema=schema), "phone_number") is configured
 
 
 @pytest.fixture
@@ -45,6 +66,7 @@ def test_unknown_app_variant_returns_bad_request_and_warning(
         )
 
     assert response.status_code == 400
+    assert response.headers["cache-control"] == "no-store"
     assert response.json() == {
         "status": "ERROR",
         "reason": "UNKNOWN_APP_VARIANT",

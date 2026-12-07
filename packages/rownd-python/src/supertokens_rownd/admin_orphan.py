@@ -11,6 +11,7 @@ from .admin_core import AdministrativeCore, same_json
 from .admin_planning import AdministrativePolicyError, provider_subject, read_owner_plan
 from .rownd_compatibility import is_rownd_email_verified
 from .admin_source import source_evidence
+from .disconnected_sign_in_identities import assert_no_policy_in_metadata
 
 ORPHAN_KEY = "rownd_migration_orphan_mapping_repair"
 
@@ -18,6 +19,7 @@ ORPHAN_KEY = "rownd_migration_orphan_mapping_repair"
 async def inspect_orphan(store: AdministrativeCore, source_id: str, profile: dict[str, Any],
                          mapping: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     raw = await store.raw(source_id)
+    assert_no_policy_in_metadata(mapping["id"] if mapping else source_id, raw)
     prior = raw.get(ORPHAN_KEY)
     if prior is not None:
         if (not isinstance(prior, dict) or type(prior.get("version")) is not int
@@ -72,6 +74,7 @@ async def inspect_orphan(store: AdministrativeCore, source_id: str, profile: dic
     for marker in evidence["state"]["markers"]:
         literal = marker["id"]
         record = await store.raw(literal)
+        assert_no_policy_in_metadata(await store.immutable(literal), record)
         record.pop(ORPHAN_KEY, None)
         if prior and literal == source_id and prior.get("winner", source_id) != source_id:
             expected_marker = {"rowndUserId": prior["winner"], "targetUserId": target}
