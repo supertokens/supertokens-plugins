@@ -1,5 +1,25 @@
 # @supertokens-plugins/rownd-python
 
+## 2.0.0
+
+### Major Changes
+
+- f229250: `GET /plugin/rownd/user` now returns `null` for `meta.last_sign_in`, `meta.last_active`, and `meta.last_sign_in_method` unless `include_activity=true` is requested. The `profile=lightweight-v1` selector is ignored. Metadata updates no longer write these derived fields.
+
+  Deduplicate profile reads, bound concurrent session lookups, and reduce redundant Core calls in profile updates, OAuth userinfo, and sign-in.
+
+### Minor Changes
+
+- f229250: Support automatic account linking and Rownd migration in canonical metadata mode. Links preserve primary profile edits while adding missing donor metadata. Migration publishes the canonical profile before issuing a session and fails closed if publication fails.
+- f229250: Add opt-in connected sign-in method management. Users can list their methods and permanently disconnect an eligible SSO identity after reauthenticating with their retained email. Disconnect policies remain enforced when management is disabled.
+- f229250: Enforce shared-Core disconnected sign-in method policies in Python, and bind recent passwordless authentication to the session that proved it.
+- f229250: Allow Rownd migration in dual-write mode and republish eligible owners' canonical metadata after migration or administrative reconciliation.
+- f229250: Add opt-in canonical and dual-write metadata modes. Dual-write keeps the published SDK-visible presentation in sync with compatibility writes. Canonical reads and writes that record directly, with per-field authority markers and scoped app variants shared with the Node plugin.
+
+### Patch Changes
+
+- f229250: Match Rownd's email-change errors and read-only phone defaults, retry transient Apple JWKS failures, and return a terminal migration error when the legacy account no longer exists.
+
 ## 1.0.3
 
 ### Patch Changes
