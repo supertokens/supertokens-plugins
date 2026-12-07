@@ -2,24 +2,29 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  getPyprojectVersion,
+  pythonPackages,
+} from "./python-package-versions.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const isDryRun = process.argv.includes("--dry-run");
+const useBuiltDistributions = process.argv.includes("--from-dist");
+const hasPypiToken = Boolean(process.env.PYPI_TOKEN);
 
-if (process.env.PYPI_TOKEN !== undefined && process.env.PYPI_TOKEN !== "") {
+if (hasPypiToken) {
   process.env.UV_PUBLISH_TOKEN ??= process.env.PYPI_TOKEN;
 }
 
-const pythonPackages = [
-  {
-    packageDir: "packages/rownd-python",
-    pypiName: "supertokens-rownd",
-  },
-];
+const authArgs = isDryRun
+  ? ["--dry-run", "--trusted-publishing", "never"]
+  : hasPypiToken
+    ? []
+    : ["--trusted-publishing", "always"];
 
 for (const pythonPackage of pythonPackages) {
   const packageDir = path.join(rootDir, pythonPackage.packageDir);
-  const pyprojectPath = path.join(packageDir, "pyproject.toml");
+  const pyprojectPath = path.join(rootDir, pythonPackage.pyprojectPath);
   const pyproject = fs.readFileSync(pyprojectPath, "utf8");
   const version = getPyprojectVersion(pyproject, pyprojectPath);
 
@@ -28,28 +33,20 @@ for (const pythonPackage of pythonPackages) {
     continue;
   }
 
-  fs.rmSync(path.join(packageDir, "dist"), { force: true, recursive: true });
-  run("uv", ["run", "python", "-m", "build"], packageDir);
-
-  const distFiles = fs.readdirSync(path.join(packageDir, "dist")).map((fileName) =>
-    path.join("dist", fileName),
-  );
-
-  run(
-    "uv",
-    ["publish", ...(isDryRun ? ["--dry-run", "--trusted-publishing", "never"] : []), ...distFiles],
-    packageDir,
-  );
-}
-
-function getPyprojectVersion(pyproject, pyprojectPath) {
-  const versionMatch = pyproject.match(/^version = "([^"]+)"$/m);
-
-  if (versionMatch === null) {
-    throw new Error(`Could not find a static project version in ${pyprojectPath}`);
+  if (!useBuiltDistributions) {
+    fs.rmSync(path.join(packageDir, "dist"), { force: true, recursive: true });
+    run("uv", ["run", "python", "-m", "build"], packageDir);
   }
 
-  return versionMatch[1];
+  const distFiles = fs
+    .readdirSync(path.join(packageDir, "dist"))
+    .map((fileName) => path.join("dist", fileName));
+
+  if (distFiles.length === 0) {
+    throw new Error(`No distributions found in ${path.join(packageDir, "dist")}`);
+  }
+
+  run("uv", ["publish", ...authArgs, ...distFiles], packageDir);
 }
 
 async function isVersionPublished(packageName, version) {

@@ -67,11 +67,14 @@ Publishing to NPM and PyPI can be triggered manually, from the CI, using the `pu
 The workflow run is conditioned by an approval from one of the admins.
 
 Python packages are versioned through Changesets by bumping their workspace `package.json` version.
-The version script synchronizes the Python metadata and lockfile. The release script builds the package and publishes
-unpublished versions to PyPI.
+The version script synchronizes the Python metadata and lockfile. After verification, the npm and PyPI jobs run
+independently. The PyPI job publishes unpublished versions from the distributions built in the verification job.
 PyPI publishing requires either trusted publishing for the GitHub workflow or a `PYPI_TOKEN` secret.
 Use `npm run check:python-versions` to verify that each Python package's workspace version matches its
 `pyproject.toml`, runtime `PLUGIN_VERSION`, and `uv.lock` package entry.
+
+Locally, `npm run release` runs both publishers in order and stops on failure. To retry one registry independently,
+run `npm run check:python-versions` and then `npm run release:npm` or `npm run release:python`.
 
 > [!IMPORTANT]  
 > If the target branch has unversioned changes, the `public-release` workflow will create a versioning PR instead of publishing.

@@ -13,7 +13,9 @@
     "changeset": "changeset",
     "version": "changeset version && node scripts/sync-python-package-versions.mjs",
     "version:private": "changeset version --snapshot",
-    "release": "npm run check:python-versions && changeset publish && node scripts/publish-python-packages.mjs",
+    "release": "npm run check:python-versions && npm run release:npm && npm run release:python",
+    "release:npm": "changeset publish",
+    "release:python": "node scripts/publish-python-packages.mjs",
     "release:private": "changeset publish --tag"
   },
   "devDependencies": {

@@ -16,20 +16,33 @@ on:
 
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
-permissions:
-  contents: write
-  pull-requests: write
-  id-token: write
+permissions: {}
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
-    environment: npm
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.checkout.outputs.commit }}
+      has-changesets: ${{ steps.changesets.outputs.has-changesets }}
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.branch }}
+
+      - name: Check for pending changesets
+        id: changesets
+        run: |
+          # Keep PyPI in version-PR mode without waiting for the npm job.
+          pending=$(find -L .changeset -type f -name '*.md' ! -iname 'README.md' ! -name '.*' -print -quit)
+          if [[ -n "$pending" ]]; then
+            echo "has-changesets=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has-changesets=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -54,15 +67,104 @@ jobs:
       - name: Check Python package versions
         run: npm run check:python-versions
 
-      - name: build
+      - name: Build
         run: npm run build
 
-      - name: Publish
+      - name: Check Python distributions
+        working-directory: packages/rownd-python
+        env:
+          SKIP_TESTS: ${{ inputs.skip_tests }}
+        run: |
+          for artifact in dist/*.whl dist/*.tar.gz; do
+            if [[ ! -f "$artifact" ]]; then
+              echo "::error::Missing Python distribution: $artifact"
+              exit 1
+            fi
+            if [[ "$SKIP_TESTS" == "false" ]]; then
+              uv run --no-project --with "./$artifact" python -c "import supertokens_rownd"
+            fi
+          done
+
+      - name: Upload Python distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-distributions
+          path: |
+            packages/rownd-python/dist/*.whl
+            packages/rownd-python/dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-npm:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build npm workspaces
+        run: npm run build -- --filter='!@supertokens-plugins/rownd-python'
+
+      - name: Publish to npm or open a version PR
         uses: changesets/action@v1
         with:
           version: npm run version
-          publish: npm run release
+          publish: npm run release:npm
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+  publish-pypi:
+    needs: verify
+    if: ${{ needs.verify.outputs.has-changesets == 'false' }}
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout verified commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Download verified Python distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-distributions
+          path: packages/rownd-python/dist
+
+      - name: Publish to PyPI
+        run: npm run release:python -- --from-dist
+        env:
           PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
