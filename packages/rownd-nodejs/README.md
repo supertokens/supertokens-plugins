@@ -6,12 +6,18 @@ This plugin facilitates the migration of users and sessions from Rownd to SuperT
 
 ### Rollout and rollback
 
-The current npm release is `2.1.0`. The pending minor changeset releases this
-feature in `2.2.0`.
-
 1. Deploy the feature release to **every backend instance** with management disabled (the default).
 2. Deploy the compatible Hub. It uses the capability below and does not call endpoints on older plugins.
 3. Enable `connectedSignInMethods: { enabled: true }`, optionally per tenant through `resolveConfig`.
+
+Reconnect has no separate flag. Upgrade every backend instance before deploying
+clients that send the reconnect marker. A v2.4.0 instance ignores the marker
+and still denies a disconnected subject. It also ignores the retired-anchor
+marker after a completed reconnect: built-in sign-in does not use a retired
+anchor, but custom session issuance must not use it during binary rollback.
+During a partial lift across mapped owner rows, v2.4.0 in canonical mode
+can consider an already-verified link lifted after the SDK row is cleared.
+Supporting binaries check the remaining internal policy before allowing sign-in.
 
 After the first disconnect, **do not roll back to a binary that ignores owner
 policy or the disconnected-identity index**. Old instances can recreate and
@@ -31,7 +37,7 @@ When enabled and Session, UserMetadata, Passwordless, AccountLinking and
 Multitenancy are initialized, `GET /plugin/rownd/app-config` adds:
 
 ```json
-{"plugin_capabilities":{"connected_sign_in_methods":{"version":1}}}
+{"plugin_capabilities":{"connected_sign_in_methods":{"version":1,"reconnect":{"version":1}}}}
 ```
 
 Authenticated, database-backed endpoints (relative to `apiBasePath`):
@@ -42,6 +48,11 @@ Authenticated, database-backed endpoints (relative to `apiBasePath`):
   `provider`/`identifier`, `verified`, `can_disconnect`, and optional
   `disconnect_block_reason`. An email+phone Passwordless recipe yields two
   rows with distinct IDs. Recovery rows have `pending_disconnect: true`.
+  Send `?include_disconnected=1` to also list completed, still-blocked SSO
+  methods. These rows have `disconnected: true`, `can_disconnect: false`,
+  `can_reconnect`, no identifier, and, when applicable, `reconnect_block_reason`
+  and `pending_reconnect: true`. A linked but still-blocked method is never
+  shown as connected, even when the query parameter is omitted.
 - `POST /plugin/rownd/user/sign-in-methods/disconnect`: accepts `method_id`,
   `expected_user_id` and `expected_tenant_id`. The IDs are preconditions, not
   account selectors. Success is `{"status":"OK","signed_out":true}` after
@@ -61,20 +72,21 @@ create this receipt.
 
 Management errors include `{ status: "ERROR", code, error_code, message, reauthentication? }`:
 404 for unavailable management, 403 for missing proof, and 409 for ownership,
-eligibility, policy or incomplete cleanup. A disconnected subject signing in
+eligibility, policy or incomplete cleanup. Without a `reconnect` marker, a disconnected subject signing in
 with SSO in its original tenant, including a signed-in user trying to add it,
 gets HTTP 200 with exactly
 `{ status: "SIGN_IN_UP_NOT_ALLOWED", reason: "SIGN_IN_METHOD_DISCONNECTED" }`.
+Requests carrying `reconnect` may receive the reconnect-specific reasons below.
 A sign-in racing the removal can leave a standalone recipe user, but the
 denied attempt does not issue a session. See the cleanup procedure below.
 
 The plugin stores intent and the per-tenant identity index before destructive work.
 Neither is rolled back. After interrupted cleanup, sign in with the retained email
 and retry the pending row. This also rebuilds the index if Core committed intent
-but the index write failed. Completion hides the row but does not lift suppression.
+but the index write failed. Completion does not lift suppression.
 The primary ID, Rownd mapping, canonical email, profile, tenant roles and backend
-TOTP are preserved. **A disconnect is permanent for that identity on the account.**
-The user cannot re-add it, and support cannot undo it on a live account. Once the
+TOTP are preserved. **A disconnect is permanent unless the owner reconnects it.**
+Support cannot undo it on a live account. Once the
 whole account is deleted, the identity can sign up again as a new account.
 Accounts with disconnect policy cannot be re-imported from Rownd or reconciled
 in ways that restore disconnected SSO providers. Already-migrated accounts can
@@ -89,10 +101,12 @@ Rownd ID still identify the account but not a live credential. Passing that
 anchor to session creation returns `UNAUTHORISED` with message
 `SIGN_IN_METHOD_DISCONNECTED` (warn level). Use the retained Passwordless
 recipe's ID; the plugin does not silently change which factor a session represents.
+This remains true after the owner reconnects: the newly linked recipe has its own ID.
 
 Enforcement stays on at sign-in, session issuance, linking and tenant association
-regardless of the management flag. `getSession` and refresh do not read policy;
-disconnect revokes Core sessions before and after removing the recipe. A
+regardless of the management flag. `getSession` still uses normal SDK verification;
+refresh checks that the session's SSO recipe is not blocked. Disconnect revokes
+Core sessions before and after removing the recipe. A
 previously issued access token can still pass stateless verification until expiry.
 For sensitive endpoints, use `checkDatabase: true` to check Core revocation.
 The issuance/publication checks and session revocation aren't one transaction.
@@ -101,12 +115,10 @@ a session and before returning its credentials. If that check misses a later
 disconnect, the session already exists for disconnect's revocation to find.
 Other `createNewSession` calls (including app code, guest issuance and
 `/migrate`) check policy before creating the session, not after. If one creates
-a session after a concurrent disconnect's final revocation, the session can
-continue to refresh until explicitly revoked or expired. Serialize custom
-issuance with disconnect where that race is unacceptable.
-If disconnect fails after persisting intent but before finishing revocation, an
-already-issued session may still refresh until cleanup is retried. Don't restore
-or move credentials directly in Core: those changes bypass the plugin's checks.
+a session after a concurrent disconnect's final revocation, its access token
+can still verify until expiry or revocation is checked. Serialize custom issuance
+with disconnect where that race is unacceptable. Don't restore or move
+credentials directly in Core: those changes bypass the plugin's checks.
 
 Ordinary sign-in uses the existing owner metadata read. Real-provider SSO adds
 one identity-index read on return and a second after a new recipe is created.
@@ -123,6 +135,39 @@ dual-write recognize either copy and reject conflicting copies. Canonical
 sign-in reads only `user.id` on the no-policy path. Dual-write canonical
 republishing carries policy separately from public presentation; the index
 stays on its `rownd_dsi:<hash>` row.
+
+### Reconnect API
+
+After authenticating with the retained email, send an ordinary ThirdParty
+`POST /signinup` with the current session, FDI 3.1 or later (or no FDI
+header), `shouldTryLinkingWithSessionUser: true`, the provider credential,
+and `reconnect: { method_id, expected_user_id }` from the list. The session
+selects the tenant. Both the retained-email receipt and provider proof must
+match; selecting a different provider account cannot create a new recipe.
+
+Success returns the standard SDK `OK` result. Confirm the expected `user.id`
+and provider method in the session tenant. The same session is kept; accept
+an updated access token for changed claims. Do not treat reconnect as a new
+sign-in. SDK MFA rules still apply if configured.
+
+Marked policy denials use `SIGN_IN_UP_NOT_ALLOWED`. Reasons with the
+`SIGN_IN_METHOD_` prefix are `RECONNECT_UNAVAILABLE`,
+`RECONNECT_INVALID_REQUEST`, `ACCOUNT_CHANGED`, `RECONNECT_NOT_FOUND`,
+`DISCONNECT_PENDING`, `REAUTHENTICATION_REQUIRED`, `EMAIL_CHANGE_PENDING`,
+`RETAINED_EMAIL_REQUIRED`, `RECONNECT_IDENTITY_MISMATCH`,
+`RECONNECT_CONFLICT`, and `OPERATION_INCOMPLETE`. Invalid policy and owner-graph
+conflicts still use `DISCONNECT_POLICY_INVALID` and `DISCONNECT_OWNER_CHANGED`.
+The SDK can also reject the request before the plugin runs (for example an expired
+session or an unknown provider). Reload the list after reauthentication or if
+the account changed.
+
+Retry interrupted reconnects with fresh provider proof. An attempt record does
+not grant authorization or block sign-in by itself. A link left behind before
+the policy lift is still blocked; the next attempt verifies the link and
+finishes the lift. No expiry, cancellation, or background cleanup is needed.
+Migration and reconciliation remain blocked for accounts with a retired primary
+anchor. Support can correlate `rownd_reconnect_*` logs using `attemptId` and the
+hashed owner ID without logging the provider subject.
 
 **Required before enabling canonical mode if earlier internal-only disconnect
 records exist.** This also applies when upgrading a test deployment already in
@@ -150,7 +195,7 @@ recipe is not a supported way to move or clear disconnect policy.
    and code with the SHA-256 hash of the internal owner ID.
 2. For `DISCONNECT_OWNER_CHANGED` or `DISCONNECT_POLICY_INVALID`, run
    `inspectSignInMethodPolicy({ userId, tenantId })` **server-side**. It reports
-   intents, completions, invalid records, fences, unknown versions, dual ID
+   intents, completions, reconnect attempts, retired anchors, invalid records, fences, unknown versions, dual ID
    mappings, and linked/pinned owners. Treat the output as sensitive.
 3. Resolve ownership conflicts before clearing a fence. Pause concurrent policy
    writers (Core metadata does not support compare-and-swap), preview
@@ -189,6 +234,8 @@ Owner keys begin `rownd_disconnected_sign_in_identity_`; `completion_` and
 `owner_transition_conflict_` mark completions and fences. The identity index is
 stored separately on `rownd_dsi:<hash>` rows. For tests, see the real-Core
 integration suites and `session-policy-cost.integration.test.ts`.
+To include the mixed-version check, unpack the published v2.4.0 tarball and
+set `ROWND_NODE_PRE_RECONNECT_PACKAGE` to the absolute path of its `package` directory.
 
 ## Installation
 
