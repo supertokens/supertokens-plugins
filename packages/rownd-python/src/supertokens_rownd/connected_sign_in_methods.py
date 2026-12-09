@@ -8,6 +8,8 @@ from supertokens_python.interfaces import GetUserIdMappingOkResult
 from supertokens_python.recipe.multitenancy import asyncio as multitenancy
 from supertokens_python.recipe.passwordless.recipe import PasswordlessRecipe
 from supertokens_python.recipe.session import SessionContainer, asyncio as session_api
+from supertokens_python.recipe.thirdparty import asyncio as thirdparty
+from supertokens_python.recipe.thirdparty.exceptions import ClientTypeNotFoundError
 from supertokens_python.recipe.thirdparty.types import ThirdPartyInfo
 from supertokens_python.types import LoginMethod, User
 from supertokens_python.types.base import UserContext
@@ -20,6 +22,7 @@ from .disconnected_sign_in_identities import (
     complete_disconnected_sign_in_method,
     get_disconnected_sign_in_methods,
     hash_sign_in_identity_parts,
+    read_reconnect_state,
     real_provider,
     record_disconnected_sign_in_method,
     sign_in_identity_hash,
@@ -188,7 +191,7 @@ def _is_visible(state: _State, method: LoginMethod) -> bool:
     return not method.tenant_ids and provider is not None and state.checkpoint_for(provider) is not None
 
 
-def _method_rows(state: _State, reauth_reason: Optional[str]) -> list[JsonDict]:
+def _method_rows(state: _State, reauth_reason: Optional[str], hidden: set[str]) -> list[JsonDict]:
     methods: list[JsonDict] = []
     for method in state.user.login_methods:
         if not _is_visible(state, method):
@@ -200,6 +203,8 @@ def _method_rows(state: _State, reauth_reason: Optional[str]) -> list[JsonDict]:
         email = method.email if method.email and not is_supertokens_fake_email(method.email) else None
         provider = _real_sso(method)
         if provider:
+            if state.sso_hash(provider) in hidden:
+                continue
             checkpoint = state.checkpoint_for(provider)
             if checkpoint and not checkpoint.get("completed"):
                 row.update(verified=True, pending_disconnect=True)
@@ -234,9 +239,13 @@ def _method_rows(state: _State, reauth_reason: Optional[str]) -> list[JsonDict]:
 
 async def list_connected_sign_in_methods(
     session: SessionContainer, config: RowndPluginConfig, app_variant_id: Optional[str], context: UserContext,
+    *, include_disconnected: bool = False,
 ) -> JsonDict:
     assert_connected_sign_in_methods_enabled(config)
     state = await _read_state(session, config, app_variant_id, context)
+    reconnect = await read_reconnect_state(state.owner, state.records, context)
+    disconnected = [record for record in reconnect.records
+                    if record["tenantId"] == state.tenant_id and record.get("completed")]
     valid_until = None
     if state.retained:
         try:
@@ -248,7 +257,30 @@ async def list_connected_sign_in_methods(
             if error.error_code != "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED":
                 raise
     valid_for = max(0, valid_until - get_timestamp_ms()) if valid_until is not None else 0
-    methods: JsonList = [*_method_rows(state, None if valid_for > 0 else "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED")]
+    reauth_reason = None if valid_for > 0 else "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED"
+    methods: JsonList = [*_method_rows(state, reauth_reason, {record["identityHash"] for record in disconnected})]
+    if include_disconnected:
+        providers: dict[str, bool] = {}
+        linked = {state.sso_hash(provider) for method in state.user.login_methods if (provider := _real_sso(method))}
+        pending = {entry["identityHash"] for entry in reconnect.attempts}
+        for record in disconnected:
+            hash_, provider_id = record["identityHash"], record["providerId"]
+            reason = _retained_factor_block_reason(state) or reauth_reason
+            if reason is None:
+                if provider_id not in providers:
+                    providers[provider_id] = await _reconnect_provider_available(state.tenant_id, provider_id, context)
+                if not providers[provider_id]:
+                    reason = "SIGN_IN_METHOD_PROVIDER_UNAVAILABLE"
+            row: JsonDict = {
+                "id": state.sso_id(hash_), "kind": "sso", "provider": provider_id, "verified": True,
+                "can_disconnect": False, "disconnect_block_reason": "SIGN_IN_METHOD_ALREADY_DISCONNECTED",
+                "disconnected": True, "can_reconnect": reason is None,
+            }
+            if reason is not None:
+                row["reconnect_block_reason"] = reason
+            if hash_ in linked or hash_ in pending or hash_ not in reconnect.indexed:
+                row["pending_reconnect"] = True
+            methods.append(row)
     result: JsonDict = {
         "status": "OK", "user_id": state.user.id, "tenant_id": state.tenant_id,
         "methods": methods,
@@ -257,6 +289,19 @@ async def list_connected_sign_in_methods(
     if valid_for > 0:
         result.update(reauthentication_valid_until=valid_until, reauthentication_valid_for_ms=valid_for)
     return result
+
+
+async def _reconnect_provider_available(tenant_id: str, provider_id: str, context: UserContext) -> bool:
+    if not is_recipe_initialized("thirdparty"):
+        return False
+    try:
+        provider = await thirdparty.get_provider(tenant_id, provider_id, user_context=context)
+        return provider is not None and provider.provider_type == "oauth2"
+    except ClientTypeNotFoundError as error:
+        # A registered multi-client provider can require clientType during instantiation.
+        if error.message == "please provide exactly one client config or pass clientType or tenantId":
+            return True
+        raise
 
 
 def _matches_method_id(state: _State, method: LoginMethod, method_id: str) -> bool:
@@ -292,7 +337,9 @@ async def disconnect_connected_sign_in_method(
         method for method in state.user.login_methods
         if _is_visible(state, method) and _matches_method_id(state, method, method_id)
     ), None)
-    checkpoint = next((record for record in state.records if state.sso_id(record["identityHash"]) == method_id), None)
+    reconnect = await read_reconnect_state(state.owner, state.records, context)
+    checkpoint = next((record for record in reconnect.records if record["tenantId"] == state.tenant_id
+                       and state.sso_id(record["identityHash"]) == method_id), None)
     if selected is None and checkpoint is None:
         raise RowndSignInMethodError(
             "SIGN_IN_METHOD_NOT_FOUND", 409, "This sign-in method does not belong to the current account.",

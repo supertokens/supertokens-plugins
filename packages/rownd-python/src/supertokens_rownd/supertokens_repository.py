@@ -93,7 +93,7 @@ from .errors import (
 )
 from .disconnected_sign_in_identities import (
     PolicyPresence, assert_no_disconnected_sign_in_methods, assert_no_disconnected_sign_in_methods_at_internal_owner,
-    assert_no_policy_in_metadata, assert_sign_in_identity_not_indexed, is_disconnected_sign_in_method_metadata_key,
+    assert_no_policy_in_metadata, assert_sign_in_identity_not_indexed, is_sign_in_method_operational_metadata_key,
 )
 from .logger import log_debug, log_warning
 from .profile_read import ProfileReadOperation
@@ -1224,7 +1224,7 @@ def combine_linked_metadata(
         for key, value in metadata.items():
             if (
                 key in _LINKED_OPERATIONAL_METADATA_FIELDS
-                or is_disconnected_sign_in_method_metadata_key(key)
+                or is_sign_in_method_operational_metadata_key(key)
                 or (canonical and rownd_compatibility.is_canonical_reserved_metadata_key(key))
                 or key == "original_rownd_user"
                 or key in authoritative_fields
@@ -1628,7 +1628,7 @@ async def update_primary_user_metadata(
     updates = {
         key: value
         for key, value in metadata_update.items()
-        if key != "rownd_profile_authoritative_fields" and not is_disconnected_sign_in_method_metadata_key(key)
+        if key != "rownd_profile_authoritative_fields" and not is_sign_in_method_operational_metadata_key(key)
     }
     profile_fields = (
         [
@@ -1686,7 +1686,7 @@ async def replace_primary_user_metadata(
     # Clearing the row would also erase independently published disconnect intent.
     patch = {
         key: metadata.get(key) for key in current.keys() | metadata.keys()
-        if not is_disconnected_sign_in_method_metadata_key(key) and not json_values_equal(current.get(key), metadata.get(key))
+        if not is_sign_in_method_operational_metadata_key(key) and not json_values_equal(current.get(key), metadata.get(key))
     }
     if patch:
         await usermetadata_asyncio.update_user_metadata(primary_user_id, patch, user_context)
@@ -2099,7 +2099,7 @@ async def import_user(
     user_context: UserContext,
 ) -> JsonDict:
     imported_metadata = as_json_dict(user_import.get("userMetadata"))
-    if any(is_disconnected_sign_in_method_metadata_key(key) for key in imported_metadata):
+    if any(is_sign_in_method_operational_metadata_key(key) for key in imported_metadata):
         raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
     selectors = {
         id_ for id_ in (optional_string(user_import.get("externalUserId")), get_original_rownd_user_id(imported_metadata))

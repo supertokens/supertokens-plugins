@@ -25,7 +25,7 @@ from .constants import (
     ROWND_JWT_CLAIMS,
     ROWND_PROFILE_AUTHORITY_PREFIX,
 )
-from .disconnected_sign_in_identities import is_disconnected_sign_in_method_metadata_key
+from .disconnected_sign_in_identities import is_sign_in_method_operational_metadata_key
 from .errors import RowndPluginError
 from .identity import core_phone_number, normalize_optional_identities, provider_subject
 from .types import JsonDict, RowndPluginConfig
@@ -51,7 +51,7 @@ def is_canonical_reserved_metadata_key(key: str) -> bool:
 
 
 def is_internal_metadata_field(field_name: str, *, canonical: bool = False) -> bool:
-    return field_name in INTERNAL_METADATA_FIELDS or is_disconnected_sign_in_method_metadata_key(field_name) or (
+    return field_name in INTERNAL_METADATA_FIELDS or is_sign_in_method_operational_metadata_key(field_name) or (
         canonical and is_canonical_reserved_metadata_key(field_name)
     )
 
@@ -900,7 +900,7 @@ def map_rownd_user_to_supertokens(
 
 def build_rownd_user_metadata(rownd_user: JsonDict, migration_complete: bool = False) -> JsonDict:
     def without_policy(fields: JsonDict) -> JsonDict:
-        return {key: value for key, value in fields.items() if not is_disconnected_sign_in_method_metadata_key(key)}
+        return {key: value for key, value in fields.items() if not is_sign_in_method_operational_metadata_key(key)}
 
     metadata = without_policy(as_json_dict(rownd_user.get("meta")))
     metadata["original_rownd_user"] = {
@@ -911,7 +911,7 @@ def build_rownd_user_metadata(rownd_user: JsonDict, migration_complete: bool = F
         metadata["rownd_migration_complete"] = True
     data = as_json_dict(rownd_user.get("data"))
     for key, value in data.items():
-        if not is_identity_field(key) and not is_disconnected_sign_in_method_metadata_key(key) and value is not None:
+        if not is_identity_field(key) and not is_sign_in_method_operational_metadata_key(key) and value is not None:
             metadata[key] = value
     return metadata
 

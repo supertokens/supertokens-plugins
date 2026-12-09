@@ -32,13 +32,14 @@ async def test_pending_publication_prevents_or_revokes_issuance(monkeypatch, fai
     failure = AdministrativePolicyError("Fresh mapping publication is incomplete")
     guard = AsyncMock(side_effect=[None, failure] if failure_at == "after" else failure)
     monkeypatch.setattr(plugin, "_assert_native_session_publication", guard)
+    monkeypatch.setattr(plugin, "check_sign_in_method_refresh", AsyncMock())
     provider = AsyncMock()
     monkeypatch.setattr(provider_session, "assert_provider_session_membership", provider)
     monkeypatch.setattr(plugin, "build_rownd_session_and_anonymous_claims", AsyncMock(return_value=({}, {})))
     session = SimpleNamespace(
-        get_user_id=lambda: "canonical",
-        get_recipe_user_id=lambda: RecipeUserId("alias"),
-        get_tenant_id=lambda: "public",
+        get_user_id=lambda *_: "canonical",
+        get_recipe_user_id=lambda *_: RecipeUserId("alias"),
+        get_tenant_id=lambda *_: "public",
         revoke_session=AsyncMock(side_effect=RuntimeError("cleanup failed") if revoke_fails else None),
     )
     create = AsyncMock(return_value=session)

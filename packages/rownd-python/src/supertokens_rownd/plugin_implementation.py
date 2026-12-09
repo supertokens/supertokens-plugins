@@ -146,7 +146,7 @@ async def handle_app_config(
         )
     result = {"status": "OK", **app_config}
     if connected_sign_in_methods_are_available(config):
-        result["plugin_capabilities"] = {"connected_sign_in_methods": {"version": 1}}
+        result["plugin_capabilities"] = {"connected_sign_in_methods": {"version": 1, "reconnect": {"version": 1}}}
     return utils.json_response(response, result)
 
 
@@ -174,7 +174,10 @@ async def handle_connected_sign_in_methods(
                     session, config, app_variant_id, user_context, await utils.get_json_body(request),
                 )
             else:
-                result = await list_connected_sign_in_methods(session, config, app_variant_id, user_context)
+                result = await list_connected_sign_in_methods(
+                    session, config, app_variant_id, user_context,
+                    include_disconnected=request.get_query_param("include_disconnected") == "1",
+                )
     except Exception as error:
         status = 409
         reauthentication = None

@@ -60,6 +60,7 @@ async def test_thirdparty_api_retries_only_user_info_with_same_tokens_and_contex
     )
     options = cast(Any, SimpleNamespace(request=SimpleNamespace(
         get_query_param=lambda _: None, get_session=lambda: None, set_session_as_none=lambda: None,
+        json=AsyncMock(return_value={}),
     ), response=object()))
     assert await api.sign_in_up_post(provider, None, None, None, None, "public", options, {}) is user_info
     exchange.assert_awaited_once()

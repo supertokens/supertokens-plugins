@@ -1,0 +1,30 @@
+{
+  "unmarked_denial": {
+    "status": "SIGN_IN_UP_NOT_ALLOWED",
+    "reason": "SIGN_IN_METHOD_DISCONNECTED"
+  },
+  "marked_policy_reasons": [
+    "SIGN_IN_METHOD_RECONNECT_UNAVAILABLE",
+    "SIGN_IN_METHOD_RECONNECT_INVALID_REQUEST",
+    "SIGN_IN_METHOD_ACCOUNT_CHANGED",
+    "SIGN_IN_METHOD_RECONNECT_NOT_FOUND",
+    "SIGN_IN_METHOD_DISCONNECT_PENDING",
+    "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED",
+    "SIGN_IN_METHOD_EMAIL_CHANGE_PENDING",
+    "SIGN_IN_METHOD_RETAINED_EMAIL_REQUIRED",
+    "SIGN_IN_METHOD_RECONNECT_IDENTITY_MISMATCH",
+    "SIGN_IN_METHOD_RECONNECT_CONFLICT",
+    "SIGN_IN_METHOD_OPERATION_INCOMPLETE",
+    "DISCONNECT_OWNER_CHANGED",
+    "DISCONNECT_POLICY_INVALID"
+  ],
+  "disconnected_google_row": {
+    "kind": "sso",
+    "provider": "google",
+    "verified": true,
+    "can_disconnect": false,
+    "disconnect_block_reason": "SIGN_IN_METHOD_ALREADY_DISCONNECTED",
+    "disconnected": true,
+    "can_reconnect": true
+  }
+}

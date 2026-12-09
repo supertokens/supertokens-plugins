@@ -13,7 +13,7 @@ set `connected_sign_in_methods={"enabled": True}` in the plugin config (or retur
 it from `resolve_config` per tenant). Session, UserMetadata, Passwordless,
 AccountLinking, and Multitenancy must be initialized. When available,
 `GET /plugin/rownd/app-config` advertises
-`plugin_capabilities.connected_sign_in_methods.version: 1`.
+`plugin_capabilities: {"connected_sign_in_methods":{"version":1,"reconnect":{"version":1}}}`.
 
 These routes are relative to `api_base_path`, require a database-checked session,
 and return `Cache-Control: no-store`; app config is also never cached.
@@ -22,6 +22,10 @@ and return `Cache-Control: no-store`; app config is also never cached.
   opaque IDs, eligibility, and the retained email needed for reauthentication.
   Email and phone rows are read-only. Eligible SSO rows require a verified
   canonical Passwordless email that remains enabled in the tenant and app variant.
+  `?include_disconnected=1` also returns completed disconnects as provider-only
+  rows with `disconnected`, `can_reconnect`, and, when blocked, `reconnect_block_reason`.
+  An interrupted reconnect can add `pending_reconnect`. A linked but still
+  blocked identity never appears as connected, even without the opt-in.
 - `POST /plugin/rownd/user/sign-in-methods/disconnect` takes `method_id`,
   `expected_user_id`, and `expected_tenant_id`. Only real SSO methods scoped to
   the current tenant can be disconnected. The initiating session must come
@@ -33,14 +37,62 @@ and return `Cache-Control: no-store`; app config is also never cached.
 Errors return `status`, `code`, `error_code`, and `message`: 404 for unavailable
 management, 403 for reauthentication required, and 409 for conflicting state or
 incomplete cleanup. If removal is interrupted, sign in with the retained email
-and retry the `pending_disconnect` row. Disconnect is permanent for the
-identity on that account; neither sign-in nor linking can re-add it.
+and retry the `pending_disconnect` row. Only the owner can reconnect a completed
+disconnect; ordinary sign-in or linking never re-adds it.
+
+### Reconnect
+
+Use the normal third-party `POST /signinup`, `rid: thirdparty`, FDI `3.1` or
+newer (or omit the header to use the latest), and the current session.
+Include `shouldTryLinkingWithSessionUser: true`
+and `reconnect: {"method_id":"…","expected_user_id":"…"}` using the row's ID and
+the list response's `user_id`. Send the normal OAuth token or redirect data for
+the original provider account. The same retained-email session proof as
+disconnect must be fresh. No other keys are accepted in `reconnect`.
+
+Success is the standard SDK `OK` response with the same owner and the linked
+login method. The existing session and its receipt are preserved; an updated
+access-token payload can still be returned. Treat this as an account update,
+not a new sign-in.
+
+Unmarked sign-in for a blocked identity continues to return exactly
+`{"status":"SIGN_IN_UP_NOT_ALLOWED","reason":"SIGN_IN_METHOD_DISCONNECTED"}`.
+Marked policy denials use the same envelope with a reason:
+
+- `SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED`, `SIGN_IN_METHOD_EMAIL_CHANGE_PENDING`,
+  or `SIGN_IN_METHOD_RETAINED_EMAIL_REQUIRED`: recover the retained email factor.
+- `SIGN_IN_METHOD_ACCOUNT_CHANGED`, `SIGN_IN_METHOD_RECONNECT_NOT_FOUND`,
+  or `SIGN_IN_METHOD_DISCONNECT_PENDING`: reload the list.
+- `SIGN_IN_METHOD_RECONNECT_INVALID_REQUEST`, `SIGN_IN_METHOD_RECONNECT_UNAVAILABLE`,
+  `SIGN_IN_METHOD_RECONNECT_IDENTITY_MISMATCH`, or `SIGN_IN_METHOD_RECONNECT_CONFLICT`:
+  reject the request; do not retry without the marker or with linking disabled.
+- `SIGN_IN_METHOD_OPERATION_INCOMPLETE`: retry reconnect with a fresh provider
+  credential. `DISCONNECT_OWNER_CHANGED` and `DISCONNECT_POLICY_INVALID` are
+  unchanged policy/graph failures.
+
+SDK errors (including HTTP 401 before the override, malformed OAuth input, and
+MFA checks) are still possible. Deploy reconnect-capable Python and Node
+backends to the entire fleet before exposing the client action. Older backends
+ignore the marker and still deny a half-finished reconnect. The SDK-visible
+policy write commits the lift after the owner index and internal policy have
+been cleared. A retired primary ID remains an account anchor, not a credential;
+do not roll back to a build that ignores that marker while custom code can
+issue sessions. Migration and reconciliation that would restore the retired
+credential remain blocked. An attempt record alone neither authorizes reconnect
+nor blocks sign-in. Support can correlate `rownd_reconnect_*` events by
+`attemptId` and hashed owner ID; the logs contain no provider subject or email.
 
 Disabling management removes the capability and makes the routes return 404,
-but **disconnect policies and their enforcement persist**. Do not clear policy
+and returns `SIGN_IN_METHOD_RECONNECT_UNAVAILABLE` for marked requests, but
+**disconnect policies and their enforcement persist**. Do not clear policy
 or identity-index records or roll back to a build that ignores them. Previously
-issued tokens can still pass stateless verification until expiry; use
-`check_database=True` for sensitive routes.
+issued tokens can still pass stateless verification until expiry; refresh
+revalidates their recipe and refuses blocked identities before returning tokens.
+Refresh adds one Core user read for normal email sessions regardless of
+management, with further reads possible for SSO or unresolved recipes.
+`get_session` is unchanged; use `check_database=True` for sensitive routes.
+
+See [SDK verification and mixed-version testing](docs/reconnect-sdk.md).
 
 ## Administrative reconciliation
 
