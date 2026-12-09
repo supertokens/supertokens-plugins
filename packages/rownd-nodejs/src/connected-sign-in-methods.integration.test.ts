@@ -177,7 +177,12 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
   it("only reconnects marked requests for the exact subject with the owner's fresh passwordless receipt", async () => {
     const f = await fixture();
     const reconnect = await disconnect(f);
-    const stale = await Session.createNewSessionWithoutRequestResponse("public", f.passwordless.recipeUserId);
+    const stale = await emailSignIn(f.email);
+    const staleSessionData = await stale.session.getSessionDataFromDatabase();
+    expect(staleSessionData.rownd_passwordless_authentication_receipt).toBeDefined();
+    await stale.session.updateSessionDataInDatabase({ ...staleSessionData, rownd_passwordless_authentication_receipt: {
+      ...staleSessionData.rownd_passwordless_authentication_receipt, authenticatedAt: Date.now() - 600_001,
+    } });
     const retained = await emailSignIn(f.email);
     const other = await emailSignIn(`${randomUUID()}@example.test`);
     const google = { reconnect, fdi: "3.1" };
@@ -185,8 +190,11 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     const writes = vi.spyOn(UserMetadata, "updateUserMetadata");
     try {
       expect(await (await googleSignIn(f, retained.token, { fdi: "3.1" })).json()).toEqual(disconnectedReason);
-      expect(await (await googleSignIn(f, stale.getAccessToken(), google)).json()).toEqual(reason("SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED"));
-      expect(await listFor(stale.getAccessToken())).toMatchObject({ reauthentication: { method: "email", identifier: f.email },
+      const staleResponse = await googleSignIn(f, stale.token, google);
+      expect(await staleResponse.json()).toEqual(reason("SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED"));
+      expect(staleResponse.headers.get("st-access-token")).toBeNull();
+      expect(await Session.getSessionInformation(stale.session.getHandle())).toBeDefined();
+      expect(await listFor(stale.token)).toMatchObject({ reauthentication: { method: "email", identifier: f.email },
         methods: expect.arrayContaining([expect.objectContaining({ id: reconnect.method_id, disconnected: true,
           can_reconnect: false, reconnect_block_reason: "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED" })]) });
       expect(await (await googleSignIn(mismatch, retained.token, google)).json()).toEqual(reason("SIGN_IN_METHOD_RECONNECT_IDENTITY_MISMATCH"));
@@ -211,6 +219,7 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     });
     const response = await googleSignIn(f, retained.token, google);
     expect(await response.json()).toMatchObject({ status: "OK", user: { id: f.rowndId }, createdNewRecipeUser: true });
+    expect(response.headers.get("st-refresh-token")).toBeNull();
     const token = response.headers.get("st-access-token") ?? retained.token;
     const session = await Session.getSessionWithoutRequestResponse(token, undefined, { checkDatabase: true });
     expect(session.getHandle()).toBe(retained.session.getHandle());
