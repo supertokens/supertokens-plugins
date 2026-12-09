@@ -161,17 +161,51 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     }
   }
 
-  it.skipIf(!process.env.ROWND_NODE_PRE_RECONNECT_PACKAGE)("denies the marker on the packed v2.4.0 plugin", async () => {
+  it.skipIf(!process.env.ROWND_NODE_PRE_RECONNECT_PACKAGE)("keeps packed v2.4.0 canonical auth blocked until the last lift write", async () => {
     const f = await fixture();
     const reconnect = await disconnect(f);
     const retained = await emailSignIn(f.email);
-    await promisify(execFile)(process.execPath, ["src/connected-sign-in-methods-old-plugin.test-fixture.cjs"], {
-      env: { ...process.env, NODE_PATH: resolve("../../node_modules"),
-        ROWND_NODE_PRE_RECONNECT_FIXTURE: JSON.stringify({ connectionURI: coreFixture!.connectionURI, token: retained.token,
-          body: { thirdPartyId: "google", shouldTryLinkingWithSessionUser: true, reconnect, oAuthTokens: { subject: f.subject, email: f.oldEmail } } }),
-      },
+    const body = { thirdPartyId: "google", oAuthTokens: { subject: f.subject, email: f.oldEmail } };
+    const checkPackedPlugin = (request: {
+      body: unknown; token?: string; blockedRecipeId?: string; expectedUserId?: string;
+    }) => promisify(execFile)(process.execPath, ["src/connected-sign-in-methods-old-plugin.test-fixture.cjs"], {
+      env: { ...process.env, NODE_PATH: resolve("../../node_modules"), ROWND_NODE_PRE_RECONNECT_FIXTURE: JSON.stringify({
+        connectionURI: coreFixture!.connectionURI, ...request,
+      }) },
     });
+    await checkPackedPlugin({ body: { ...body, reconnect, shouldTryLinkingWithSessionUser: true }, token: retained.token });
     expect(await SuperTokens.listUsersByAccountInfo("public", { thirdParty: { id: "google", userId: f.subject } }, false)).toEqual([]);
+
+    const { metadata } = await UserMetadata.getUserMetadata(f.rowndId);
+    const completion = Object.keys(metadata).find((key) => key.startsWith("rownd_disconnected_sign_in_identity_completion_"));
+    if (!completion) throw new Error("Expected the SDK copy of the disconnect completion");
+    await UserMetadata.updateUserMetadata(f.rowndId, { [completion]: null });
+
+    const update = UserMetadata.updateUserMetadata.bind(UserMetadata);
+    let rows = 0;
+    const interruption = vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(async (id, patch, context) => {
+      if ((id === f.internalId || id === f.rowndId) &&
+        Object.entries(patch).some(([key, value]) => value === null && isDisconnectedSignInMethodMetadataKey(key)) && ++rows === 2) {
+        throw new Error("Interrupted before removing the second policy row");
+      }
+      return update(id, patch, context);
+    });
+    const options = { reconnect, fdi: "3.1" };
+    try {
+      expect(await (await googleSignIn(f, retained.token, options)).json()).toEqual(reason("SIGN_IN_METHOD_OPERATION_INCOMPLETE"));
+    } finally {
+      interruption.mockRestore();
+    }
+    expect(rows).toBe(2);
+    const linked = (await SuperTokens.getUser(f.rowndId))?.loginMethods.find((method) => method.thirdParty?.userId === f.subject);
+    expect(linked).toBeDefined();
+    await checkPackedPlugin({ body, blockedRecipeId: linked!.recipeUserId.getAsString() });
+    const split = await inspectSignInMethodPolicy({ userId: f.rowndId });
+    expect(split.indexes.flatMap((index) => index.ownerEntryKeys)).toEqual([]);
+    expect(split.rows.find((row) => row.ownerId === f.internalId)?.intents).toEqual([]);
+    expect(split.rows.find((row) => row.ownerId === f.rowndId)?.intents).toEqual([expect.objectContaining({ completed: true })]);
+    expect(await (await googleSignIn(f, retained.token, options)).json()).toMatchObject({ status: "OK", user: { id: f.rowndId } });
+    await checkPackedPlugin({ body, expectedUserId: f.rowndId });
   });
 
   it("only reconnects marked requests for the exact subject with the owner's fresh passwordless receipt", async () => {
@@ -268,15 +302,6 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     const before = await inspectSignInMethodPolicy({ userId: f.rowndId });
     const attempt = before.rows.flatMap((row) => row.reconnects)[0]?.attemptId;
     expect(attempt).toBeTruthy();
-    if (step === "attempt") {
-      expect(await (await googleSignIn(f, retained.token, google)).json()).toEqual(reason("SIGN_IN_METHOD_RECONNECT_NOT_FOUND"));
-      expect((await listFor(retained.token)).methods.filter((entry: { id: string }) => entry.id === reconnect.method_id)).toEqual([
-        expect.objectContaining({ kind: "sso", can_disconnect: true }),
-      ]);
-      expect(await (await googleSignIn(f)).json()).toMatchObject({ status: "OK", user: { id: f.rowndId } });
-      expect(await disconnect(f)).toEqual(reconnect);
-      return;
-    }
     await expect(Session.createNewSessionWithoutRequestResponse("public", linked.recipeUserId))
       .rejects.toMatchObject({ type: Session.Error.UNAUTHORISED, message: "SIGN_IN_METHOD_DISCONNECTED" });
     if (step === "index") {

@@ -15,9 +15,9 @@ clients that send the reconnect marker. A v2.4.0 instance ignores the marker
 and still denies a disconnected subject. It also ignores the retired-anchor
 marker after a completed reconnect: built-in sign-in does not use a retired
 anchor, but custom session issuance must not use it during binary rollback.
-During a partial lift across mapped owner rows, v2.4.0 in canonical mode
-can consider an already-verified link lifted after the SDK row is cleared.
-Supporting binaries check the remaining internal policy before allowing sign-in.
+For mapped owners, reconnect clears the internal policy first and the
+SDK-visible policy last. Until that last write, v2.4.0 canonical readers still
+have the record they need to deny ordinary sign-in and new session issuance.
 
 After the first disconnect, **do not roll back to a binary that ignores owner
 policy or the disconnected-identity index**. Old instances can recreate and
@@ -105,8 +105,12 @@ This remains true after the owner reconnects: the newly linked recipe has its ow
 
 Enforcement stays on at sign-in, session issuance, linking and tenant association
 regardless of the management flag. `getSession` still uses normal SDK verification;
-refresh checks that the session's SSO recipe is not blocked. Disconnect revokes
-Core sessions before and after removing the recipe. A
+every successful SDK refresh adds one Core user lookup, even for apps with
+management disabled and accounts without policy. For a real SSO recipe or an
+unresolved recipe ID, the plugin also checks disconnect policy and the applicable
+identity index before publishing refreshed tokens. A refresh token may predate
+a policy change, and the refresh response does not identify the credential type
+or current policy. Disconnect revokes Core sessions before and after removing the recipe. A
 previously issued access token can still pass stateless verification until expiry.
 For sensitive endpoints, use `checkDatabase: true` to check Core revocation.
 The issuance/publication checks and session revocation aren't one transaction.

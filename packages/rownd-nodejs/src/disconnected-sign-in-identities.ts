@@ -490,7 +490,34 @@ export async function liftReconnectPolicy(record: DisconnectedSignInMethod, atte
   verify: () => Promise<void>, setStep: (step: "lift_index" | "lift_policy" | "lift_record") => void) {
   const owner = await ownerFor(record.userId, uncachedContext(userContext));
   if (!owner.user || owner.id !== record.userId) throw new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", record.userId);
+  const sdkId = owner.user.id;
   const indexId = indexPrefix + record.identityHash;
+  const keys = [checkpointKey(record), completionKey(record)];
+  const attemptKey = reconnectPrefix + record.identityHash;
+  const policyFor = (metadata: Record<string, unknown> | undefined) => {
+    const current = parsePolicy(owner.id, metadata ?? {}).methods.find((entry) => entry.identityHash === record.identityHash);
+    if (current && !isDeepStrictEqual({ ...current, completed: true }, record)) {
+      throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
+    }
+    return current;
+  };
+  await verify();
+  // A legacy or interrupted lift may lack the SDK copy. Restore it before dropping the index:
+  // v2.4.0 canonical session issuance does not consult the internal row or the index.
+  const sdkPolicy = policyFor((await UserMetadata.getUserMetadata(sdkId, uncachedContext(userContext))).metadata);
+  if (!sdkPolicy?.completed && ((await readPolicy(owner, uncachedContext(userContext))).some((entry) =>
+    isDeepStrictEqual(entry, record)) || (await readOwnedIndexKeys(indexId, owner.id, userContext)).length)) {
+    setStep("lift_policy");
+    const intent = { ...record };
+    delete intent.completed;
+    await verify();
+    const updated = await PolicyMetadata.updateUserMetadata(sdkId, { [checkpointKey(record)]: intent,
+      [completionKey(record)]: record }, uncachedContext(userContext));
+    if (updated.status !== "OK" ||
+      !policyFor((await UserMetadata.getUserMetadata(sdkId, uncachedContext(userContext))).metadata)?.completed) {
+      throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
+    }
+  }
   setStep("lift_index");
   await verify();
   await removePolicyKeys(indexId, await readOwnedIndexKeys(indexId, owner.id, userContext), uncachedContext(userContext));
@@ -501,38 +528,27 @@ export async function liftReconnectPolicy(record: DisconnectedSignInMethod, atte
     }
   };
   await assertIndexRemoved();
-  setStep("lift_policy");
-  const keys = [checkpointKey(record), completionKey(record)];
-  for (const id of reconnectOwnerRows(owner)) {
+  // Clearing the SDK row is the commit point for both old canonical and new readers.
+  for (const id of new Set([owner.id, sdkId])) {
     await verify();
     const context = uncachedContext(userContext);
     const { metadata } = await UserMetadata.getUserMetadata(id, context);
-    const current = parsePolicy(owner.id, metadata ?? {}).methods.find((entry) => entry.identityHash === record.identityHash);
-    if (current && !isDeepStrictEqual(current, record)) {
-      throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
-    }
-    if (current) await removePolicyKeys(id, keys, context);
-    const saved = await UserMetadata.getUserMetadata(id, uncachedContext(context));
-    if (keys.some((key) => key in (saved.metadata ?? {}))) {
+    const current = policyFor(metadata);
+    const value = metadata?.[attemptKey];
+    const removeAttempt = isRecord(value) && value.attemptId === attemptId;
+    const removals = [...(current ? keys : []), ...(removeAttempt ? [attemptKey] : [])];
+    if (!removals.length) continue;
+    setStep(current ? "lift_policy" : "lift_record");
+    await removePolicyKeys(id, removals, context);
+    const { metadata: saved } = await UserMetadata.getUserMetadata(id, uncachedContext(context));
+    const savedAttempt = saved?.[attemptKey];
+    if (keys.some((key) => key in (saved ?? {})) ||
+      (removeAttempt && isRecord(savedAttempt) && savedAttempt.attemptId === attemptId)) {
       throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
     }
   }
   await verify();
   await assertIndexRemoved();
-  setStep("lift_record");
-  const key = reconnectPrefix + record.identityHash;
-  for (const id of reconnectOwnerRows(owner)) {
-    const context = uncachedContext(userContext);
-    const { metadata } = await UserMetadata.getUserMetadata(id, context);
-    const value = metadata?.[key];
-    if (isRecord(value) && value.attemptId === attemptId) {
-      await removePolicyKeys(id, [key], context);
-      const saved = (await UserMetadata.getUserMetadata(id, uncachedContext(context))).metadata?.[key];
-      if (isRecord(saved) && saved.attemptId === attemptId) {
-        throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
-      }
-    }
-  }
 }
 
 /** Backfills an earlier internal-only checkpoint before enabling canonical mode. */

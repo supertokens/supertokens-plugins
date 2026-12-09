@@ -9,7 +9,7 @@ const { CollectingResponse, PreParsedRequest, middleware } = require("supertoken
 const oldPlugin = require(process.env.ROWND_NODE_PRE_RECONNECT_PACKAGE);
 
 async function main() {
-  const { connectionURI, token, body } = JSON.parse(process.env.ROWND_NODE_PRE_RECONNECT_FIXTURE);
+  const { connectionURI, token, body, blockedRecipeId, expectedUserId } = JSON.parse(process.env.ROWND_NODE_PRE_RECONNECT_FIXTURE);
   SuperTokens.init({
     framework: "custom",
     supertokens: { connectionURI },
@@ -26,12 +26,13 @@ async function main() {
         }) }),
       }] } }),
     ],
-    experimental: { plugins: [oldPlugin.init({ disableRowndUserMigration: true, connectedSignInMethods: { enabled: true },
+    experimental: { plugins: [oldPlugin.init({ disableRowndUserMigration: true, metadataMode: "canonical", connectedSignInMethods: { enabled: true },
       appConfig: { signInMethods: [{ method: "email" }, { method: "google" }] } })] },
   });
   const req = new PreParsedRequest({
     url: "http://localhost:3001/auth/signinup", method: "post", cookies: {}, query: {},
-    headers: new Headers({ rid: "thirdparty", "fdi-version": "3.1", "st-auth-mode": "header", authorization: `Bearer ${token}` }),
+    headers: new Headers({ rid: "thirdparty", "fdi-version": "3.1", "st-auth-mode": "header",
+      ...(token ? { authorization: `Bearer ${token}` } : {}) }),
     getJSONBody: async () => body, getFormBody: async () => ({}),
   });
   const res = new CollectingResponse();
@@ -39,7 +40,19 @@ async function main() {
   if (result.error) throw result.error;
   assert.equal(result.handled, true);
   assert.equal(res.statusCode, 200);
-  assert.deepEqual(JSON.parse(res.body), { status: "SIGN_IN_UP_NOT_ALLOWED", reason: "SIGN_IN_METHOD_DISCONNECTED" });
+  const response = JSON.parse(res.body);
+  if (expectedUserId) {
+    assert.equal(response.status, "OK");
+    assert.equal(response.user.id, expectedUserId);
+    assert.ok(res.headers.get("st-access-token"));
+  } else {
+    assert.deepEqual(response, { status: "SIGN_IN_UP_NOT_ALLOWED", reason: "SIGN_IN_METHOD_DISCONNECTED" });
+    assert.equal(res.headers.get("st-access-token"), null);
+  }
+  if (blockedRecipeId) {
+    await assert.rejects(Session.createNewSessionWithoutRequestResponse("public", SuperTokens.convertToRecipeUserId(blockedRecipeId)),
+      { type: Session.Error.UNAUTHORISED, message: "SIGN_IN_METHOD_DISCONNECTED" });
+  }
 }
 
 main().catch((error) => {
