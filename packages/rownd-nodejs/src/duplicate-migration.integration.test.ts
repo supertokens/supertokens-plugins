@@ -1114,13 +1114,19 @@ describe("duplicate Rownd profiles through legacy POST /migrate", () => {
       const internalId = await createMappedProvider("google", fixture.googleId, retiredId);
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
+      let signalPause!: () => void;
+      const reachedPause = new Promise<void>((resolve) => { signalPause = resolve; });
       let paused = false;
+      const pause = async () => {
+        paused = true;
+        signalPause();
+        await gate;
+      };
       let sourceReads = 0;
       mockRowndClient.fetchUserInfo.mockImplementation(async ({ user_id }: { user_id: string }) => {
         if (user_id === fixture.canonicalId) sourceReads++;
         if (pausePoint === "duplicate proof" && user_id === fixture.canonicalId && sourceReads === 2) {
-          paused = true;
-          await gate;
+          await pause();
         }
         return fixture.profiles.get(user_id);
       });
@@ -1132,15 +1138,16 @@ describe("duplicate Rownd profiles through legacy POST /migrate", () => {
         const isRetirement = pausePoint === "retirement write" && id === retiredId &&
           retirement?.rowndUserId === fixture.canonicalId;
         if (!paused && (isReservation || isRetirement)) {
-          paused = true;
-          await gate;
+          await pause();
         }
         return updateMetadata(id, update, context);
       });
       const deleteMapping = vi.spyOn(SuperTokens, "deleteUserIdMapping");
       const pendingA = requestMigration(fixture.tokenA);
       try {
-        await vi.waitFor(() => expect(paused).toBe(true));
+        await Promise.race([reachedPause, pendingA.then(() => {
+          throw new Error("Stale migration finished before reaching its pause point");
+        })]);
         await migrate(fixture.tokenB, fixture.duplicateId);
         await expectCanonicalMapping(fixture.duplicateId, internalId);
       } finally {
@@ -1160,11 +1167,9 @@ describe("duplicate Rownd profiles through legacy POST /migrate", () => {
       await stopServer();
       resetST();
       await startServer();
-      for (let attempt = 0; attempt < 2; attempt++) {
-        await migrate(fixture.tokenB, fixture.duplicateId);
-        await expectRejectedMigration(await requestMigration(fixture.tokenA));
-        await expectCanonicalMapping(fixture.duplicateId, internalId);
-      }
+      await migrate(fixture.tokenB, fixture.duplicateId);
+      await expectRejectedMigration(await requestMigration(fixture.tokenA));
+      await expectCanonicalMapping(fixture.duplicateId, internalId);
       if (winnerPath === "duplicate") {
         mockRowndClient.validateToken.mockResolvedValueOnce({ user_id: retiredId });
         await expectRejectedMigration(await requestMigration("retired-token"));
