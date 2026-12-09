@@ -31,6 +31,11 @@ Verified against the installed `supertokens-python==0.31.3` from `uv.lock`.
   queued session mutations after the recipe returns, so on rejected issuance
   the plugin detaches the SDK session and revokes only newly issued handles.
   Successful responses still use the SDK serializer without extra fields.
+- Programmatic issuance for real SSO recipes checks the identity index even if
+  their current owner has no local policy. For a completed provider migration,
+  this adds exactly one index read; the other reads stay within the prior budget.
+  On native paths, publication and membership checks reuse mapping and metadata
+  reads within each fresh pre- or post-issuance phase.
 - The Python plugin already validated mapping publication and recipe membership
   during refresh. It retains those guards and checks disconnect policy before
   them. `recipe/session/session_request_functions.py` attaches tokens only after

@@ -9,13 +9,12 @@ from .provider_migration import _ledger_id
 async def assert_provider_session_membership(
     user_id: str, recipe_user_id: str, tenant_id: str, context: UserContext,
 ) -> None:
-    """Validate a native session's exact recipe and tenant using fresh Core reads."""
+    """Validate the exact recipe and tenant in the caller's fresh Core read phase."""
     from . import supertokens_repository as repo
 
     def invalid():
         return MigrationError(MigrationErrorReason.MIGRATION_STATE_INVALID, "session_create")
 
-    repo.clear_supertokens_core_call_cache(context)
     async def immutable(identifier: str) -> str:
         external = repo._mapping_lookup(await repo.get_user_id_mapping(identifier, "EXTERNAL", context))
         internal = repo._mapping_lookup(await repo.get_user_id_mapping(identifier, "SUPERTOKENS", context))

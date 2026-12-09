@@ -255,3 +255,19 @@ async def test_grant_cannot_issue_a_session_even_if_the_normal_read_succeeds(aut
         await sdk.create_new_session("alias", RecipeUserId("candidate"), {}, {}, True, "public", context)
     assert error.value.error_code == reconnect.INCOMPLETE
     create.assert_not_awaited()
+
+
+async def test_refresh_lookup_error_does_not_revoke_an_unproven_session(monkeypatch):
+    session = SimpleNamespace(
+        get_user_id=lambda _: "owner", get_recipe_user_id=lambda _: RecipeUserId("recipe"),
+        get_tenant_id=lambda _: "public", revoke_session=AsyncMock(),
+    )
+    error = RuntimeError("Core lookup failed")
+    monkeypatch.setattr(plugin, "check_sign_in_method_refresh", AsyncMock(side_effect=error))
+    sdk = plugin._session_function_override(RowndPluginConfig())(
+        cast(Any, SimpleNamespace(create_new_session=AsyncMock(), refresh_session=AsyncMock(return_value=session))),
+    )
+    with pytest.raises(RuntimeError) as failure:
+        await sdk.refresh_session("refresh-token", None, True, {})
+    assert failure.value is error
+    session.revoke_session.assert_not_awaited()
