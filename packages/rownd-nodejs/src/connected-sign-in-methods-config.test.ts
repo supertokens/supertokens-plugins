@@ -40,7 +40,7 @@ describe("connected sign-in methods opt-in", () => {
     const result = await handleGetAppConfig({ pluginConfig: config, stConfig: { appInfo: { appName: "test" } }, telemetryClient: {} } as any)(
       { getKeyValueFromQuery: () => undefined } as any, response as any, undefined, getUserContext({}));
     expect(response.setHeader).toHaveBeenCalledWith("Cache-Control", "no-store", false);
-    if (enabled) expect(result).toHaveProperty("plugin_capabilities.connected_sign_in_methods.version", 1);
+    if (enabled) expect(result).toHaveProperty("plugin_capabilities.connected_sign_in_methods", { version: 1, reconnect: { version: 1 } });
     else expect(result).not.toHaveProperty("plugin_capabilities");
   });
 

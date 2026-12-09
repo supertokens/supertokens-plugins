@@ -138,7 +138,7 @@ export function handleGetAppConfig(deps: RowndRouteHandlerDeps) {
       status: "OK" as const,
       ...appConfig,
       ...(connectedSignInMethodsAreAvailable(resolved.config) ? {
-        plugin_capabilities: { connected_sign_in_methods: { version: 1 as const } },
+        plugin_capabilities: { connected_sign_in_methods: { version: 1 as const, reconnect: { version: 1 as const } } },
       } : {}),
     };
   };
@@ -160,7 +160,7 @@ export function handleConnectedSignInMethods(deps: RowndRouteHandlerDeps, discon
       const input = { session: session!, config: resolved.config, appVariantId, userContext: resolved.userContext };
       return disconnect
         ? await disconnectConnectedSignInMethod({ ...input, body: await getJsonBody(req) })
-        : await listConnectedSignInMethods(input);
+        : await listConnectedSignInMethods({ ...input, includeDisconnected: req.getKeyValueFromQuery("include_disconnected") === "1" });
     } catch (error) {
       const code = error instanceof DisconnectedSignInMethodError ? error.code : error instanceof RowndSignInMethodError
         ? error.errorCode : error instanceof RowndEmailChangeError ? "SIGN_IN_METHOD_EMAIL_CHANGE_PENDING" : "SIGN_IN_METHOD_OPERATION_INCOMPLETE";

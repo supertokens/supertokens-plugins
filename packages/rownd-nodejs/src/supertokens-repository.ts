@@ -8,7 +8,7 @@ import { backfillAdministrativeMetadata } from "./migration-admin-metadata";
 import { getAdministrativeRepairMetadata, prepareAdministrativeCanonicalEmail } from "./migration-admin-email";
 import { RowndMigrationPolicyError } from "./errors";
 import { sessionAuthenticationOrigin, assertEmailChangeSessionClaims } from "./session-authentication";
-import { assertNoDisconnectedSignInMethods, assertNoDisconnectedSignInMethodsAtInternalOwner, assertSignInIdentityNotIndexed, DisconnectedSignInMethodError, isDisconnectedSignInMethodMetadataKey } from "./disconnected-sign-in-identities";
+import { assertNoDisconnectedSignInMethods, assertNoDisconnectedSignInMethodsAtInternalOwner, assertSignInIdentityNotIndexed, DisconnectedSignInMethodError, isSignInMethodOperationalMetadataKey } from "./disconnected-sign-in-identities";
 import { assertMigrationPostconditions, assertMigrationOwnerGraph, reconcileAdministrativeEmailVerification } from "./migration-postconditions";
 import { assertCurrentRowndProviders, checkpointProviderIntroduction, finishProviderIntroductions, prepareRowndProviderRetirement, recoverProviderRevocations, type ProviderIntroduction } from "./migration-provider";
 import { finishAdministrativeProviderIntroductions, inspectAdministrativeProviderIntroductions } from "./migration-admin-provider";
@@ -177,7 +177,7 @@ export async function importUser(
   }>;
 }> {
   // This direct Core endpoint bypasses the SDK's account-linking overrides.
-  if (Object.keys(stUser.userMetadata ?? {}).some(isDisconnectedSignInMethodMetadataKey)) {
+  if (Object.keys(stUser.userMetadata ?? {}).some(isSignInMethodOperationalMetadataKey)) {
     throw new RowndMigrationPolicyError("Reserved sign-in method policy cannot be imported");
   }
   if (stUser.externalUserId) await assertNoDisconnectedSignInMethods(stUser.externalUserId, userContext);

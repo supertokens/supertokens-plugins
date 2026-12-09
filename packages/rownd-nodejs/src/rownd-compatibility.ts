@@ -31,7 +31,7 @@ import { clearSuperTokensCoreCallCache, getStringList, isJsonRecord } from "./ut
 import { invalidateReconciliationReads } from "./reconciliation-reads";
 import { readOwnerPlanCheckpoint } from "./migration-owner-plan";
 import { RowndEmailChangeError, RowndMigrationPolicyError, RowndPluginError } from "./errors";
-import { isDisconnectedSignInMethodMetadataKey } from "./disconnected-sign-in-identities";
+import { isSignInMethodOperationalMetadataKey } from "./disconnected-sign-in-identities";
 import type { ProfileReader } from "./profile-read";
 
 export type RowndMetadata = RowndUserMetadata & JsonRecord;
@@ -216,7 +216,7 @@ export function combineLinkedMetadata(input: {
   for (const { metadata } of linkedMetadata) {
     for (const [key, value] of Object.entries(metadata)) {
       if (LINKED_OPERATIONAL_METADATA_FIELDS.has(key) || isReservedMetadataField(key) ||
-          isDisconnectedSignInMethodMetadataKey(key) ||
+          isSignInMethodOperationalMetadataKey(key) ||
           authoritativeFields.has(key)) {
         continue;
       }
@@ -502,7 +502,7 @@ function getCanonicalOriginalRowndUser(original: JsonValue) {
 // Offline publication preserves projection inputs, never migration or credential authority.
 export function getCanonicalPresentationMetadata(metadata: RowndMetadata): RowndMetadata {
   const presentation = Object.fromEntries(Object.entries(metadata).filter(([key]) =>
-    (!INTERNAL_METADATA_FIELDS.has(key) && !isDisconnectedSignInMethodMetadataKey(key)) || key === "rownd_profile_authoritative_fields" ||
+    (!INTERNAL_METADATA_FIELDS.has(key) && !isSignInMethodOperationalMetadataKey(key)) || key === "rownd_profile_authoritative_fields" ||
     (PRESENTATION_EMAIL_STATE_FIELDS as readonly string[]).includes(key))) as RowndMetadata;
   const original = metadata.original_rownd_user;
   if (original !== undefined) {
@@ -604,7 +604,7 @@ export async function updateUserPresentationMetadata(
     !isInternalMetadataField(key) && !isIdentityField(key));
   const updates = Object.fromEntries(Object.entries(metadataUpdate).filter(([key]) =>
     key !== "rownd_profile_authoritative_fields" && !isCanonicalReservedMetadataKey(key) &&
-    !isDisconnectedSignInMethodMetadataKey(key)));
+    !isSignInMethodOperationalMetadataKey(key)));
   // Core merges top-level keys atomically: independent edits must not replace a shared authority array.
   for (const field of profileFields) updates[`${ROWND_PROFILE_AUTHORITY_PREFIX}${field}`] = true;
   const result = await UserMetadata.updateUserMetadata(user.id, updates as JSONObject, userContext);
@@ -632,7 +632,7 @@ export async function updatePrimaryUserMetadata(
     ])],
   } : {};
   const updates = Object.fromEntries(Object.entries(metadataUpdate).filter(([key]) =>
-    key !== "rownd_profile_authoritative_fields" && !isDisconnectedSignInMethodMetadataKey(key)));
+    key !== "rownd_profile_authoritative_fields" && !isSignInMethodOperationalMetadataKey(key)));
   if (profileUpdate) {
     for (const key of Object.keys(updates)) if (isReservedMetadataField(key)) delete updates[key];
   }
@@ -695,7 +695,7 @@ export function isIdentityField(field: string) {
 
 export function isInternalMetadataField(field: string, config = getPluginConfig()) {
   return INTERNAL_METADATA_FIELDS.has(field) || isReservedMetadataField(field, config) ||
-    isDisconnectedSignInMethodMetadataKey(field);
+    isSignInMethodOperationalMetadataKey(field);
 }
 
 export function getAuthoritativeProfileFields(metadata: JsonRecord, config = getPluginConfig()): string[] {
@@ -713,7 +713,7 @@ export function mergeMissingProfileMetadata(primary: JsonRecord, secondary: Json
   const authoritativeFields = new Set(getAuthoritativeProfileFields(primary));
   return mergeMissingValues(primary, Object.fromEntries(Object.entries(secondary).filter(([key]) =>
     key !== "rownd_profile_authoritative_fields" && !isReservedMetadataField(key) &&
-    !isDisconnectedSignInMethodMetadataKey(key) &&
+    !isSignInMethodOperationalMetadataKey(key) &&
     !authoritativeFields.has(key))));
 }
 
@@ -820,7 +820,7 @@ export function mapRowndUserToSuperTokens(
 
 export function buildRowndUserMetadata(rowndUser: RowndUser): JSONObject {
   const withoutPolicy = (value: object | undefined) => Object.fromEntries(
-    Object.entries(value ?? {}).filter(([key]) => !isDisconnectedSignInMethodMetadataKey(key)),
+    Object.entries(value ?? {}).filter(([key]) => !isSignInMethodOperationalMetadataKey(key)),
   );
   const metadata: JsonRecord = {
     ...Object.fromEntries(Object.entries((rowndUser.meta || {}) as JsonRecord)
@@ -1900,7 +1900,7 @@ export function canUpdateUserDataField(
   field: string,
   pluginConfig: RowndPluginNormalisedConfig | undefined = getPluginConfig(),
 ) {
-  if (isDisconnectedSignInMethodMetadataKey(field)) return false;
+  if (isSignInMethodOperationalMetadataKey(field)) return false;
   // Dual-write rejects what canonical would, so no new owner becomes unpublishable.
   if ((pluginConfig?.metadataMode === "canonical" || isDualWriteMetadataMode(pluginConfig)) &&
       (INTERNAL_METADATA_FIELDS.has(field) || isCanonicalReservedMetadataKey(field))) {

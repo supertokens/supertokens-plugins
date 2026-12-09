@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import SuperTokens from "supertokens-node";
 import Multitenancy from "supertokens-node/recipe/multitenancy";
 import Session from "supertokens-node/recipe/session";
+import ThirdParty from "supertokens-node/recipe/thirdparty";
 // No public API exposes the app's passwordless contactMethod/flowType.
 // eslint-disable-next-line no-restricted-imports -- unwrapped with cjsDefaultExport below
 import PasswordlessRecipeExport from "supertokens-node/lib/build/recipe/passwordless/recipe";
@@ -9,7 +10,7 @@ import type { SessionContainerInterface } from "supertokens-node/recipe/session/
 import { isEmailSignInEnabled } from "./config";
 import { isSyntheticEmail, resolveCanonicalEmailForTenant } from "./canonical-email";
 import { getPrimaryUserMetadata, type SuperTokensLoginMethod } from "./rownd-compatibility";
-import { completeDisconnectedSignInMethod, DisconnectedSignInMethodError, getDisconnectedSignInMethods,
+import { completeDisconnectedSignInMethod, DisconnectedSignInMethodError, getDisconnectedSignInMethods, readReconnectState,
   recordDisconnectedSignInMethod, signInIdentityHash } from "./disconnected-sign-in-identities";
 import { assertRetainedPasswordlessAuthentication, assertRetainedPasswordlessAuthenticationFresh, immutableRecipeUserId, SIGN_IN_METHOD_AUTHENTICATION_MAX_AGE_MS } from "./session-authentication";
 import { logSignInMethodPolicy, signInMethodPolicyFailureLevel } from "./sign-in-method-policy-log";
@@ -29,9 +30,13 @@ export type ConnectedSignInMethod = {
   can_disconnect: boolean;
   disconnect_block_reason?: string;
   pending_disconnect?: true;
+  disconnected?: true;
+  can_reconnect?: boolean;
+  reconnect_block_reason?: string;
+  pending_reconnect?: true;
 };
 
-type Input = {
+export type ConnectedSignInMethodInput = {
   session: SessionContainerInterface;
   config: RowndPluginNormalisedConfig;
   appVariantId?: string;
@@ -44,6 +49,10 @@ function conflict(message = "The account changed. Reload your sign-in methods be
 
 function methodId(owner: string, tenant: string, identity: string[]) {
   return createHash("sha256").update(JSON.stringify([owner, tenant, ...identity])).digest("hex");
+}
+
+export function disconnectedMethodId(owner: string, tenant: string, identityHash: string) {
+  return methodId(owner, tenant, ["thirdparty", identityHash]);
 }
 
 function isRealSSO(method: SuperTokensLoginMethod) {
@@ -66,7 +75,7 @@ export function assertConnectedSignInMethodsEnabled(config: RowndPluginNormalise
   }
 }
 
-async function retainedEmailIsEnabled(input: Input, tenantId: string) {
+async function retainedEmailIsEnabled(input: ConnectedSignInMethodInput, tenantId: string) {
   if (!isEmailSignInEnabled(input.config, input.appVariantId) || !SuperTokens.isRecipeInitialized("passwordless")) return false;
   const { contactMethod, flowType } = PasswordlessRecipe.getInstanceOrThrowError().config;
   if (contactMethod === "PHONE") return false;
@@ -76,7 +85,7 @@ async function retainedEmailIsEnabled(input: Input, tenantId: string) {
   return tenant.firstFactors === undefined || tenant.firstFactors.some((factor) => factors.includes(factor));
 }
 
-async function readState(input: Input) {
+export async function readSignInMethodState(input: ConnectedSignInMethodInput) {
   const { session, userContext } = input;
   clearSuperTokensCoreCallCache(userContext);
   const user = await SuperTokens.getUser(session.getUserId(userContext), userContext);
@@ -102,7 +111,7 @@ async function readState(input: Input) {
   return { user, owner, mapping, tenantId, retained, pendingEmail, records };
 }
 
-type State = Awaited<ReturnType<typeof readState>>;
+type State = Awaited<ReturnType<typeof readSignInMethodState>>;
 
 function blockReason(state: State, method: SuperTokensLoginMethod) {
   if (!isRealSSO(method)) return "SIGN_IN_METHOD_READ_ONLY";
@@ -114,7 +123,7 @@ function blockReason(state: State, method: SuperTokensLoginMethod) {
   return retainedFactorBlockReason(state);
 }
 
-function retainedFactorBlockReason(state: State) {
+export function retainedFactorBlockReason(state: State) {
   if (state.pendingEmail) return "SIGN_IN_METHOD_EMAIL_CHANGE_PENDING";
   if (!state.retained || !state.user.isPrimaryUser) return "SIGN_IN_METHOD_RETAINED_EMAIL_REQUIRED";
   return undefined;
@@ -135,9 +144,12 @@ function reauthentication(state: State): { method: "email"; identifier: string }
   return state.retained?.email ? { method: "email", identifier: state.retained.email } : null;
 }
 
-export async function listConnectedSignInMethods(input: Input) {
+export async function listConnectedSignInMethods(input: ConnectedSignInMethodInput & { includeDisconnected?: boolean }) {
   assertConnectedSignInMethodsEnabled(input.config);
-  const state = await readState(input);
+  const state = await readSignInMethodState(input);
+  const { records, attempts, indexed } = await readReconnectState(state.owner, state.records, input.userContext);
+  const disconnected = records.filter((record) => record.tenantId === state.tenantId && record.completed);
+  const hidden = new Set(disconnected.map((record) => record.identityHash));
   let validUntil: number | undefined;
   if (state.retained) {
     try {
@@ -157,6 +169,7 @@ export async function listConnectedSignInMethods(input: Input) {
     const base = { verified: method.verified, can_disconnect: reason === undefined,
       ...(reason ? { disconnect_block_reason: reason } : {}) };
     if (isRealSSO(method)) {
+      if (hidden.has(ssoIdentityHash(state.tenantId, method.thirdParty!))) return [];
       const pending = state.records.some((record) => record.tenantId === state.tenantId && !record.completed &&
         record.identityHash === ssoIdentityHash(state.tenantId, method.thirdParty!));
       return [{ ...base, verified: pending || method.verified, id: idForMethod(state, method, "sso"), kind: "sso", provider: method.thirdParty!.id,
@@ -174,7 +187,7 @@ export async function listConnectedSignInMethods(input: Input) {
   });
   for (const record of state.records) {
     if (record.tenantId !== state.tenantId || record.completed === true) continue;
-    const id = methodId(state.owner, state.tenantId, ["thirdparty", record.identityHash]);
+    const id = disconnectedMethodId(state.owner, state.tenantId, record.identityHash);
     if (methods.some((method) => method.id === id)) continue;
     const live = state.user.loginMethods.find((method) => isRealSSO(method) &&
       ssoIdentityHash(state.tenantId, method.thirdParty!) === record.identityHash);
@@ -184,26 +197,60 @@ export async function listConnectedSignInMethods(input: Input) {
     methods.push({ id, kind: "sso", provider: record.providerId, verified: true, pending_disconnect: true, can_disconnect: reason === undefined,
       ...(reason ? { disconnect_block_reason: reason } : {}) });
   }
+  if (input.includeDisconnected) {
+    const providers = new Map<string, Promise<boolean>>();
+    for (const record of disconnected) {
+      const { identityHash, providerId } = record;
+      const linked = state.user.loginMethods.some((method) => isRealSSO(method) &&
+        ssoIdentityHash(state.tenantId, method.thirdParty!) === identityHash);
+      let reason = retainedFactorBlockReason(state) ?? reauthReason;
+      if (!reason) {
+        let providerAvailable = providers.get(providerId);
+        if (!providerAvailable) {
+          providerAvailable = reconnectProviderAvailable(state.tenantId, providerId, input.userContext);
+          providers.set(providerId, providerAvailable);
+        }
+        if (!await providerAvailable) reason = "SIGN_IN_METHOD_PROVIDER_UNAVAILABLE";
+      }
+      methods.push({ id: disconnectedMethodId(state.owner, state.tenantId, identityHash), kind: "sso",
+        provider: providerId, verified: true, can_disconnect: false, disconnect_block_reason: "SIGN_IN_METHOD_ALREADY_DISCONNECTED",
+        disconnected: true, can_reconnect: reason === undefined, ...(reason ? { reconnect_block_reason: reason } : {}),
+        ...(linked || !indexed.has(identityHash) || attempts.some((attempt) => attempt.identityHash === identityHash)
+          ? { pending_reconnect: true } : {}) });
+    }
+  }
   return { status: "OK" as const, user_id: state.user.id, tenant_id: state.tenantId, methods,
     reauthentication: reauthentication(state),
     ...(validFor > 0 ? { reauthentication_valid_until: validUntil!, reauthentication_valid_for_ms: validFor } : {}) };
 }
 
-export async function disconnectConnectedSignInMethod(input: Input & { body: unknown }) {
+async function reconnectProviderAvailable(tenantId: string, providerId: string, context: JsonRecord) {
+  if (!SuperTokens.isRecipeInitialized("thirdparty")) return false;
+  try {
+    return (await ThirdParty.getProvider(tenantId, providerId, undefined, context))?.type === "oauth2";
+  } catch (error) {
+    // Providers with multiple clients can require a client type when instantiated.
+    if (error instanceof Error && error.message === "please provide exactly one client config or pass clientType or tenantId") return true;
+    throw error;
+  }
+}
+
+export async function disconnectConnectedSignInMethod(input: ConnectedSignInMethodInput & { body: unknown }) {
   assertConnectedSignInMethodsEnabled(input.config);
   const { body, session, userContext } = input;
   if (!isRecord(body) || [body.method_id, body.expected_user_id, body.expected_tenant_id].some((value) =>
     typeof value !== "string" || !value)) {
     throw new RowndSignInMethodError("SIGN_IN_METHOD_INVALID_REQUEST", 409, "Method and expected account and tenant are required.");
   }
-  const state = await readState(input);
+  const state = await readSignInMethodState(input);
   if (body.expected_user_id !== state.user.id || body.expected_tenant_id !== state.tenantId) conflict();
   const selected = state.user.loginMethods.find((method) => (method.tenantIds.includes(state.tenantId) || isPendingDisconnect(state, method)) &&
     (isRealSSO(method) ? idForMethod(state, method, "sso") === body.method_id :
       !!method.email && idForMethod(state, method, "email") === body.method_id ||
       !!method.phoneNumber && idForMethod(state, method, "phone") === body.method_id));
-  const checkpoint = state.records.find((record) => record.tenantId === state.tenantId &&
-    methodId(state.owner, state.tenantId, ["thirdparty", record.identityHash]) === body.method_id);
+  const { records } = await readReconnectState(state.owner, state.records, userContext);
+  const checkpoint = records.find((record) => record.tenantId === state.tenantId &&
+    disconnectedMethodId(state.owner, state.tenantId, record.identityHash) === body.method_id);
   if (!selected && !checkpoint) {
     throw new RowndSignInMethodError("SIGN_IN_METHOD_NOT_FOUND", 409, "This sign-in method does not belong to the current account.");
   }
@@ -227,7 +274,7 @@ export async function disconnectConnectedSignInMethod(input: Input & { body: unk
     identityHash: checkpoint?.identityHash ?? ssoIdentityHash(state.tenantId, selected!.thirdParty!),
   };
   const verify = async () => {
-    const fresh = await readState(input);
+    const fresh = await readSignInMethodState(input);
     if (fresh.owner !== state.owner || fresh.user.id !== sdkUserId || !fresh.user.isPrimaryUser ||
       JSON.stringify(fresh.mapping) !== mappingSnapshot || fresh.retained?.recipeUserId !== retainedRecipe ||
       fresh.retained?.email !== retainedEmail || fresh.pendingEmail) conflict();

@@ -7,6 +7,7 @@ type Fields = {
   tenantId?: string;
   providerId?: string;
   count?: number;
+  attemptId?: string;
 };
 
 export function signInMethodPolicyFailureLevel(code: string): "warn" | "error" {
@@ -14,6 +15,7 @@ export function signInMethodPolicyFailureLevel(code: string): "warn" | "error" {
   case "DISCONNECT_OWNER_CHANGED":
   case "DISCONNECT_POLICY_INVALID":
   case "SIGN_IN_METHOD_OPERATION_INCOMPLETE":
+  case "SIGN_IN_METHOD_RECONNECT_CONFLICT":
     return "error";
   default:
     return "warn";

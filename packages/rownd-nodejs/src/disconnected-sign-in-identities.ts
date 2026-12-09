@@ -34,7 +34,36 @@ const conflictPrefix = `${prefix}owner_transition_conflict_`;
 const completionPrefix = `${prefix}completion_`;
 const indexField = "rownd_disconnected_sign_in_identity_index";
 const indexPrefix = "rownd_dsi:";
+const reconnectPrefix = "rownd_sign_in_method_reconnect_";
+const retiredAnchorKey = "rownd_retired_primary_anchor";
 const isHash = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
+type ReconnectRecord = {
+  version: 1;
+  attemptId: string;
+  userId: string;
+  tenantId: string;
+  providerId: string;
+  identityHash: string;
+  disconnectedRecipeUserId: string;
+  startedAt: number;
+};
+
+function isReconnectMetadataKey(key: string) {
+  return key.startsWith(reconnectPrefix) || key === retiredAnchorKey;
+}
+
+function readReconnectRecords(ownerId: string, metadata: Record<string, unknown>) {
+  return Object.entries(metadata ?? {}).flatMap(([key, value]) => {
+    if (!isRecord(value) || value.version !== 1 || value.userId !== ownerId || !isHash(value.identityHash) ||
+      key !== reconnectPrefix + value.identityHash || !nonempty(value.attemptId) || !nonempty(value.tenantId) ||
+      !realProvider(value.providerId) || !nonempty(value.disconnectedRecipeUserId) ||
+      typeof value.startedAt !== "number" || !Number.isFinite(value.startedAt)) return [];
+    return [{ version: 1, attemptId: value.attemptId, userId: ownerId, tenantId: value.tenantId,
+      providerId: value.providerId, identityHash: value.identityHash, disconnectedRecipeUserId: value.disconnectedRecipeUserId,
+      startedAt: value.startedAt } satisfies ReconnectRecord];
+  });
+}
 
 export class DisconnectedSignInMethodError extends SuperTokensError {
   constructor(
@@ -53,6 +82,10 @@ export class DisconnectedSignInMethodError extends SuperTokensError {
 
 export function isDisconnectedSignInMethodMetadataKey(key: string) {
   return key.startsWith(prefix);
+}
+
+export function isSignInMethodOperationalMetadataKey(key: string) {
+  return isDisconnectedSignInMethodMetadataKey(key) || isReconnectMetadataKey(key);
 }
 
 type Identity = { tenantId: string; providerId: string; providerUserId: string };
@@ -395,6 +428,113 @@ async function persistOwnerPolicy(owner: Owner, key: string, value: JSONObject, 
   }
 }
 
+function reconnectOwnerRows(owner: Owner) {
+  return [...new Set([owner.mapping?.externalUserId ?? owner.id, owner.id])];
+}
+
+export async function assertReconnectIndexAllowed(record: DisconnectedSignInMethod, userContext?: Context) {
+  const context = uncachedContext(userContext);
+  const { metadata } = await UserMetadata.getUserMetadata(indexPrefix + record.identityHash, context);
+  for (const { entry } of readIndexEntries(metadata)) {
+    if (!entry || entry.tenantId !== record.tenantId || entry.providerId !== record.providerId ||
+      (entry.ownerId !== record.userId && !await confirmedAbsentOwner(entry.ownerId, context).catch(() => false))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function readReconnectState(ownerId: string, policy: DisconnectedSignInMethod[], context: Context) {
+  const owner = await ownerFor(ownerId, uncachedContext(context));
+  assertPrimaryReference(owner, ownerId);
+  const rows = await Promise.all(reconnectOwnerRows(owner).map(async (id) =>
+    (await UserMetadata.getUserMetadata(id, uncachedContext(context))).metadata));
+  const attempts = rows.flatMap((row) => readReconnectRecords(owner.id, row));
+  const hashes = [...new Set([...policy, ...attempts].map(({ identityHash }) => identityHash))];
+  const indexed = new Set((await Promise.all(hashes.map(async (hash) =>
+    (await readOwnedIndexKeys(indexPrefix + hash, owner.id, context)).length ? hash : undefined))).filter(
+    (hash): hash is string => hash !== undefined));
+  const records = new Map(policy.map((record) => [record.identityHash, record]));
+  for (const attempt of attempts) {
+    if (!records.has(attempt.identityHash) && indexed.has(attempt.identityHash)) {
+      records.set(attempt.identityHash, { version: 1, userId: attempt.userId,
+        tenantId: attempt.tenantId, providerId: attempt.providerId, identityHash: attempt.identityHash,
+        recipeUserId: attempt.disconnectedRecipeUserId, completed: true });
+    }
+  }
+  return { records: [...records.values()], attempts, indexed };
+}
+
+export async function writeReconnectRecord(record: DisconnectedSignInMethod, attemptId: string, userContext: Context) {
+  const owner = await ownerFor(record.userId, uncachedContext(userContext));
+  if (!owner.user || owner.id !== record.userId) throw new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", record.userId);
+  const key = reconnectPrefix + record.identityHash;
+  const value: ReconnectRecord = { version: 1, attemptId, userId: record.userId, tenantId: record.tenantId,
+    providerId: record.providerId, identityHash: record.identityHash, disconnectedRecipeUserId: record.recipeUserId, startedAt: Date.now() };
+  for (const id of reconnectOwnerRows(owner)) {
+    const context = uncachedContext(userContext);
+    const patch = { [key]: value, ...(record.recipeUserId === record.userId ? {
+      [retiredAnchorKey]: { version: 1, userId: record.userId, at: value.startedAt },
+    } : {}) };
+    const result = await PolicyMetadata.updateUserMetadata(id, patch, context);
+    if (result.status !== "OK") throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
+    const { metadata } = await UserMetadata.getUserMetadata(id, uncachedContext(context));
+    if (!isDeepStrictEqual(metadata[key], value) ||
+      (patch[retiredAnchorKey] && !isDeepStrictEqual(metadata[retiredAnchorKey], patch[retiredAnchorKey]))) {
+      throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
+    }
+  }
+}
+
+export async function liftReconnectPolicy(record: DisconnectedSignInMethod, attemptId: string, userContext: Context,
+  verify: () => Promise<void>, setStep: (step: "lift_index" | "lift_policy" | "lift_record") => void) {
+  const owner = await ownerFor(record.userId, uncachedContext(userContext));
+  if (!owner.user || owner.id !== record.userId) throw new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", record.userId);
+  const indexId = indexPrefix + record.identityHash;
+  setStep("lift_index");
+  await verify();
+  await removePolicyKeys(indexId, await readOwnedIndexKeys(indexId, owner.id, userContext), uncachedContext(userContext));
+  const assertIndexRemoved = async () => {
+    if ((await readOwnedIndexKeys(indexId, owner.id, userContext)).length ||
+      !await assertReconnectIndexAllowed(record, userContext)) {
+      throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
+    }
+  };
+  await assertIndexRemoved();
+  setStep("lift_policy");
+  const keys = [checkpointKey(record), completionKey(record)];
+  for (const id of reconnectOwnerRows(owner)) {
+    await verify();
+    const context = uncachedContext(userContext);
+    const { metadata } = await UserMetadata.getUserMetadata(id, context);
+    const current = parsePolicy(owner.id, metadata ?? {}).methods.find((entry) => entry.identityHash === record.identityHash);
+    if (current && !isDeepStrictEqual(current, record)) {
+      throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
+    }
+    if (current) await removePolicyKeys(id, keys, context);
+    const saved = await UserMetadata.getUserMetadata(id, uncachedContext(context));
+    if (keys.some((key) => key in (saved.metadata ?? {}))) {
+      throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
+    }
+  }
+  await verify();
+  await assertIndexRemoved();
+  setStep("lift_record");
+  const key = reconnectPrefix + record.identityHash;
+  for (const id of reconnectOwnerRows(owner)) {
+    const context = uncachedContext(userContext);
+    const { metadata } = await UserMetadata.getUserMetadata(id, context);
+    const value = metadata?.[key];
+    if (isRecord(value) && value.attemptId === attemptId) {
+      await removePolicyKeys(id, [key], context);
+      const saved = (await UserMetadata.getUserMetadata(id, uncachedContext(context))).metadata?.[key];
+      if (isRecord(saved) && saved.attemptId === attemptId) {
+        throw new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id);
+      }
+    }
+  }
+}
+
 /** Backfills an earlier internal-only checkpoint before enabling canonical mode. */
 export async function publishSignInMethodPolicy(input: { userId: string; dryRun: boolean }) {
   if (typeof input.dryRun !== "boolean") throw new TypeError("Specify dryRun");
@@ -597,17 +737,19 @@ type Gate = {
   owner: Owner;
   policy?: ReturnType<typeof parsePolicy>;
   linkedRows?: Awaited<ReturnType<typeof protectedOwnerRows>>;
+  retiredAnchor?: boolean;
 };
 
 type GateOptions = {
   user?: User;
   presence?: PolicyPresence;
   previous?: Gate;
+  checkIndex?: boolean;
 };
 
 function isRetiredPrimaryRecipe(gate: Gate, recipeId: string) {
   return (recipeId === gate.owner.id || recipeId === gate.owner.mapping?.externalUserId) &&
-    gate.policy?.methods.some((entry) => entry.recipeUserId === gate.owner.id);
+    (gate.retiredAnchor || gate.policy?.methods.some((entry) => entry.recipeUserId === gate.owner.id));
 }
 
 export function isLoginMethodAllowedByPolicyGate(
@@ -615,9 +757,10 @@ export function isLoginMethodAllowedByPolicyGate(
   tenantId: string,
   gate: Gate,
 ): boolean {
-  if (!gate.policy || (gate.policy.unknown && !gate.policy.methods.length)) return true;
   const recipeId = method.recipeUserId.getAsString();
-  if (isRetiredPrimaryRecipe(gate, recipeId) || gate.policy.methods.some((entry) =>
+  if (isRetiredPrimaryRecipe(gate, recipeId)) return false;
+  if (!gate.policy || (gate.policy.unknown && !gate.policy.methods.length)) return true;
+  if (gate.policy.methods.some((entry) =>
     entry.tenantId === tenantId && entry.recipeUserId === recipeId)) {
     return false;
   }
@@ -647,13 +790,26 @@ export async function readPolicyGate(
     await inspectUserPresentationMetadata(reference, userContext, options.user);
   const sdkId = user?.id ?? reference;
   const published = linkedMetadata.find(({ userId }) => userId === sdkId)?.metadata ?? {};
+  let internalDuringLift: Record<string, unknown> = {};
+  if (primaryUserId === sdkId && Object.keys(primaryMetadata ?? {}).some((key) => key.startsWith(reconnectPrefix))) {
+    const mapping = await SuperTokens.getUserIdMapping({ userId: sdkId, userIdType: "EXTERNAL", userContext });
+    if (mapping.status === "OK" && mapping.superTokensUserId !== sdkId &&
+      readReconnectRecords(mapping.superTokensUserId, primaryMetadata).length) {
+      // Canonical readers normally use the SDK row only. During a mapped lift it
+      // is removed first; the literal owner's remaining policy is still a deny.
+      const { metadata } = await UserMetadata.getUserMetadata(mapping.superTokensUserId, userContext);
+      internalDuringLift = signInMethodPolicyFields(metadata);
+    }
+  }
   for (const { userId, metadata } of linkedMetadata) {
     if (userId !== sdkId && Object.values(signInMethodPolicyFields(metadata)).some((value) =>
       isRecord(value) && typeof value.userId === "string" && value.userId !== primaryUserId)) {
       throw new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", primaryUserId);
     }
   }
-  if (!hasSignInMethodPolicy(primaryMetadata) && !hasSignInMethodPolicy(published)) {
+  const retiredAnchor = retiredAnchorKey in (primaryMetadata ?? {}) || retiredAnchorKey in published;
+  if (!retiredAnchor && !hasSignInMethodPolicy(primaryMetadata) && !hasSignInMethodPolicy(published) &&
+    !hasSignInMethodPolicy(internalDuringLift)) {
     return { owner: { id: primaryUserId, user, mapping: undefined } };
   }
   const previous = options.previous?.policy && options.previous.owner.user?.id === sdkId &&
@@ -665,13 +821,14 @@ export async function readPolicyGate(
   const sameGraph = previous && live && live.id === sdkId && isDeepStrictEqual(ids(previous.owner.user), ids(live));
   const owner = sameGraph ? { ...previous.owner, user: live } : await ownerFor(reference, userContext);
   if (!owner.user || owner.user.id !== sdkId) throw new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", owner.id);
-  const ownerMetadata = { ...primaryMetadata, ...mergeSignInMethodPolicy(owner.id, primaryMetadata, published) };
+  const ownerMetadata = { ...primaryMetadata,
+    ...mergeSignInMethodPolicy(owner.id, primaryMetadata, mergeSignInMethodPolicy(owner.id, internalDuringLift, published)) };
   const policy = parsePolicy(owner.id, ownerMetadata, "auth");
   // Unknown versions alone must never turn legacy graph anomalies into lockouts.
-  if (!policy.methods.length && policy.unknown) return { owner, policy };
+  if (!policy.methods.length && policy.unknown) return { owner, policy, retiredAnchor };
   const linkedRows = (sameGraph && previous.linkedRows) || await protectedOwnerRows(owner, userContext);
   await assertProtectedOwnerGraph(owner, ownerMetadata, linkedRows, userContext);
-  return { owner, policy, linkedRows };
+  return { owner, policy, linkedRows, retiredAnchor };
 }
 
 export async function checkSignInMethodAuthentication(
@@ -679,6 +836,9 @@ export async function checkSignInMethodAuthentication(
   options: GateOptions = {},
 ) {
   const gate = await readPolicyGate(userId, userContext, options);
+  if (isRetiredPrimaryRecipe(gate, recipeUserId.getAsString())) {
+    throw new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", gate.owner.id);
+  }
   let method: User["loginMethods"][number] | undefined;
   if (gate.policy) {
     if (gate.policy.unknown && !gate.policy.methods.length) {
@@ -686,7 +846,7 @@ export async function checkSignInMethodAuthentication(
       method = await lenientRecipeMethod({ ...gate.owner, user }, recipeUserId, userContext);
     } else {
       const recipeId = recipeUserId.getAsString();
-      if (isRetiredPrimaryRecipe(gate, recipeId) || gate.policy.methods.some((entry) =>
+      if (gate.policy.methods.some((entry) =>
         entry.tenantId === tenantId && entry.recipeUserId === recipeId)) {
         // A primary ID can survive as an account anchor, not as a credential.
         throw new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", gate.owner.id);
@@ -697,7 +857,19 @@ export async function checkSignInMethodAuthentication(
     }
     if (method) assertMethodAllowed(method, tenantId, gate.policy.identities, gate.owner.id);
   }
+  if (options.checkIndex) {
+    method ??= await lenientRecipeMethod(gate.owner, recipeUserId, userContext);
+    if (method) await assertRecipeIdentityNotIndexed(method, tenantId, userContext);
+  }
   return { gate, method };
+}
+
+export async function checkSignInMethodRefresh(userId: string, recipeUserId: RecipeUserId, tenantId: string, context: Context) {
+  const user = await SuperTokens.getUser(userId, context);
+  if (!user) return;
+  const method = user.loginMethods.find((entry) => entry.recipeUserId.getAsString() === recipeUserId.getAsString());
+  if (method && (method.recipeId !== "thirdparty" || !realProvider(method.thirdParty?.id))) return;
+  await checkSignInMethodAuthentication(userId, recipeUserId, tenantId, context, { user, checkIndex: true });
 }
 
 export async function assertSignInMethodLinkAllowed(
@@ -802,7 +974,7 @@ export async function assertNoDisconnectedSignInMethods(userId: string, userCont
 }
 
 export function assertNoPolicyInMetadata(ownerId: string, metadata: Record<string, unknown>) {
-  if (!hasSignInMethodPolicy(metadata)) return;
+  if (!hasSignInMethodPolicy(metadata) && !(retiredAnchorKey in (metadata ?? {}))) return;
   parsePolicy(ownerId, metadata ?? {});
   throw new DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED");
 }
@@ -814,7 +986,7 @@ export async function assertNoDisconnectedSignInMethodsAtInternalOwner(
   const { metadata } = options.fresh
     ? await UserMetadata.getUserMetadata(internalOwnerId, uncachedContext(userContext))
     : await PolicyMetadata.getUserMetadata(internalOwnerId, userContext);
-  if (!hasSignInMethodPolicy(metadata)) return;
+  if (!hasSignInMethodPolicy(metadata) && !(retiredAnchorKey in (metadata ?? {}))) return;
   let failure: DisconnectedSignInMethodError;
   try {
     parsePolicy(internalOwnerId, metadata ?? {});
@@ -842,8 +1014,9 @@ export async function assertNoDisconnectedSignInMethodsAtInternalOwner(
 
 function ownerIndexIds(metadata: Record<string, unknown>) {
   return Object.keys(metadata ?? {}).flatMap((key) => {
-    if (!isDisconnectedSignInMethodMetadataKey(key)) return [];
-    const hash = key.slice(key.startsWith(completionPrefix) ? completionPrefix.length : prefix.length);
+    if (!isDisconnectedSignInMethodMetadataKey(key) && !key.startsWith(reconnectPrefix)) return [];
+    const hash = key.slice(key.startsWith(completionPrefix) ? completionPrefix.length :
+      key.startsWith(reconnectPrefix) ? reconnectPrefix.length : prefix.length);
     return isHash(hash) ? [indexPrefix + hash] : [];
   });
 }
@@ -872,7 +1045,7 @@ export async function deleteUserAndSignInMethodPolicy(input: Parameters<DeleteUs
   let sawPolicy = false;
   for (const id of rows) {
     const { metadata } = await UserMetadata.getUserMetadata(id, context);
-    sawPolicy ||= hasSignInMethodPolicy(metadata);
+    sawPolicy ||= hasSignInMethodPolicy(metadata) || Object.keys(metadata ?? {}).some(isReconnectMetadataKey);
     for (const indexId of ownerIndexIds(metadata)) indexIds.add(indexId);
   }
   const result = await deleteUser(input);
@@ -881,7 +1054,7 @@ export async function deleteUserAndSignInMethodPolicy(input: Parameters<DeleteUs
       id, metadata: (await UserMetadata.getUserMetadata(id, uncachedContext(context))).metadata,
     })));
     for (const { metadata } of remaining) {
-      sawPolicy ||= hasSignInMethodPolicy(metadata);
+      sawPolicy ||= hasSignInMethodPolicy(metadata) || Object.keys(metadata ?? {}).some(isReconnectMetadataKey);
       for (const indexId of ownerIndexIds(metadata)) indexIds.add(indexId);
     }
     if (sawPolicy) {
@@ -935,6 +1108,8 @@ export async function inspectSignInMethodPolicy(input: { userId: string; tenantI
     const parsed = inspectPolicyRow(id === user?.id ? owner.id : id, literal ?? {});
     const forTenant = (identity: { tenantId: string }) => tenantId === undefined || identity.tenantId === tenantId;
     return { ownerId: id, ...parsed, intents: parsed.intents.filter(forTenant), completions: parsed.completions.filter(forTenant),
+      reconnects: readReconnectRecords(id === user?.id ? owner.id : id, literal).filter(forTenant),
+      retiredAnchor: literal?.[retiredAnchorKey],
       indexIds: ownerIndexIds(literal),
       reassociated: linked.has(id) && Object.entries(literal ?? {}).some(([key, value]) =>
         isDisconnectedSignInMethodMetadataKey(key) && (linked.get(id) === true ||
