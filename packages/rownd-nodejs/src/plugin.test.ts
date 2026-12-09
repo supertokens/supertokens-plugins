@@ -12987,6 +12987,16 @@ describe("rownd-nodejs plugin", () => {
 
         it("clears the client session when the replacement session cannot be created", async () => {
           const scenario = await startEmailChange("recover-replacement");
+          const repository = await import("./supertokens-repository");
+          const { account, targetEmail } = scenario;
+          // Other cases drive the account swap. Here the failure starts after the email change commits.
+          const complete = vi.spyOn(repository, "completePendingEmailVerification").mockImplementation(async (input) => {
+            expect(input.sessionHandle).toBe(account.sessionHandle);
+            expect(await Passwordless.updateUser({ recipeUserId: account.recipeUserId, email: targetEmail })).toMatchObject({ status: "OK" });
+            await Session.revokeAllSessionsForUser(account.userId, true);
+            return { userId: account.userId, recipeUserId: account.recipeUserId,
+              initiatingSessionHandle: account.sessionHandle, replaceSession: true };
+          });
           let replacementAttempted = false;
           vi.spyOn(Session, "createNewSession").mockImplementation(async () => {
             replacementAttempted = true;
@@ -13005,7 +13015,8 @@ describe("rownd-nodejs plugin", () => {
             scenario.account.userId,
             "email change completed; sign in again with the verified email",
           );
-          expect(revokeAll).toHaveBeenCalledTimes(3);
+          expect(complete).toHaveBeenCalledOnce();
+          expect(revokeAll).toHaveBeenCalledTimes(2);
           const user = await SuperTokens.getUser(scenario.account.userId);
           expect(
             user?.loginMethods
