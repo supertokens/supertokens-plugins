@@ -26,6 +26,7 @@ from supertokens_python.recipe.usermetadata import asyncio as metadata
 from supertokens_python.types.base import AccountInfoInput
 
 from conftest import auth_headers, make_client, reset_st, session_headers
+from supertokens_rownd import reconcile_user
 from supertokens_rownd import disconnected_sign_in_identities as policy
 from supertokens_rownd import session_authentication as authentication
 from supertokens_rownd.constants import PASSWORDLESS_RECEIPT_BINDING
@@ -152,6 +153,57 @@ async def test_reconnect_requires_a_marked_verified_subject_and_the_correct_fres
     assert _google(client, link=False).json()["user"]["id"] == alias
     _denied(_google(client, kept_headers, marker=marker), "SIGN_IN_METHOD_RECONNECT_NOT_FOUND")
     assert _disconnect(client, kept_headers, alias, marker["method_id"]).json() == {"status": "OK", "signed_out": True}
+
+
+@pytest.mark.parametrize("connected_account", [(True, "dual-write", False)], indirect=True)
+@pytest.mark.parametrize("changed_email", [False, True], ids=["noop", "changed-email"])
+async def test_migrate_is_session_only_after_retired_anchor_reconnect(
+    connected_account, rownd_client, monkeypatch, changed_email,
+):
+    from supertokens_rownd import plugin_implementation, supertokens_repository
+
+    client, owner, alias, email, old_recipe, _, _ = connected_account
+    marker, headers = await _disconnect_and_sign_in(client, alias, email)
+    assert _google(client, headers, marker=marker).json()["status"] == "OK"
+    profile = {
+        "state": "enabled",
+        "data": {"user_id": alias, "email": email, "google_id": _subject(alias)},
+        "verified_data": {"email": True, "google_id": _subject(alias)},
+    }
+    await metadata.update_user_metadata(owner, {"original_rownd_user": profile, "rownd_migration_complete": True})
+    rownd_client.user_id = alias
+    rownd_client.user_info = {
+        **profile, "data": {**profile["data"], "email": f"changed-{email}" if changed_email else email},
+    }
+    before = {id_: (await metadata.get_user_metadata(id_)).metadata for id_ in (owner, alias)}
+    assert "rownd_retired_primary_anchor" in before[owner]
+    assert not any(policy.has_sign_in_method_policy(raw) for raw in before.values())
+    user = await get_user(alias)
+    assert user is not None
+    writes = AsyncMock(wraps=metadata.update_user_metadata)
+    republish = AsyncMock(wraps=plugin_implementation.republish_after_migration)
+    replan = AsyncMock(wraps=supertokens_repository.migrate_rownd_user_and_create_session)
+    consolidated = AsyncMock(wraps=plugin_implementation._resolve_consolidated_owner)
+    monkeypatch.setattr(metadata, "update_user_metadata", writes)
+    monkeypatch.setattr(plugin_implementation, "republish_after_migration", republish)
+    monkeypatch.setattr(supertokens_repository, "migrate_rownd_user_and_create_session", replan)
+    monkeypatch.setattr(plugin_implementation, "_resolve_consolidated_owner", consolidated)
+
+    response = client.post("/auth/plugin/rownd/migrate", headers=auth_headers("rownd-jwt"))
+    assert response.status_code == 200 and response.json() == {"status": "OK"}, response.text
+    session = await _session(auth_headers(response.headers["st-access-token"]))
+    assert session.get_user_id() == alias and session.get_recipe_user_id() != old_recipe
+    assert any(method.recipe_user_id == session.get_recipe_user_id() and "public" in method.tenant_ids
+               for method in user.login_methods)
+    updated = await get_user(alias)
+    assert updated is not None and updated.to_json() == user.to_json()
+    replan.assert_not_awaited()
+    consolidated.assert_not_awaited()
+    republish.assert_not_awaited()
+    writes.assert_not_awaited()
+    assert {id_: (await metadata.get_user_metadata(id_)).metadata for id_ in (owner, alias)} == before
+    result = await reconcile_user(rownd_user_id=alias, dry_run=True)
+    assert result["status"] == "BLOCKED" and result["error_code"] == "DISCONNECT_RESTORATION_BLOCKED"
 
 
 @pytest.mark.parametrize("connected_account", [(False, "canonical", False)], indirect=True)

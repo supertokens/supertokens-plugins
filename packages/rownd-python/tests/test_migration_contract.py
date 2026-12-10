@@ -239,7 +239,7 @@ async def invoke_migration(
     from supertokens_rownd import mapped_session, migration_plan
 
     monkeypatch.setattr(migration_plan, "read_completed_migration", AsyncMock(return_value=None))
-    monkeypatch.setattr(mapped_session, "has_mapped_disconnect_policy", AsyncMock(return_value=False))
+    monkeypatch.setattr(mapped_session, "mapped_restoration_block", AsyncMock(return_value=None))
     monkeypatch.setattr(implementation, "assert_source_not_superseded_in_phase", AsyncMock())
     monkeypatch.setattr(implementation, "resolve_consolidated_token_owner", AsyncMock(return_value=None))
 
