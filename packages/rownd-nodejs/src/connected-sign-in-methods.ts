@@ -3,6 +3,10 @@ import SuperTokens from "supertokens-node";
 import Multitenancy from "supertokens-node/recipe/multitenancy";
 import Session from "supertokens-node/recipe/session";
 import ThirdParty from "supertokens-node/recipe/thirdparty";
+// eslint-disable-next-line no-restricted-imports -- only the SDK exposes its effective provider merge rules
+import { mergeProvidersFromCoreAndStatic } from "supertokens-node/lib/build/recipe/thirdparty/providers/configUtils";
+// eslint-disable-next-line no-restricted-imports -- no public API exposes static provider inputs
+import ThirdPartyRecipeExport from "supertokens-node/lib/build/recipe/thirdparty/recipe";
 // No public API exposes the app's passwordless contactMethod/flowType.
 // eslint-disable-next-line no-restricted-imports -- unwrapped with cjsDefaultExport below
 import PasswordlessRecipeExport from "supertokens-node/lib/build/recipe/passwordless/recipe";
@@ -18,8 +22,10 @@ import { RowndSignInMethodError } from "./errors";
 import type { RowndPluginNormalisedConfig } from "./types";
 import { cjsDefaultExport } from "./cjs-interop";
 import { clearSuperTokensCoreCallCache, isRecord, type JsonRecord } from "./utils";
+import { PUBLIC_TENANT_ID } from "./constants";
 
 const PasswordlessRecipe = cjsDefaultExport(PasswordlessRecipeExport);
+const ThirdPartyRecipe = cjsDefaultExport(ThirdPartyRecipeExport);
 
 export type ConnectedSignInMethod = {
   id: string;
@@ -201,7 +207,7 @@ export async function listConnectedSignInMethods(input: ConnectedSignInMethodInp
     const providers = new Map<string, Promise<boolean>>();
     for (const record of disconnected) {
       const { identityHash, providerId } = record;
-      const linked = state.user.loginMethods.some((method) => isRealSSO(method) &&
+      const linked = state.user.loginMethods.some((method) => method.tenantIds.includes(state.tenantId) && isRealSSO(method) &&
         ssoIdentityHash(state.tenantId, method.thirdParty!) === identityHash);
       let reason = retainedFactorBlockReason(state) ?? reauthReason;
       if (!reason) {
@@ -229,9 +235,15 @@ async function reconnectProviderAvailable(tenantId: string, providerId: string, 
   try {
     return (await ThirdParty.getProvider(tenantId, providerId, undefined, context))?.type === "oauth2";
   } catch (error) {
-    // Providers with multiple clients can require a client type when instantiated.
-    if (error instanceof Error && error.message === "please provide exactly one client config or pass clientType or tenantId") return true;
-    throw error;
+    if (!(error instanceof Error) || error.message !== "please provide exactly one client config or pass clientType or tenantId") throw error;
+    // Both OAuth2 and SAML can require a client type. Resolve one configured client to check the actual provider type.
+    const tenant = await Multitenancy.getTenant(tenantId, context);
+    if (!tenant) return false;
+    const providers = mergeProvidersFromCoreAndStatic(tenant.thirdParty.providers,
+      ThirdPartyRecipe.getInstanceOrThrowError().providers, tenantId === PUBLIC_TENANT_ID);
+    const clientType = providers.find(({ config }) => config.thirdPartyId === providerId)?.config.clients
+      ?.find((client) => client.clientType !== undefined)?.clientType;
+    return clientType !== undefined && (await ThirdParty.getProvider(tenantId, providerId, clientType, context))?.type === "oauth2";
   }
 }
 

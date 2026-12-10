@@ -31,6 +31,7 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
   let recordedCoreGets: string[] | undefined;
   let interruptCoreRequest: ((path: string, method: string) => void) | undefined;
   const origin = "http://localhost:3001/auth";
+  const providerClients = ["web", "native"].map((clientType) => ({ clientType, clientId: clientType, clientSecret: "test" }));
 
   beforeAll(async () => {
     coreFixture = await startConnectedSignInMethodsCore();
@@ -47,7 +48,7 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
       appInfo: { appName: "Connected methods", apiDomain: "http://localhost:3001", websiteDomain: "http://localhost:3000" },
       recipeList: [AccountLinking.init({ shouldDoAutomaticAccountLinking: async () => ({ shouldAutomaticallyLink: false }) }),
         Session.init(), UserMetadata.init(), UserRoles.init(), EmailVerification.init({ mode: "OPTIONAL" }),
-        Passwordless.init({ contactMethod: "EMAIL", flowType: "MAGIC_LINK" }), ThirdParty.init({ signInAndUpFeature: { providers: ["google", "budget-sso"].map((thirdPartyId) => ({
+        Passwordless.init({ contactMethod: "EMAIL", flowType: "MAGIC_LINK" }), ThirdParty.init({ signInAndUpFeature: { providers: [...["google", "budget-sso"].map((thirdPartyId) => ({
           config: { thirdPartyId, thirdPartyImplementation: "custom", authorizationEndpoint: "https://provider.invalid/authorize",
             tokenEndpoint: "https://provider.invalid/token", userInfoEndpoint: "https://provider.invalid/user",
             clients: [{ clientId: "test", clientSecret: "test" }] },
@@ -57,7 +58,11 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
               thirdPartyUserId: oAuthTokens.subject!, email: { id: oAuthTokens.email!, isVerified: true }, rawUserInfoFromProvider: {},
             }) };
           },
-        })) } })],
+        })), ...["saml", "custom"].map((thirdPartyImplementation) => ({
+          config: { thirdPartyId: `${thirdPartyImplementation}-multi`, thirdPartyImplementation,
+            authorizationEndpoint: "https://provider.invalid/authorize", tokenEndpoint: "https://provider.invalid/token",
+            userInfoEndpoint: "https://provider.invalid/user", clients: providerClients },
+        }))] } })],
       experimental: { plugins: [init({ rowndAppId: "connected-methods-test", connectedSignInMethods: { enabled: true },
         appConfig: { signInMethods: [{ method: "email" }, { method: "google" }] } })] },
     });
@@ -100,12 +105,12 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     return { token, response, session: await Session.getSessionWithoutRequestResponse(token, undefined, { checkDatabase: true }) };
   }
 
-  async function fixture() {
+  async function fixture(providerId = "google") {
     const rowndId = `rownd-${randomUUID()}`;
     const subject = randomUUID();
     const oldEmail = `${randomUUID()}@old.example.com`;
     const email = `${randomUUID()}@new.example.com`;
-    const provider = await ThirdParty.manuallyCreateOrUpdateUser("public", "google", subject, oldEmail, false);
+    const provider = await ThirdParty.manuallyCreateOrUpdateUser("public", providerId, subject, oldEmail, false);
     if (provider.status !== "OK") throw new Error("Provider seed failed");
     const internalId = provider.recipeUserId.getAsString();
     expect(await AccountLinking.createPrimaryUser(provider.recipeUserId)).toMatchObject({ status: "OK" });
@@ -151,6 +156,43 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
 
   const reason = (value: string) => ({ status: "SIGN_IN_UP_NOT_ALLOWED", reason: value });
   const disconnectedReason = reason("SIGN_IN_METHOD_DISCONNECTED");
+
+  it("denies marked reconnect when the session-tenant provider lookup throws", async () => {
+    const f = await fixture();
+    const reconnect = await disconnect(f);
+    const retained = await emailSignIn(f.email);
+    const recipe = ThirdPartyRecipe.getInstanceOrThrowError().recipeInterfaceImpl;
+    const lookup = recipe.getProvider.bind(recipe);
+    const provider = vi.spyOn(recipe, "getProvider").mockImplementationOnce(lookup)
+      .mockRejectedValueOnce(new Error("Could not find client config"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const response = await googleSignIn(f, retained.token, { reconnect, fdi: "3.1" });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(reason("SIGN_IN_METHOD_RECONNECT_INVALID_REQUEST"));
+      expect(response.headers.get("st-access-token")).toBeNull();
+      expect(provider).toHaveBeenNthCalledWith(2, expect.objectContaining({ tenantId: "public", thirdPartyId: "google" }));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('"event":"rownd_reconnect_denied"'));
+      expect(await Session.getSessionInformation(retained.session.getHandle())).toBeDefined();
+    } finally {
+      provider.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it.each([
+    ["saml-multi", false],
+    ["custom-multi", true],
+  ] as const)("lists the multi-client provider %s with can_reconnect=%s", async (providerId, available) => {
+    const f = await fixture(providerId);
+    const { method_id } = await disconnect(f);
+    const retained = await emailSignIn(f.email);
+    const { methods } = await listFor(retained.token);
+    expect(methods.find((method: { id: string }) => method.id === method_id)).toMatchObject({
+      disconnected: true, can_reconnect: available,
+      ...(!available ? { reconnect_block_reason: "SIGN_IN_METHOD_PROVIDER_UNAVAILABLE" } : {}),
+    });
+  });
 
   async function seedPreviouslyIssuedSession(recipeUserId: ReturnType<typeof SuperTokens.convertToRecipeUserId>) {
     const policy = await import("./disconnected-sign-in-identities");

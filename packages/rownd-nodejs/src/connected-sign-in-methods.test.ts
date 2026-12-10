@@ -317,6 +317,17 @@ describe("connected sign-in method management", () => {
     expect(Session.revokeAllSessionsForUser).not.toHaveBeenCalled();
   });
 
+  it("does not show reconnect as pending for a matching recipe linked only in another tenant", async () => {
+    const request = await body();
+    user.loginMethods[0].tenantIds = ["other"];
+    records.push({ version: 1, userId: "owner", tenantId: "public", recipeUserId: "owner", providerId: "google", identityHash: googleHash, completed: true });
+
+    const listed = await listConnectedSignInMethods({ ...input, includeDisconnected: true });
+    const method = listed.methods.find((entry) => entry.id === request.method_id);
+    expect(method).toMatchObject({ disconnected: true });
+    expect(method).not.toHaveProperty("pending_reconnect");
+  });
+
   it("fails closed if the retained canonical method changes after the checkpoint", async () => {
     vi.mocked(recordDisconnectedSignInMethod).mockImplementationOnce(async () => { user.loginMethods[1].email = "changed@example.com"; });
     await expect(disconnectConnectedSignInMethod({ ...input, body: await body() })).rejects.toMatchObject({ httpStatus: 409 });

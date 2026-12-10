@@ -1407,17 +1407,24 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   }
                   // The SDK resolves the provider before pinning the tenant to
                   // the session. Reconnect must verify with that tenant's client.
-                  const reconnectProvider = marker && await input.options.recipeImplementation.getProvider({
-                    tenantId: input.tenantId, thirdPartyId: input.provider.id,
-                    clientType: isRecord(body) && typeof body.clientType === "string" ? body.clientType : undefined,
-                    userContext: operationContext,
-                  });
-                  if (marker && (!reconnectProvider || reconnectProvider.type !== "oauth2")) {
-                    const reason = "SIGN_IN_METHOD_RECONNECT_INVALID_REQUEST";
-                    logReconnectDenial(attempt, reason);
-                    return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason };
+                  let reconnectProvider: typeof input.provider | undefined;
+                  if (marker) {
+                    try {
+                      reconnectProvider = await input.options.recipeImplementation.getProvider({
+                        tenantId: input.tenantId, thirdPartyId: input.provider.id,
+                        clientType: isRecord(body) && typeof body.clientType === "string" ? body.clientType : undefined,
+                        userContext: operationContext,
+                      });
+                    } catch {
+                      reconnectProvider = undefined;
+                    }
+                    if (reconnectProvider?.type !== "oauth2") {
+                      const reason = "SIGN_IN_METHOD_RECONNECT_INVALID_REQUEST";
+                      logReconnectDenial(attempt, reason);
+                      return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason };
+                    }
                   }
-                  let provider = withAppleJwksRetry(reconnectProvider || input.provider);
+                  let provider = withAppleJwksRetry(reconnectProvider ?? input.provider);
                   if ((marker || (input.session && input.shouldTryLinkingWithSessionUser !== false)) && provider.type === "oauth2") {
                     const oauthProvider = provider;
                     provider = { ...oauthProvider, getUserInfo: async (providerInput: Parameters<typeof oauthProvider.getUserInfo>[0]) => {
