@@ -350,3 +350,37 @@ async def test_disconnected_list_checks_reconnect_eligibility_in_order(
     row = next(row for row in (await account.list_methods(include_disconnected=True))["methods"] if row["kind"] == "sso")
     assert not row["can_reconnect"] and row["reconnect_block_reason"] == reason
     assert provider.await_count == int(pending is False and retained and fresh)
+
+
+@pytest.mark.parametrize("linked_tenants", [["other"], [TENANT]], ids=["other-tenant", "session-tenant"])
+async def test_pending_reconnect_requires_linked_method_in_session_tenant(account, linked_tenants):
+    await account.disconnect()
+    account.sso.tenant_ids = linked_tenants
+    account.user.login_methods.append(account.sso)
+    row = next(row for row in (await account.list_methods(include_disconnected=True))["methods"] if row["kind"] == "sso")
+    assert row["disconnected"] and row["can_reconnect"]
+    assert ("pending_reconnect" in row) is (TENANT in linked_tenants)
+
+
+@pytest.mark.parametrize("provider_type,available", [("oauth2", True), ("saml", False)])
+async def test_ambiguous_client_reconnect_availability_checks_provider_type(monkeypatch, provider_type, available):
+    from supertokens_python.recipe.thirdparty import ProviderClientConfig, ProviderConfig, ProviderInput, ThirdPartyRecipe
+    from supertokens_python.recipe.thirdparty.exceptions import ClientTypeNotFoundError
+
+    provider_id = "custom-provider"
+    static = ProviderInput(ProviderConfig(third_party_id=provider_id, clients=[
+        ProviderClientConfig(client_type="web", client_id="web-id"),
+        ProviderClientConfig(client_type="native", client_id="native-id"),
+    ]))
+    monkeypatch.setattr(ThirdPartyRecipe, "get_instance", lambda: SimpleNamespace(providers=[static]))
+    monkeypatch.setattr(management, "is_recipe_initialized", lambda _: True)
+    monkeypatch.setattr(management.multitenancy, "get_tenant", AsyncMock(
+        return_value=SimpleNamespace(third_party_providers=[]),
+    ))
+    get_provider = AsyncMock(side_effect=[
+        ClientTypeNotFoundError("please provide exactly one client config or pass clientType or tenantId"),
+        SimpleNamespace(provider_type=provider_type),
+    ])
+    monkeypatch.setattr(management.thirdparty, "get_provider", get_provider)
+    assert await management._reconnect_provider_available(TENANT, provider_id, {}) is available
+    assert get_provider.await_count == 2

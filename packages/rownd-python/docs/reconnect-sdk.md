@@ -7,8 +7,11 @@ Verified against the installed `supertokens-python==0.31.3` from `uv.lock`.
   link flag to `False` at FDI ≥ 3.1 and returns `None` below it. An explicit `True`
   requires a session before the plugin runs; the route then pins the tenant to the
   session. The marked override re-resolves the OAuth2 provider and client in that
-  tenant before either code exchange or token verification. A Python
-  `ClientTypeNotFoundError` at that second lookup is an invalid reconnect request.
+  tenant before either code exchange or token verification. A failed second lookup
+  (including `ClientTypeNotFoundError`) logs `rownd_reconnect_denied` and returns
+  `SIGN_IN_METHOD_RECONNECT_INVALID_REQUEST`, like Node. Provider availability
+  for list rows resolves a configured client when selection is ambiguous so
+  multi-client SAML is still unavailable.
 - `recipe/thirdparty/api/implementation.py` verifies the provider, locates the
   authenticating user, runs preflight and calls `sign_in_up`. Authorization runs in
   `get_user_info`, before lookup, tenant association or SDK linking checks.
@@ -42,6 +45,10 @@ Verified against the installed `supertokens-python==0.31.3` from `uv.lock`.
   `refresh_session` returns. An unauthorized refresh sends the SDK's normal
   clearing headers/cookies, not new credentials. Ordinary session reads are
   unchanged.
+- `/plugin/rownd/migrate` treats a retired anchor like disconnect policy for
+  restoration purposes. An existing mapping can get a session for an eligible
+  recipe; when only the anchor remains, the route does not replan or republish.
+  New migration and administrative reconciliation stay blocked.
 
 ## Mixed-version regression test
 

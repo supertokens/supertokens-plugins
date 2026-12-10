@@ -192,7 +192,8 @@ async def test_link_hooks_grant_only_the_authorized_primary_and_recipe(authoriza
     original.assert_not_awaited()
 
 
-async def test_marked_api_uses_the_session_tenant_provider_and_client(authorization, monkeypatch):
+@pytest.mark.parametrize("untyped_error", [False, True], ids=["sdk-client-type", "untyped-provider-error"])
+async def test_marked_api_uses_the_session_tenant_provider_and_client(authorization, monkeypatch, caplog, untyped_error):
     from supertokens_python.recipe.thirdparty.exceptions import ClientTypeNotFoundError
     from supertokens_python.recipe.thirdparty.interfaces import SignInUpNotAllowed
     from supertokens_rownd.reconnect_sign_in_method import ReconnectMarker
@@ -233,9 +234,17 @@ async def test_marked_api_uses_the_session_tenant_provider_and_client(authorizat
     assert get_provider.await_args.args[:3] == ("google", "native", "public")
     assert authorize.await_args.args[2:4] == (IDENTITY, marker)
 
-    get_provider.side_effect = ClientTypeNotFoundError("test client isn't configured for the session tenant")
+    caplog.clear()
+    get_provider.side_effect = (
+        RuntimeError("session tenant provider lookup failed") if untyped_error
+        else ClientTypeNotFoundError("test client isn't configured for the session tenant")
+    )
     result = await api.sign_in_up_post(wrong_tenant, None, {}, authorization.session, True, "public", options, {})
-    assert isinstance(result, SignInUpNotAllowed) and result.reason == reconnect.INVALID_REQUEST
+    assert isinstance(result, SignInUpNotAllowed) and result.to_json() == {
+        "status": "SIGN_IN_UP_NOT_ALLOWED", "reason": reconnect.INVALID_REQUEST,
+    }
+    [denial] = [json.loads(entry.message) for entry in caplog.records if "rownd_reconnect_denied" in entry.message]
+    assert denial["code"] == reconnect.INVALID_REQUEST and denial["tenantId"] == "public"
     correct_tenant.get_user_info.assert_awaited_once()
 
 

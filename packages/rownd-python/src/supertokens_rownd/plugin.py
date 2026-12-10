@@ -73,7 +73,6 @@ from supertokens_python.recipe.session import asyncio as session_asyncio
 from supertokens_python.recipe.session.claims import BooleanClaim
 from supertokens_python.recipe.session.exceptions import UnauthorisedError
 from supertokens_python.recipe.session.interfaces import RecipeInterface as SessionRecipeInterface
-from supertokens_python.recipe.thirdparty.exceptions import ClientTypeNotFoundError
 from supertokens_python.recipe.thirdparty.interfaces import (
     APIInterface as ThirdPartyAPIInterface,
     APIOptions as ThirdPartyAPIOptions,
@@ -1941,7 +1940,7 @@ def _thirdparty_api_override(config: RowndPluginConfig):
                     resolved_provider = await api_options.recipe_implementation.get_provider(
                         provider.id, client_type if isinstance(client_type, str) else None, tenant_id, context,
                     )
-                except ClientTypeNotFoundError:
+                except Exception:
                     resolved_provider = None
                 if resolved_provider is None or resolved_provider.provider_type != "oauth2":
                     attempt.denied(INVALID_REQUEST)

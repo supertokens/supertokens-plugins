@@ -10,6 +10,8 @@ from supertokens_python.recipe.passwordless.recipe import PasswordlessRecipe
 from supertokens_python.recipe.session import SessionContainer, asyncio as session_api
 from supertokens_python.recipe.thirdparty import asyncio as thirdparty
 from supertokens_python.recipe.thirdparty.exceptions import ClientTypeNotFoundError
+from supertokens_python.recipe.thirdparty.providers.config_utils import merge_providers_from_core_and_static
+from supertokens_python.recipe.thirdparty.recipe import ThirdPartyRecipe
 from supertokens_python.recipe.thirdparty.types import ThirdPartyInfo
 from supertokens_python.types import LoginMethod, User
 from supertokens_python.types.base import UserContext
@@ -261,7 +263,8 @@ async def list_connected_sign_in_methods(
     methods: JsonList = [*_method_rows(state, reauth_reason, {record["identityHash"] for record in disconnected})]
     if include_disconnected:
         providers: dict[str, bool] = {}
-        linked = {state.sso_hash(provider) for method in state.user.login_methods if (provider := _real_sso(method))}
+        linked = {state.sso_hash(provider) for method in state.user.login_methods
+                  if state.tenant_id in method.tenant_ids and (provider := _real_sso(method))}
         pending = {entry["identityHash"] for entry in reconnect.attempts}
         for record in disconnected:
             hash_, provider_id = record["identityHash"], record["providerId"]
@@ -298,10 +301,21 @@ async def _reconnect_provider_available(tenant_id: str, provider_id: str, contex
         provider = await thirdparty.get_provider(tenant_id, provider_id, user_context=context)
         return provider is not None and provider.provider_type == "oauth2"
     except ClientTypeNotFoundError as error:
-        # A registered multi-client provider can require clientType during instantiation.
-        if error.message == "please provide exactly one client config or pass clientType or tenantId":
-            return True
-        raise
+        if error.message != "please provide exactly one client config or pass clientType or tenantId":
+            raise
+        # Both OAuth2 and SAML can require a client type; resolve one configured client.
+        tenant = await multitenancy.get_tenant(tenant_id, context)
+        if tenant is None:
+            return False
+        providers = merge_providers_from_core_and_static(
+            tenant.third_party_providers, ThirdPartyRecipe.get_instance().providers, tenant_id == PUBLIC_TENANT_ID,
+        )
+        clients = next((provider.config.clients for provider in providers if provider.config.third_party_id == provider_id), None)
+        client_type = next((client.client_type for client in clients or [] if client.client_type is not None), None)
+        if client_type is None:
+            return False
+        provider = await thirdparty.get_provider(tenant_id, provider_id, client_type, context)
+        return provider is not None and provider.provider_type == "oauth2"
 
 
 def _matches_method_id(state: _State, method: LoginMethod, method_id: str) -> bool:
