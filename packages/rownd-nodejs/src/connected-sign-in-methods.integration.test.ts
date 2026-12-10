@@ -17,10 +17,13 @@ import { getUserContext } from "supertokens-node/lib/build/utils";
 import Multitenancy from "supertokens-node/recipe/multitenancy";
 import { init } from "./plugin";
 import { getPluginConfig } from "./config";
-import { assertNoDisconnectedSignInMethods, assertSignInIdentityNotIndexed, getDisconnectedSignInMethods, inspectSignInMethodPolicy,
+import { assertNoDisconnectedSignInMethods, assertSignInIdentityNotIndexed, getDisconnectedSignInMethods, hasSignInMethodPolicy, inspectSignInMethodPolicy,
   isDisconnectedSignInMethodMetadataKey, publishSignInMethodPolicy, repairSignInMethodPolicy } from "./disconnected-sign-in-identities";
 import { republishAfterMigration } from "./canonical-republish";
-import { setRowndTokenValidator } from "./rownd-repository";
+import { setRowndClient, setRowndTokenValidator } from "./rownd-repository";
+import { getAdministrativeRepairMetadata } from "./migration-admin-email";
+import { authenticateRowndMigration } from "./migration-email";
+import { discoverMigrationById, planMigration } from "./migration-plan";
 import { configureConnectedSignInMethodsTestLicense, startConnectedSignInMethodsCore } from "./connected-sign-in-methods-core.test-fixture";
 
 describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
@@ -594,6 +597,65 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     } finally {
       setRowndTokenValidator(undefined);
     }
+  });
+
+  it.each([["NOOP", false], ["PLAN", true]] as const)(
+    "migrates only the mapped session after a completed reconnect with a %s plan", async (expectedPlan, changedEmail) => {
+      const f = await fixture();
+      const reconnect = await disconnect(f);
+      const retained = await emailSignIn(f.email);
+      expect(await (await googleSignIn(f, retained.token, { reconnect, fdi: "3.1" })).json()).toMatchObject({ status: "OK" });
+      const profile = {
+        state: "enabled", auth_level: "verified", data: { user_id: f.rowndId, google_id: f.subject, email: f.email },
+        verified_data: { google_id: f.subject, email: true },
+      };
+      if (changedEmail) {
+        // A legacy migrated profile can lack the canonical pointer, requiring an email repair plan.
+        await UserMetadata.updateUserMetadata(f.internalId, { original_rownd_user: profile, rownd_email_recipe_user_ids: null });
+      }
+      const before = (await UserMetadata.getUserMetadata(f.internalId)).metadata;
+      const user = (await SuperTokens.getUser(f.rowndId))!.toJson();
+      expect(before).toHaveProperty("rownd_retired_primary_anchor");
+      expect(hasSignInMethodPolicy(before)).toBe(false);
+      const fetchUserInfo = async () => ({ ...profile, data: { ...profile.data, email: changedEmail ? f.oldEmail : f.email } });
+      const config = getPluginConfig()!;
+      const previousSecret = config.rowndAppSecret;
+      config.rowndAppSecret = "test-migration-secret";
+      setRowndClient({ fetchUserInfo, validateToken: async () => ({ user_id: f.rowndId }) });
+      setRowndTokenValidator(async () => ({ user_id: f.rowndId }));
+      const writes = vi.spyOn(UserMetadata, "updateUserMetadata");
+      const planner = vi.spyOn(await import("./migration-plan"), "planMigration");
+      try {
+        const { source } = await authenticateRowndMigration("test-rownd-token", "public", {});
+        expect(planMigration(await discoverMigrationById(f.rowndId, "public", {}), source!).status).toBe(expectedPlan);
+        planner.mockClear();
+        const response = await request(`${origin}/plugin/rownd/migrate`, {
+          method: "POST", headers: { authorization: "Bearer test-rownd-token", "st-auth-mode": "header" },
+        });
+        expect(await response.json()).toEqual({ status: "OK" });
+        expect(response.status).toBe(200);
+        const session = await Session.getSessionWithoutRequestResponse(response.headers.get("st-access-token")!);
+        expect(session.getUserId()).toBe(f.rowndId);
+        expect((await SuperTokens.getUser(f.rowndId))?.toJson()).toEqual(user);
+        expect(planner).not.toHaveBeenCalled();
+        expect(writes).not.toHaveBeenCalled();
+        expect((await UserMetadata.getUserMetadata(f.internalId)).metadata).toEqual(before);
+      } finally {
+        config.rowndAppSecret = previousSecret;
+        setRowndClient(undefined);
+        planner.mockRestore();
+        writes.mockRestore();
+      }
+    },
+  );
+
+  it("blocks administrative email repair after a completed reconnect", async () => {
+    const f = await fixture();
+    const reconnect = await disconnect(f);
+    const retained = await emailSignIn(f.email);
+    expect(await (await googleSignIn(f, retained.token, { reconnect, fdi: "3.1" })).json()).toMatchObject({ status: "OK" });
+    await expect(getAdministrativeRepairMetadata(f.rowndId, f.rowndId, {}))
+      .rejects.toMatchObject({ code: "DISCONNECT_RESTORATION_BLOCKED" });
   });
 
   it("fails closed on an owner lookup outage, but lets operators erase only a confirmed deleted owner", async () => {

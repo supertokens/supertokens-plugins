@@ -743,6 +743,10 @@ export function hasSignInMethodPolicy(metadata: Record<string, unknown>) {
   return Object.keys(metadata ?? {}).some(isDisconnectedSignInMethodMetadataKey);
 }
 
+export function blocksSignInMethodRestoration(metadata: Record<string, unknown>) {
+  return hasSignInMethodPolicy(metadata) || retiredAnchorKey in (metadata ?? {});
+}
+
 async function lenientOwner(id: string, userContext: Context | undefined, user?: User) {
   const mapping = await SuperTokens.getUserIdMapping({ userId: id, userIdType: "EXTERNAL", userContext });
   return { id: mapping.status === "OK" ? mapping.superTokensUserId : id, user,
@@ -946,7 +950,7 @@ export async function assertSignInMethodLinkAllowed(
 export async function assertStandaloneLinkCandidateHasNoPolicy(recipeId: string, context?: Context): Promise<RowndMetadata> {
   const check = async (id: string) => {
     const { metadata } = await UserMetadata.getUserMetadata(id, context);
-    if (hasSignInMethodPolicy(metadata)) throw new DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED");
+    if (blocksSignInMethodRestoration(metadata)) throw new DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED");
     return (metadata || {}) as RowndMetadata;
   };
   // A detached mapped anchor can still carry policy written by internal-only builds.
@@ -990,7 +994,7 @@ export async function assertNoDisconnectedSignInMethods(userId: string, userCont
 }
 
 export function assertNoPolicyInMetadata(ownerId: string, metadata: Record<string, unknown>) {
-  if (!hasSignInMethodPolicy(metadata) && !(retiredAnchorKey in (metadata ?? {}))) return;
+  if (!blocksSignInMethodRestoration(metadata)) return;
   parsePolicy(ownerId, metadata ?? {});
   throw new DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED");
 }
@@ -1002,7 +1006,7 @@ export async function assertNoDisconnectedSignInMethodsAtInternalOwner(
   const { metadata } = options.fresh
     ? await UserMetadata.getUserMetadata(internalOwnerId, uncachedContext(userContext))
     : await PolicyMetadata.getUserMetadata(internalOwnerId, userContext);
-  if (!hasSignInMethodPolicy(metadata) && !(retiredAnchorKey in (metadata ?? {}))) return;
+  if (!blocksSignInMethodRestoration(metadata)) return;
   let failure: DisconnectedSignInMethodError;
   try {
     parsePolicy(internalOwnerId, metadata ?? {});

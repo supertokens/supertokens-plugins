@@ -26,6 +26,7 @@ import { RowndEmailChangeError, RowndLegacyUserNotFoundError, RowndPluginError, 
 import { assertConnectedSignInMethodsEnabled, connectedSignInMethodsAreAvailable, disconnectConnectedSignInMethod, listConnectedSignInMethods } from "./connected-sign-in-methods";
 import {
   assertNoPolicyInMetadata,
+  blocksSignInMethodRestoration,
   DisconnectedSignInMethodError,
   hasSignInMethodPolicy,
   isLoginMethodAllowedByPolicyGate,
@@ -427,13 +428,15 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
       if (discoveryHasDisconnectPolicy(discovery)) {
         if (discovery.mapping.status === "OK" && discovery.user) {
           telemetry.stage = "completed_mapping_lookup";
-          republish = () => republishAfterMigration({
-            userId: rowndUserId!, userContext: resolved.userContext, config: resolved.config, telemetry,
-          });
+          if (migrationPolicyMetadata(discovery).rows.some(hasSignInMethodPolicy)) {
+            republish = () => republishAfterMigration({
+              userId: rowndUserId!, userContext: resolved.userContext, config: resolved.config, telemetry,
+            });
+          }
           await migrateExistingMappedUser({
             rowndUserId, tenantId, appVariantId, req, res,
             config: resolved.config, userContext: resolved.userContext, telemetry,
-            beforeSessionCreate: resolved.config.metadataMode === "canonical"
+            beforeSessionCreate: republish && resolved.config.metadataMode === "canonical"
               ? async () => {
                 republished = true;
                 await republish!();
@@ -442,7 +445,7 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
           });
           telemetry.sessionCreated = true;
           telemetry.canonicalRowndUserId = rowndUserId;
-          if (!republished) {
+          if (republish && !republished) {
             republished = true;
             await republish();
           }
@@ -673,19 +676,20 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
   };
 }
 
-function discoveryHasDisconnectPolicy(discovery: Awaited<ReturnType<typeof discoverMigrationById>>) {
+function migrationPolicyMetadata(discovery: Awaited<ReturnType<typeof discoverMigrationById>>) {
   const ownerId = discovery.mapping.status === "OK" ? discovery.mapping.superTokensUserId : discovery.user?.id ?? discovery.sourceId;
-  for (const id of new Set([ownerId, discovery.sourceId, discovery.user?.id ?? discovery.sourceId])) {
-    if (hasSignInMethodPolicy(discovery.metadataById.get(id) ?? {})) return true;
-  }
-  return false;
+  const rows = [...new Set([ownerId, discovery.sourceId, discovery.user?.id ?? discovery.sourceId])]
+    .map((id) => discovery.metadataById.get(id) ?? {});
+  return { ownerId, rows };
+}
+
+function discoveryHasDisconnectPolicy(discovery: Awaited<ReturnType<typeof discoverMigrationById>>) {
+  return migrationPolicyMetadata(discovery).rows.some(blocksSignInMethodRestoration);
 }
 
 function assertNoMigrationDisconnectPolicy(discovery: Awaited<ReturnType<typeof discoverMigrationById>>) {
-  const ownerId = discovery.mapping.status === "OK" ? discovery.mapping.superTokensUserId : discovery.user?.id ?? discovery.sourceId;
-  for (const id of new Set([ownerId, discovery.sourceId, discovery.user?.id ?? discovery.sourceId])) {
-    assertNoPolicyInMetadata(ownerId, discovery.metadataById.get(id) ?? {});
-  }
+  const { ownerId, rows } = migrationPolicyMetadata(discovery);
+  for (const metadata of rows) assertNoPolicyInMetadata(ownerId, metadata);
 }
 
 async function migrateExistingMappedUser(input: {
