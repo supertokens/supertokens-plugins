@@ -17,6 +17,7 @@ from supertokens_python.recipe.thirdparty import asyncio as thirdparty
 from supertokens_python.recipe.thirdparty.interfaces import ManuallyCreateOrUpdateUserOkResult
 from supertokens_python.recipe.thirdparty.types import UserInfo, UserInfoEmail
 from supertokens_python.recipe.usermetadata import asyncio as metadata
+from supertokens_python.types import RecipeUserId
 
 from conftest import auth_headers, make_client, reset_st, session_headers
 from supertokens_rownd import reconcile_user
@@ -515,3 +516,35 @@ async def test_real_dual_write_reconciliation_publishes_owner(core_url, rownd_cl
         raise CompletedReceiptRefused(publication)
     assert publication["status"] == "PUBLISHED", publication
     assert (await metadata.get_user_metadata(user_id)).metadata["first_name"] == "Migrated"
+
+
+async def test_dual_write_meta_put_mirrors_dropped_authoritative_values_so_owner_republishes(core_url, rownd_client):
+    user_id, _, native_id = await seed_unpublished_mapped_owner(core_url, rownd_client)
+    client = make_client(core_url, rownd_client, enable_email_verification=True,
+                         plugin_config={"metadata_mode": "dual-write"})
+    # Pre-2.0 Hub clients echoed derived meta, making activity keys authority on the internal record.
+    await metadata.update_user_metadata(native_id, {
+        "first_name": "Live first", "last_active": "2026-01-02T00:00:00.000Z", "created": "2025-01-01T00:00:00.000Z",
+        "rownd_profile_authoritative_fields": ["deleted", "last_active", "created"], "rownd_migration_complete": True,
+    })
+    await metadata.update_user_metadata(user_id, {"last_active": "Stale", "created": "Stale", "deleted": "Stale"})
+
+    session = await sessions.create_new_session_without_request_response("public", RecipeUserId(user_id))
+    response = client.put(PROFILE + "/meta", headers=auth_headers(session.get_access_token()),
+                          json={"meta": {"preference": "Edited", "last_active": "Client echo"}})
+    assert response.status_code == 200, response.text
+    primary = (await metadata.get_user_metadata(native_id)).metadata
+    sdk = (await metadata.get_user_metadata(user_id)).metadata
+    assert primary["last_active"] == "2026-01-02T00:00:00.000Z"
+    assert sdk["rownd_profile_authoritative_fields"] == primary["rownd_profile_authoritative_fields"]
+    assert {key: sdk.get(key) for key in ("preference", "last_active", "created")} == {
+        "preference": "Edited", "last_active": primary["last_active"], "created": primary["created"],
+    }
+    assert "deleted" not in sdk
+
+    # Without the value mirror, this refused the owner as conflicting authority.
+    assert (await republish_canonical_presentation(user_id, {}, get_active_rownd_config()))["status"] in {
+        "PUBLISHED", "UNCHANGED",
+    }
+    compat, canonical = await projection_pair(user_id)
+    assert compat == canonical

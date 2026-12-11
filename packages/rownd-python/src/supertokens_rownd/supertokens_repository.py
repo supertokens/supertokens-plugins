@@ -1587,6 +1587,18 @@ async def mirror_compatibility_presentation_write(
         mirror["rownd_profile_authoritative_fields"] = primary_metadata.get(
             "rownd_profile_authoritative_fields"
         )
+        # The view takes authoritative values from the primary alone, and a write can
+        # establish authority without carrying the value (e.g. dropped activity keys).
+        for key in rownd_compatibility.get_authoritative_profile_fields(primary_metadata):
+            if key in mirror or rownd_compatibility.is_canonical_reserved_metadata_key(key):
+                continue
+            if key not in primary_metadata:
+                mirror[key] = None
+                continue
+            value = primary_metadata[key]
+            # Core cannot store a top-level null; leave it to the offline copy's refusal.
+            if value is not None:
+                mirror[key] = value
     if sdk_metadata is not None:
         mirror = {
             key: value for key, value in mirror.items()
