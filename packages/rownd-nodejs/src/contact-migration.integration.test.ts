@@ -29,7 +29,7 @@ import type { StartedNetwork, StartedTestContainer } from "testcontainers";
 import { init } from "./plugin";
 import { setRowndTokenValidator } from "./rownd-repository";
 import { getCombinedUserMetadata, mapRowndUserToSuperTokens } from "./rownd-compatibility";
-import { reconcileRowndUserWithExistingLoginMethods } from "./supertokens-repository";
+import { importUser, reconcileRowndUserWithExistingLoginMethods } from "./supertokens-repository";
 import type { RowndUser } from "./types";
 import { authenticateRowndMigration, fetchAdministrativeMigrationSource } from "./migration-email";
 import { bindAdministrativeElection, inspectAdministrativeElection } from "./migration-election";
@@ -192,14 +192,15 @@ describe("authenticated Rownd contact reconciliation", () => {
     const profile: RowndUser = { data: { user_id: id, email: "" }, verified_data: { google_id: randomUUID(), apple_id: randomUUID() } };
     rownd.validateToken.mockResolvedValue({ user_id: id });
     rownd.fetchUserInfo.mockResolvedValue(profile);
-    await expectSession(await migrate(id), id);
+    const snapshot = mapRowndUserToSuperTokens(structuredClone(profile));
     const previous = profile.verified_data!.apple_id;
     const subject = randomUUID();
     profile.verified_data!.apple_id = subject;
     const method = mapRowndUserToSuperTokens(profile).loginMethods.find((entry) => entry.recipeId === "thirdparty" && entry.thirdPartyId === "apple")!;
-    const replacement = await ThirdParty.manuallyCreateOrUpdateUser("public", "apple", subject, method.email!, false);
-    if (replacement.status !== "OK") throw new Error("Missing replacement Apple fixture");
-    await AccountLinking.linkAccounts(replacement.recipeUserId, id);
+    const imported = await importUser({ ...snapshot, loginMethods: [...snapshot.loginMethods, { ...method, isPrimary: false }] }, {
+      connectionURI: `http://${core.getHost()}:${core.getMappedPort(3567)}`,
+    });
+    expect(imported.loginMethods).toHaveLength(3);
     // The replacement already exists, but the snapshot-proven old method still
     // needs retirement even without an introduction or retirement checkpoint.
     await expectSession(await migrate(id), id);

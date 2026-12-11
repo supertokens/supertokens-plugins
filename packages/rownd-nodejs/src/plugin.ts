@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { SuperTokensPlugin, type PluginRouteHandler, type User, type UserContext } from "supertokens-node/types";
 import {
   EmailVerificationClaim,
@@ -61,10 +62,17 @@ import {
   assertStandaloneLinkCandidateHasNoPolicy,
   assertSignInMethodTenantAssociationAllowed,
   checkSignInMethodAuthentication,
+  checkSignInMethodRefresh,
   readPolicyGate,
   realProvider,
   DisconnectedSignInMethodError,
 } from "./disconnected-sign-in-identities";
+import {
+  authorizeReconnect, cleanupFailedReconnect, finishReconnect, logReconnectDenial, logReconnectStepFailure, readReconnectMarker,
+  reconnectAuthorization, reconnectCovers, reconnectFailure, reconnectFailureReason, recordReconnectLink, verifyReconnectLinkCandidate,
+  verifyReconnectLinkResult, type ReconnectIdentity,
+} from "./reconnect-sign-in-method";
+import { connectedSignInMethodsAreAvailable } from "./connected-sign-in-methods";
 import { logSignInMethodPolicy, signInMethodPolicyFailureLevel } from "./sign-in-method-policy-log";
 import {
   applyRowndOAuthResourceParams,
@@ -110,6 +118,7 @@ import {
   rewriteLinkPath,
   rewriteMagicLink,
   createDerivedUserContext,
+  isRecord,
 } from "./utils";
 import { getMagicLinkCompaction } from "./compact-magic-link";
 import {
@@ -1305,11 +1314,16 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                 let ownerId = input.session?.getUserId(input.userContext);
                 const operation = thirdPartyAuthenticationOperation(input.userContext);
                 try {
+                  const reconnect = reconnectAuthorization(input.userContext);
+                  const identity = { tenantId: input.tenantId, providerId: input.thirdPartyId, providerUserId: input.thirdPartyUserId };
+                  const covered = reconnectCovers(input.userContext, { identity });
+                  if (reconnect && !reconnectCovers(input.userContext, { primaryId: ownerId, identity })) {
+                    reconnectFailure("SIGN_IN_METHOD_RECONNECT_CONFLICT");
+                  }
                   if (realProvider(input.thirdPartyId)) {
-                    const identity = { tenantId: input.tenantId, providerId: input.thirdPartyId, providerUserId: input.thirdPartyUserId };
-                    await assertSignInIdentityNotIndexed(identity, input.userContext);
+                    if (!covered) await assertSignInIdentityNotIndexed(identity, input.userContext);
                     if (operation) operation.indexedIdentity = identity;
-                    if (ownerId) {
+                    if (ownerId && !reconnectCovers(input.userContext, { primaryId: ownerId, identity })) {
                       const { policy } = await readPolicyGate(ownerId, input.userContext);
                       if (policy) assertIdentityAllowedByOwner(identity, policy.identities, ownerId);
                     }
@@ -1317,9 +1331,10 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   const result = await originalImplementation.signInUp(input);
                   if (result.status === "OK") {
                     ownerId = result.user.id;
-                    if (result.createdNewRecipeUser && !["instant", "guest"].includes(input.thirdPartyId)) {
-                      await assertSignInIdentityNotIndexed({ tenantId: input.tenantId,
-                        providerId: input.thirdPartyId, providerUserId: input.thirdPartyUserId }, input.userContext);
+                    if (covered) {
+                      recordReconnectLink(result.user, result.recipeUserId.getAsString(), input.userContext);
+                    } else if (result.createdNewRecipeUser && !["instant", "guest"].includes(input.thirdPartyId)) {
+                      await assertSignInIdentityNotIndexed(identity, input.userContext);
                     }
                     if (operation) {
                       if (operation.actual) throw new RowndSignInMethodError("SIGN_IN_METHOD_AUTHENTICATION_UNPROVEN", 403, "The authenticated sign-in method changed.");
@@ -1373,18 +1388,57 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   resolved.userContext,
                   { rowndAppVariantId: appVariantId, [THIRD_PARTY_AUTHENTICATION]: authentication },
                 );
+                const body: unknown = await input.options.req.getJSONBody?.();
+                const marker = readReconnectMarker(body);
+                const attempt = { attemptId: marker ? randomUUID() : "", tenantId: input.tenantId, providerId: input.provider.id };
                 const buffered = bufferAuthenticationResponse(input.options.res);
+                let verifiedIdentity: ReconnectIdentity | undefined;
+                let checkingFinalState = false;
                 let response;
                 try {
-                  let provider = withAppleJwksRetry(input.provider);
-                  if (input.session && input.shouldTryLinkingWithSessionUser !== false && provider.type === "oauth2") {
+                  if (marker) {
+                    const code = marker === "invalid" || !input.session || input.shouldTryLinkingWithSessionUser !== true ||
+                      input.provider.type !== "oauth2" ? "SIGN_IN_METHOD_RECONNECT_INVALID_REQUEST" :
+                      !connectedSignInMethodsAreAvailable(resolved.config) ? "SIGN_IN_METHOD_RECONNECT_UNAVAILABLE" : undefined;
+                    if (code) {
+                      logReconnectDenial(attempt, code);
+                      return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason: code };
+                    }
+                  }
+                  // The SDK resolves the provider before pinning the tenant to
+                  // the session. Reconnect must verify with that tenant's client.
+                  let reconnectProvider: typeof input.provider | undefined;
+                  if (marker) {
+                    try {
+                      reconnectProvider = await input.options.recipeImplementation.getProvider({
+                        tenantId: input.tenantId, thirdPartyId: input.provider.id,
+                        clientType: isRecord(body) && typeof body.clientType === "string" ? body.clientType : undefined,
+                        userContext: operationContext,
+                      });
+                    } catch {
+                      reconnectProvider = undefined;
+                    }
+                    if (reconnectProvider?.type !== "oauth2") {
+                      const reason = "SIGN_IN_METHOD_RECONNECT_INVALID_REQUEST";
+                      logReconnectDenial(attempt, reason);
+                      return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason };
+                    }
+                  }
+                  let provider = withAppleJwksRetry(reconnectProvider ?? input.provider);
+                  if ((marker || (input.session && input.shouldTryLinkingWithSessionUser !== false)) && provider.type === "oauth2") {
                     const oauthProvider = provider;
                     provider = { ...oauthProvider, getUserInfo: async (providerInput: Parameters<typeof oauthProvider.getUserInfo>[0]) => {
                       const userInfo = await oauthProvider.getUserInfo(providerInput);
                       // SDK linking preflight can otherwise replace the policy denial
                       // with a generic link or verification error.
-                      await assertSignInIdentityNotIndexed({ tenantId: input.tenantId,
-                        providerId: oauthProvider.id, providerUserId: userInfo.thirdPartyUserId }, operationContext);
+                      const identity = { tenantId: input.tenantId, providerId: oauthProvider.id, providerUserId: userInfo.thirdPartyUserId };
+                      if (marker && marker !== "invalid") {
+                        await authorizeReconnect({ ...attempt, session: input.session, shouldTryLinkingWithSessionUser: input.shouldTryLinkingWithSessionUser,
+                          identity, marker, config: resolved.config, appVariantId, userContext: operationContext });
+                        verifiedIdentity = identity;
+                      } else {
+                        await assertSignInIdentityNotIndexed(identity, operationContext);
+                      }
                       return userInfo;
                     } };
                   }
@@ -1397,11 +1451,20 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   if (response.status === "OK") {
                     const authenticatedResponse = response;
                     const actual = authentication.actual;
+                    const reconnect = reconnectAuthorization(operationContext);
+                    if (marker && (!reconnect || !actual || !input.session ||
+                      response.session.getHandle(operationContext) !== input.session.getHandle(operationContext))) {
+                      reconnectFailure("SIGN_IN_METHOD_OPERATION_INCOMPLETE");
+                    }
                     if ((!actual && !["instant", "guest"].includes(input.provider.id)) || (actual &&
                       (actual.tenantId !== input.tenantId || actual.providerId !== input.provider.id ||
                         actual.user.id !== authenticatedResponse.user.id || authenticatedResponse.session.getUserId(operationContext) !== authenticatedResponse.user.id ||
                         authenticatedResponse.session.getTenantId(operationContext) !== input.tenantId))) {
                       throw new RowndSignInMethodError("SIGN_IN_METHOD_AUTHENTICATION_UNPROVEN", 403, "The authenticated sign-in method could not be confirmed.");
+                    }
+                    if (reconnect && actual && input.session) {
+                      await finishReconnect({ session: input.session, config: resolved.config, appVariantId, userContext: operationContext }, actual.recipeUserId);
+                      checkingFinalState = true;
                     }
                     await recordRowndAppVariantForUser(response.user.id, appVariantId, operationContext, input.tenantId,
                       { userSnapshot: response.user });
@@ -1421,11 +1484,24 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                           await checkSignInMethodAuthentication(actual.user.id, sessionRecipe, input.tenantId, operationContext, { presence, previous: gate });
                         }
                       } });
-                  } else if (authentication.sessions.size) {
-                    // A custom SDK override can fail after creating a buffered session.
-                    await Promise.allSettled([...authentication.sessions].map((session) =>
-                      Session.revokeSession(session.getHandle(operationContext), operationContext)));
-                    return response;
+                    if (reconnect) logSignInMethodPolicy("info", "rownd_reconnect_completed", {
+                      attemptId: reconnect.attemptId, ownerId: reconnect.ownerId, tenantId: reconnect.tenantId,
+                      providerId: reconnect.providerId, step: "verify", code: "OK",
+                    });
+                  } else {
+                    if (verifiedIdentity) await cleanupFailedReconnect(verifiedIdentity, operationContext);
+                    if (marker && response.status === "SIGN_IN_UP_NOT_ALLOWED") {
+                      const reason = "SIGN_IN_METHOD_RECONNECT_CONFLICT";
+                      logReconnectStepFailure(reconnectAuthorization(operationContext) ?? attempt, "link", reason);
+                      response = { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason };
+                    }
+                    if (authentication.sessions.size) {
+                      // A custom SDK override can fail after creating a buffered session.
+                      await Promise.allSettled([...authentication.sessions].map((session) =>
+                        Session.revokeSession(session.getHandle(operationContext), operationContext)));
+                      return response;
+                    }
+                    if (marker) return response;
                   }
                   buffered.publish();
                   return response;
@@ -1434,6 +1510,23 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                     authentication.sessions.add(response.session);
                   }
                   await Promise.allSettled([...authentication.sessions].map((session) => Session.revokeSession(session.getHandle(operationContext), operationContext)));
+                  if (marker) {
+                    const reconnect = reconnectAuthorization(operationContext);
+                    if (verifiedIdentity && !checkingFinalState) await cleanupFailedReconnect(verifiedIdentity, operationContext);
+                    if (checkingFinalState) {
+                      const reason = "SIGN_IN_METHOD_OPERATION_INCOMPLETE";
+                      logReconnectStepFailure(reconnect ?? attempt, "verify", reason);
+                      return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason };
+                    }
+                    const reason = reconnectFailureReason(error);
+                    if (reason) return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason };
+                    if (reconnect && error instanceof Error && error.message ===
+                      "Should never come here: unmapped error status LINKING_TO_SESSION_USER_FAILED") {
+                      const reason = "SIGN_IN_METHOD_RECONNECT_CONFLICT";
+                      logReconnectStepFailure(reconnect, "link", reason);
+                      return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason };
+                    }
+                  }
                   if (error instanceof DisconnectedSignInMethodError) return policyFailure(error, "thirdparty_post", authentication.actual?.user.id);
                   if (error instanceof RowndSignInMethodError) return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason: error.errorCode };
                   throw error;
@@ -1484,6 +1577,22 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   return result;
                 };
                 try {
+                  const reconnect = reconnectAuthorization(input.userContext);
+                  if (reconnect) {
+                    const id = input.recipeUserId.getAsString();
+                    try {
+                      if (!await verifyReconnectLinkCandidate(input.userContext, input.primaryUserId, id)) {
+                        throw new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", reconnect.ownerId);
+                      }
+                      await assertStandaloneLinkCandidateHasNoPolicy(id, input.userContext);
+                      const result = await originalImplementation.linkAccounts(input);
+                      if (result.status === "OK") verifyReconnectLinkResult(result.user, id, input.userContext);
+                      return result;
+                    } catch (error) {
+                      logReconnectStepFailure(reconnect, "link", reconnectFailureReason(error) ?? "SIGN_IN_METHOD_OPERATION_INCOMPLETE");
+                      throw error;
+                    }
+                  }
                   const passwordless = Reflect.get(input.userContext, PASSWORDLESS_LINK_CANDIDATE) as PasswordlessIssuance | undefined;
                   if (passwordless) {
                     let prefetchedDonorMetadata: RowndMetadata | undefined = passwordless.candidates ? {} : undefined;
@@ -1546,6 +1655,13 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   }
                   const candidate = input[0]?.thirdParty;
                   if (candidate && realProvider(candidate.id)) {
+                    const identity = { tenantId: input[3], providerId: candidate.id, providerUserId: candidate.userId };
+                    if (reconnectCovers(input[4], { primaryId: input[1]?.id, identity })) {
+                      return { shouldAutomaticallyLink: true, shouldRequireVerification: false };
+                    }
+                    if (input[1] && reconnectCovers(input[4], { identity })) {
+                      return { shouldAutomaticallyLink: false, shouldRequireVerification: false };
+                    }
                     const ownerId = input[1]?.id ?? input[2]?.getUserId(input[4]);
                     if (ownerId) {
                       try {
@@ -1622,7 +1738,8 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   );
                 try {
                   const { gate } = await checkSignInMethodAuthentication(input.userId, input.recipeUserId,
-                    input.tenantId, resolved.userContext, { presence: inspection });
+                    input.tenantId, resolved.userContext, { presence: inspection, checkIndex: !authentication });
+                  if (reconnectAuthorization(input.userContext)) reconnectFailure("SIGN_IN_METHOD_OPERATION_INCOMPLETE");
                   if (passwordlessIssuance && gate.policy) passwordlessIssuance.policyGate = gate;
                   if (authentication && gate.policy) authentication.policyGate = gate;
                 } catch (error) {
@@ -1642,6 +1759,19 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                 });
                 authentication?.sessions.add(session);
                 if (passwordlessIssuance) passwordlessIssuance.session = session;
+                return session;
+              },
+              refreshSession: async (input) => {
+                const session = await originalImplementation.refreshSession(input);
+                try {
+                  await checkSignInMethodRefresh(session.getUserId(input.userContext), session.getRecipeUserId(input.userContext),
+                    session.getTenantId(input.userContext), input.userContext);
+                } catch (error) {
+                  if (!(error instanceof DisconnectedSignInMethodError)) throw error;
+                  await session.revokeSession(input.userContext);
+                  logPolicyDenial(error, "refresh_session", session.getUserId(input.userContext));
+                  throw unauthorizedPolicy(error);
+                }
                 return session;
               },
             }),

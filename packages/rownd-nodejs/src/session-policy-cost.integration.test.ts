@@ -114,8 +114,8 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
         await measure(async () => expect((await google(f.subject, f.oauthEmail)).body).toMatchObject({ status: "OK", user: { id: f.ownerId } })),
         await measure(async () => expect((await google(randomUUID(), `${randomUUID()}@example.com`)).body).toMatchObject({ status: "OK", createdNewRecipeUser: true })),
       ];
-      // Tuples are [ordinary GETs, writes, SSO index GETs]. The first two columns match 1768970.
-      expect.soft(counts).toEqual([[0, 0, 0], [0, 1, 0], [0, 1, 0], [canonical ? 15 : 18, 3, 0],
+      // Refresh reads the recipe graph to distinguish eligible factors from a blocked SSO.
+      expect.soft(counts).toEqual([[0, 0, 0], [0, 1, 0], [1, 1, 0], [canonical ? 15 : 18, 3, 0],
         [canonical ? 9 : 16, 3, 1], [canonical ? 9 : 15, 3, 2]]);
 
       const autoLinkEmail = `${randomUUID()}@example.com`;
@@ -161,7 +161,7 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
       const refreshToken = mappedSession.getAllSessionTokensDangerously().refreshToken!;
       expect.soft(await measure(async () => {
         expect((await Session.refreshSessionWithoutRequestResponse(refreshToken, true)).getUserId()).toBe(rowndId);
-      })).toEqual([0, 1, 0]);
+      })).toEqual([1, 1, 0]);
       const mappedConsume = await emailSignIn(f.email);
       expect.soft(await measure(async () => expect((await mappedConsume()).body).toMatchObject({ status: "OK", user: { id: rowndId } })))
         .toEqual([canonical ? 17 : 21, 3, 0]);
@@ -198,7 +198,7 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
       console.info("mapped owner with a disconnect intent [ordinary GETs, writes, index GETs]", { metadataMode, enabled, recordCounts });
       expect(recordCounts).toEqual({
         linking: [4, 1, 0], passwordless: [canonical ? 33 : 34, 3, 0],
-        differentSSO: [canonical ? 24 : 28, 3, 1], blockedSSO: [3, 0, 1], refresh: [0, 1, 0],
+        differentSSO: [canonical ? 24 : 28, 3, 1], blockedSSO: [3, 0, 1], refresh: [1, 1, 0],
       });
     } finally {
       fetchCore.mockRestore();

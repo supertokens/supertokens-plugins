@@ -19,6 +19,7 @@ import Session from "supertokens-node/recipe/session";
 import ThirdParty from "supertokens-node/recipe/thirdparty";
 import UserMetadata from "supertokens-node/recipe/usermetadata";
 import { errorHandler, middleware } from "supertokens-node/framework/express";
+import { CollectingResponse, PreParsedRequest, middleware as inProcessMiddleware } from "supertokens-node/framework/custom";
 import { ProcessState } from "supertokens-node/lib/build/processState";
 import { Querier } from "supertokens-node/lib/build/querier";
 import SuperTokensRaw from "supertokens-node/lib/build/supertokens";
@@ -302,6 +303,20 @@ describe("duplicate Rownd profiles through legacy POST /migrate", () => {
         "fdi-version": "1.18",
       },
     });
+  }
+
+  async function requestMigrationInProcess(token: string) {
+    const request = new PreParsedRequest({
+      url: `${baseUrl}/auth/plugin/rownd/migrate`, method: "post", cookies: {}, query: {},
+      headers: new Headers({ Authorization: `Bearer ${token}`, "st-auth-mode": "header", rid: "session", "fdi-version": "1.18" }),
+      getJSONBody: async () => ({}), getFormBody: async () => ({}),
+    });
+    const response = new CollectingResponse();
+    const result = await inProcessMiddleware()(request, response);
+    if (result.error) throw result.error;
+    expect(result.handled).toBe(true);
+    if (response.statusCode === 400) expect(response.cookies).toEqual([]);
+    return new Response(response.body ?? null, { status: response.statusCode, headers: response.headers });
   }
 
   async function expectSuccessfulMigration(
@@ -1114,13 +1129,19 @@ describe("duplicate Rownd profiles through legacy POST /migrate", () => {
       const internalId = await createMappedProvider("google", fixture.googleId, retiredId);
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
+      let signalPause!: () => void;
+      const reachedPause = new Promise<void>((resolve) => { signalPause = resolve; });
       let paused = false;
+      const pause = async () => {
+        paused = true;
+        signalPause();
+        await gate;
+      };
       let sourceReads = 0;
       mockRowndClient.fetchUserInfo.mockImplementation(async ({ user_id }: { user_id: string }) => {
         if (user_id === fixture.canonicalId) sourceReads++;
         if (pausePoint === "duplicate proof" && user_id === fixture.canonicalId && sourceReads === 2) {
-          paused = true;
-          await gate;
+          await pause();
         }
         return fixture.profiles.get(user_id);
       });
@@ -1132,16 +1153,18 @@ describe("duplicate Rownd profiles through legacy POST /migrate", () => {
         const isRetirement = pausePoint === "retirement write" && id === retiredId &&
           retirement?.rowndUserId === fixture.canonicalId;
         if (!paused && (isReservation || isRetirement)) {
-          paused = true;
-          await gate;
+          await pause();
         }
         return updateMetadata(id, update, context);
       });
       const deleteMapping = vi.spyOn(SuperTokens, "deleteUserIdMapping");
-      const pendingA = requestMigration(fixture.tokenA);
+      // Gate the two SDK requests without coupling the race to loopback sockets across server restarts.
+      const pendingA = requestMigrationInProcess(fixture.tokenA);
       try {
-        await vi.waitFor(() => expect(paused).toBe(true));
-        await migrate(fixture.tokenB, fixture.duplicateId);
+        await Promise.race([reachedPause, pendingA.then(() => {
+          throw new Error("Stale migration finished before reaching its pause point");
+        })]);
+        await expectSuccessfulMigration(await requestMigrationInProcess(fixture.tokenB), fixture.duplicateId);
         await expectCanonicalMapping(fixture.duplicateId, internalId);
       } finally {
         release();
@@ -1160,14 +1183,15 @@ describe("duplicate Rownd profiles through legacy POST /migrate", () => {
       await stopServer();
       resetST();
       await startServer();
-      for (let attempt = 0; attempt < 2; attempt++) {
-        await migrate(fixture.tokenB, fixture.duplicateId);
-        await expectRejectedMigration(await requestMigration(fixture.tokenA));
-        await expectCanonicalMapping(fixture.duplicateId, internalId);
-      }
+      const [winner, loser] = await Promise.all([
+        requestMigrationInProcess(fixture.tokenB), requestMigrationInProcess(fixture.tokenA),
+      ]);
+      await expectSuccessfulMigration(winner, fixture.duplicateId);
+      await expectRejectedMigration(loser);
+      await expectCanonicalMapping(fixture.duplicateId, internalId);
       if (winnerPath === "duplicate") {
         mockRowndClient.validateToken.mockResolvedValueOnce({ user_id: retiredId });
-        await expectRejectedMigration(await requestMigration("retired-token"));
+        await expectRejectedMigration(await requestMigrationInProcess("retired-token"));
       }
     },
   );

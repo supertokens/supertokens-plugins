@@ -568,6 +568,23 @@ describe("owner-scoped disconnected sign-in policy", () => {
     expect(request).not.toHaveBeenCalled();
   });
 
+  it("reserves reconnect and retired-anchor metadata without treating attempts as disconnect policy", async () => {
+    const operational = {
+      [`rownd_sign_in_method_reconnect_${signInIdentityHash(input)}`]: { version: 1, attemptId: "attempt", userId: "owner" },
+      rownd_retired_primary_anchor: { version: 1, userId: "owner", at: 1 },
+    };
+    const request = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected Core import"));
+    await updatePrimaryUserMetadata("owner", { ...operational, preference: "kept" });
+    expect(records.get("owner")).toEqual({ preference: "kept" });
+    expect(mergeMissingProfileMetadata({}, operational)).toEqual({});
+    expect(buildConfiguredSessionClaims(operational, { schema: Object.fromEntries(Object.keys(operational)
+      .map((key) => [key, { include_in_session_claims: true }])) } as any)).toEqual({});
+    expect(Object.keys(operational).some(isDisconnectedSignInMethodMetadataKey)).toBe(false);
+    await expect(importUser({ loginMethods: [], userMetadata: operational }, { connectionURI: "http://unused.invalid" }))
+      .rejects.toThrow("Reserved sign-in method policy cannot be imported");
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it("denies import completion when a checkpoint commits during the Core request", async () => {
     const { key, value } = await checkpoint();
     records.set("owner", {});

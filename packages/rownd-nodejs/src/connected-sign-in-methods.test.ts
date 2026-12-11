@@ -2,9 +2,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import SuperTokens from "supertokens-node";
 import Session from "supertokens-node/recipe/session";
 import Multitenancy from "supertokens-node/recipe/multitenancy";
+import ThirdParty from "supertokens-node/recipe/thirdparty";
 import { listConnectedSignInMethods, disconnectConnectedSignInMethod } from "./connected-sign-in-methods";
 import { getPrimaryUserMetadata } from "./rownd-compatibility";
-import { completeDisconnectedSignInMethod, getDisconnectedSignInMethods, recordDisconnectedSignInMethod, signInIdentityHash } from "./disconnected-sign-in-identities";
+import { completeDisconnectedSignInMethod, getDisconnectedSignInMethods, readReconnectState, recordDisconnectedSignInMethod, signInIdentityHash } from "./disconnected-sign-in-identities";
 import { assertRetainedPasswordlessAuthentication, assertRetainedPasswordlessAuthenticationFresh } from "./session-authentication";
 import { RowndSignInMethodError } from "./errors";
 
@@ -13,6 +14,7 @@ vi.mock("supertokens-node", async (importOriginal) => ({ Error: (await importOri
     deleteUser: vi.fn(), isRecipeInitialized: () => true, convertToRecipeUserId: (id: string) => ({ getAsString: () => id }) } }));
 vi.mock("supertokens-node/recipe/session", () => ({ default: { revokeAllSessionsForUser: vi.fn(), getAllSessionHandlesForUser: vi.fn() } }));
 vi.mock("supertokens-node/recipe/multitenancy", () => ({ default: { disassociateUserFromTenant: vi.fn(), getTenant: vi.fn() } }));
+vi.mock("supertokens-node/recipe/thirdparty", () => ({ default: { getProvider: vi.fn() } }));
 vi.mock("supertokens-node/lib/build/recipe/passwordless/recipe", () => ({ default: {
   getInstanceOrThrowError: () => ({ config: { contactMethod: "EMAIL", flowType: "MAGIC_LINK" } }),
 } }));
@@ -20,7 +22,7 @@ vi.mock("./config", () => ({ isEmailSignInEnabled: () => true }));
 vi.mock("./rownd-compatibility", () => ({ getPrimaryUserMetadata: vi.fn() }));
 vi.mock("./disconnected-sign-in-identities", async (importOriginal) => ({
   ...await importOriginal<typeof import("./disconnected-sign-in-identities")>(),
-  completeDisconnectedSignInMethod: vi.fn(), getDisconnectedSignInMethods: vi.fn(), recordDisconnectedSignInMethod: vi.fn(),
+  completeDisconnectedSignInMethod: vi.fn(), getDisconnectedSignInMethods: vi.fn(), readReconnectState: vi.fn(), recordDisconnectedSignInMethod: vi.fn(),
 }));
 vi.mock("./session-authentication", () => ({ assertRetainedPasswordlessAuthentication: vi.fn(),
   assertRetainedPasswordlessAuthenticationFresh: vi.fn(),
@@ -50,6 +52,9 @@ beforeEach(() => {
   vi.mocked(getPrimaryUserMetadata).mockImplementation(async () => metadata);
   vi.mocked(Multitenancy.getTenant).mockResolvedValue({ status: "OK", firstFactors: ["link-email"] } as any);
   vi.mocked(getDisconnectedSignInMethods).mockImplementation(async () => records);
+  vi.mocked(readReconnectState).mockImplementation(async (_owner, policy) => ({
+    records: policy, attempts: [], indexed: new Set(policy.map(({ identityHash }) => identityHash)),
+  }));
   vi.mocked(assertRetainedPasswordlessAuthentication).mockResolvedValue(Object.freeze({ userId: "owner", tenantId: "public", recipeUserId: "email",
     email: "new@example.com", sessionHandle: "handle", authenticatedAt: Date.now(), sessionExpiresAt: Date.now() + 3600_000 }));
   vi.mocked(recordDisconnectedSignInMethod).mockImplementation(async (record, _context, beforeCommit) => {
@@ -296,14 +301,31 @@ describe("connected sign-in method management", () => {
   it("does not reopen monotonic completion when Core shows a live suppressed recipe", async () => {
     const request = await body();
     records.push({ version: 1, userId: "owner", tenantId: "public", recipeUserId: "owner", providerId: "google", identityHash: googleHash, completed: true });
-    expect((await listConnectedSignInMethods(input)).methods.find((method) => method.id === request.method_id)).toMatchObject({
-      can_disconnect: false, disconnect_block_reason: "SIGN_IN_METHOD_ALREADY_DISCONNECTED",
+    expect((await listConnectedSignInMethods(input)).methods.some((method) => method.id === request.method_id)).toBe(false);
+    expect((await listConnectedSignInMethods({ ...input, includeDisconnected: true })).methods
+      .find((method) => method.id === request.method_id)).toMatchObject({
+      disconnected: true, pending_reconnect: true, can_disconnect: false, disconnect_block_reason: "SIGN_IN_METHOD_ALREADY_DISCONNECTED",
+      can_reconnect: false, reconnect_block_reason: "SIGN_IN_METHOD_PROVIDER_UNAVAILABLE",
     });
+    vi.mocked(ThirdParty.getProvider).mockResolvedValue({ type: "oauth2" } as NonNullable<Awaited<ReturnType<typeof ThirdParty.getProvider>>>);
+    expect((await listConnectedSignInMethods({ ...input, includeDisconnected: true })).methods
+      .find((method) => method.id === request.method_id)).toMatchObject({ can_reconnect: true });
     await expect(disconnectConnectedSignInMethod({ ...input, body: request })).rejects.toMatchObject({ errorCode: "SIGN_IN_METHOD_ALREADY_DISCONNECTED" });
     expect(records[0].completed).toBe(true);
     expect(recordDisconnectedSignInMethod).not.toHaveBeenCalled();
     expect(SuperTokens.deleteUser).not.toHaveBeenCalled();
     expect(Session.revokeAllSessionsForUser).not.toHaveBeenCalled();
+  });
+
+  it("does not show reconnect as pending for a matching recipe linked only in another tenant", async () => {
+    const request = await body();
+    user.loginMethods[0].tenantIds = ["other"];
+    records.push({ version: 1, userId: "owner", tenantId: "public", recipeUserId: "owner", providerId: "google", identityHash: googleHash, completed: true });
+
+    const listed = await listConnectedSignInMethods({ ...input, includeDisconnected: true });
+    const method = listed.methods.find((entry) => entry.id === request.method_id);
+    expect(method).toMatchObject({ disconnected: true });
+    expect(method).not.toHaveProperty("pending_reconnect");
   });
 
   it("fails closed if the retained canonical method changes after the checkpoint", async () => {

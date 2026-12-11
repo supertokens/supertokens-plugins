@@ -1,5 +1,9 @@
 # @supertokens-plugins/rownd-nodejs
 
+## Unreleased
+
+- Let an owner reconnect a disconnected SSO identity through ThirdParty `/signinup` with the original provider account and a fresh retained-email receipt. The existing session is kept. Unmarked sign-in still refuses disconnected identities.
+
 ## 2.4.0
 
 ### Minor Changes

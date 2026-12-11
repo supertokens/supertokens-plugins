@@ -31,6 +31,7 @@ describe("standalone verified-phone source election", () => {
   let network: StartedNetwork;
   let postgres: StartedTestContainer;
   let core: StartedTestContainer;
+  const mappingFailures = new Map<string, Error>();
   beforeAll(async () => {
     network = await new Network().start();
     postgres = await new GenericContainer("postgres:14")
@@ -46,7 +47,17 @@ describe("standalone verified-phone source election", () => {
       body: JSON.stringify({ licenseKey: "N2uEOdEzd1XZZ5VBSTGYaM7Ia4s8wAqRWFAxLqTYrB6GQ=vssOLo3c=PkFgcExkaXs=IA-d9UWccoNKsyUgNhOhcKtM1bjC5OLrYRpTAgN-2EbKYsQGGQRQHuUN4EO1V" }),
     });
     SuperTokens.init({
-      supertokens: { connectionURI: `http://${core.getHost()}:${core.getMappedPort(3567)}` },
+      supertokens: { connectionURI: `http://${core.getHost()}:${core.getMappedPort(3567)}`, networkInterceptor: (request) => {
+        if (request.method === "post" && new URL(request.url).pathname === "/recipe/userid/map") {
+          const id = request.body?.externalUserId;
+          const error = mappingFailures.get(id);
+          if (error) {
+            mappingFailures.delete(id);
+            throw error;
+          }
+        }
+        return request;
+      } },
       appInfo: { appName: "Phone election", apiDomain: "http://localhost:3001", websiteDomain: "http://localhost:3000" },
       recipeList: [
         AccountLinking.init({ shouldDoAutomaticAccountLinking: async () => ({ shouldAutomaticallyLink: false }) }),
@@ -104,11 +115,11 @@ describe("standalone verified-phone source election", () => {
     expect(preview, JSON.stringify(preview)).toMatchObject({ canReconcile: true, supertokens_user_id: fixture.id });
     expect((await SuperTokens.getUserIdMapping({ userId: fixture.older, userIdType: "EXTERNAL" })).status).toBe("OK");
     if (interrupt) {
-      const create = vi.spyOn(SuperTokens, "createUserIdMapping").mockRejectedValueOnce(new Error("Injected failure after donor retirement"));
+      mappingFailures.set(fixture.newer, new Error("Injected failure after donor retirement"));
       try {
         const failed = await reconcileUser({ rownd_user_id: fixture.newer });
         expect(failed, JSON.stringify(failed)).toMatchObject({ status: "ERROR", partialProgress: true });
-      } finally { create.mockRestore(); }
+      } finally { mappingFailures.delete(fixture.newer); }
     }
     const executed = await reconcileUser({ rownd_user_id: fixture.newer });
     expect(executed, JSON.stringify(executed)).toMatchObject({ status: "OK", supertokens_user_id: fixture.id });
@@ -151,9 +162,9 @@ describe("standalone verified-phone source election", () => {
 
   it("rejects verified-phone drift during interrupted owner-plan recovery", async () => {
     const fixture = await seed();
-    const create = vi.spyOn(SuperTokens, "createUserIdMapping").mockRejectedValueOnce(new Error("Injected interruption"));
+    mappingFailures.set(fixture.newer, new Error("Injected interruption"));
     try { expect(await reconcileUser({ rownd_user_id: fixture.newer })).toMatchObject({ status: "ERROR", partialProgress: true }); }
-    finally { create.mockRestore(); }
+    finally { mappingFailures.delete(fixture.newer); }
     fixture.profiles[fixture.older]!.verified_data = {};
     const retry = await reconcileUser({ rownd_user_id: fixture.newer });
     expect(retry, JSON.stringify(retry)).toMatchObject({ status: "AMBIGUOUS", changed: false });

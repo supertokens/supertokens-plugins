@@ -7,6 +7,7 @@ import { buildRowndSessionAndAnonymousClaims } from "./supertokens-repository";
 import { buildRowndSessionClaimPayload } from "./rownd-compatibility";
 import {
   checkSignInMethodAuthentication,
+  checkSignInMethodRefresh,
   assertSignInIdentityNotIndexed,
   assertIdentityAllowedByOwner,
   assertSignInMethodLinkAllowed,
@@ -18,10 +19,12 @@ import {
 vi.mock("./disconnected-sign-in-identities", () => ({
   assertNoDisconnectedSignInMethods: vi.fn(),
   checkSignInMethodAuthentication: vi.fn(),
+  checkSignInMethodRefresh: vi.fn(),
   assertSignInIdentityNotIndexed: vi.fn(),
   assertIdentityAllowedByOwner: vi.fn(),
   assertSignInMethodLinkAllowed: vi.fn(),
   assertSignInMethodTenantAssociationAllowed: vi.fn(),
+  isSignInMethodOperationalMetadataKey: () => false,
   readPolicyGate: vi.fn(),
   realProvider: (id: string) => !["instant", "guest"].includes(id),
   recordDisconnectedSignInMethod: vi.fn(),
@@ -82,11 +85,19 @@ describe("durable policy recipe seams", () => {
     expect(original.getSessionInformation).not.toHaveBeenCalled();
   });
 
-  it("leaves refresh to the SDK after disconnect-time revocation", async () => {
+  it("rechecks the recipe on refresh without opting out of index enforcement", async () => {
     const original = { refreshSession: vi.fn(async () => session) };
     await expect(overrides.session.functions(original).refreshSession({ userContext: {} })).resolves.toBe(session);
-    expect(checkSignInMethodAuthentication).not.toHaveBeenCalled();
+    expect(checkSignInMethodRefresh).toHaveBeenCalledWith("owner", recipe, "public", {});
     expect(session.revokeSession).not.toHaveBeenCalled();
+  });
+
+  it("revokes a refresh for a blocked recipe without publishing the refreshed tokens", async () => {
+    vi.mocked(checkSignInMethodRefresh).mockRejectedValueOnce(new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED"));
+    const original = { refreshSession: vi.fn(async () => session) };
+    await expect(overrides.session.functions(original).refreshSession({ userContext: {} }))
+      .rejects.toMatchObject({ type: Session.Error.UNAUTHORISED });
+    expect(session.revokeSession).toHaveBeenCalledOnce();
   });
 
   it("blocks explicit linking and tenant reassociation before Core writes", async () => {
