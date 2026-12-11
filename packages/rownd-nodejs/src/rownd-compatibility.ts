@@ -520,7 +520,8 @@ export function isDualWriteMetadataMode(config = getPluginConfig()) {
  * that canonical mode reads, so a published owner stays equal across modes.
  *
  * Every mirrored key receives the value the compatibility view now presents:
- * - authority follows the current primary metadata, even on non-profile writes;
+ * - authority, and every authoritative key's value, follows the current primary
+ *   metadata, even on non-profile writes;
  * - email selectors follow the written record once it carries a metadata version;
  * - `original_rownd_user` is merged with the SDK record's original exactly as the
  *   view merges them, and skipped when the SDK record's original shadows it.
@@ -580,6 +581,18 @@ export async function mirrorCompatibilityPresentationWrite(input: {
       sdkMetadata ??= await getRawUserMetadata(input.sdkUserId, input.userContext);
     }
     mirror.rownd_profile_authoritative_fields = input.primaryMetadata.rownd_profile_authoritative_fields ?? null;
+    // The view takes authoritative values from the primary alone, and a write can
+    // establish authority without carrying the value (e.g. dropped activity keys).
+    for (const key of getAuthoritativeProfileFields(input.primaryMetadata)) {
+      if (Object.prototype.hasOwnProperty.call(mirror, key) || isCanonicalReservedMetadataKey(key)) continue;
+      if (!Object.prototype.hasOwnProperty.call(input.primaryMetadata, key)) {
+        mirror[key] = null;
+        continue;
+      }
+      const value = input.primaryMetadata[key];
+      // Core cannot store a top-level null; leave it to the offline copy's refusal.
+      if (value !== null) mirror[key] = value;
+    }
   }
   if (sdkMetadata) {
     for (const [key, value] of Object.entries(mirror)) {

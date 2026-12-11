@@ -35,6 +35,7 @@ import { getPluginConfig } from "./config";
 import { PENDING_EMAIL_VERIFICATION_QUERY_PARAM } from "./constants";
 import { init } from "./plugin";
 import { resolveCanonicalEmailForTenant } from "./canonical-email";
+import { republishCanonicalPresentation } from "./canonical-republish";
 import {
   buildConfiguredSessionClaims,
   buildRowndOAuthPayload,
@@ -886,6 +887,33 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
       expect(stored).not.toHaveProperty("rownd_pending_verification");
       expect(stored).not.toHaveProperty("rownd_migration_complete");
     } else expect(stored.rownd_pending_verification).toEqual([]);
+  });
+
+  it("mirrors authoritative values a dual-write `/user/meta` PUT drops so the owner republishes cleanly", async () => {
+    initialize("dual-write");
+    const fixture = await seed(true);
+    // Pre-2.0 Hub clients echoed derived meta, making activity keys authority on the internal record.
+    await UserMetadata.updateUserMetadata(fixture.internalId, {
+      first_name: "Live first", last_active: "2026-01-02T00:00:00.000Z", created: "2025-01-01T00:00:00.000Z",
+      rownd_profile_authoritative_fields: ["deleted", "last_active", "created"], rownd_migration_complete: true,
+    });
+    await UserMetadata.updateUserMetadata(fixture.sdkId, { last_active: "Stale", created: "Stale", deleted: "Stale" });
+
+    const session = await Session.createNewSessionWithoutRequestResponse("public", fixture.recipeUserId, {}, {}, true);
+    await profileRequest(session.getAccessToken(), "PUT", { meta: { preference: "Edited", last_active: "Client echo" } }, "/meta");
+    const primary = (await UserMetadata.getUserMetadata(fixture.internalId)).metadata;
+    const sdk = (await UserMetadata.getUserMetadata(fixture.sdkId)).metadata;
+    expect(primary.last_active).toBe("2026-01-02T00:00:00.000Z");
+    expect(sdk.rownd_profile_authoritative_fields).toEqual(primary.rownd_profile_authoritative_fields);
+    expect(sdk).toMatchObject({ preference: "Edited", last_active: primary.last_active, created: primary.created });
+    expect(sdk).not.toHaveProperty("deleted");
+
+    // Without the value mirror, this refused the owner as conflicting authority.
+    configure("dual-write");
+    expect(await republishCanonicalPresentation({ userId: fixture.sdkId, userContext: {} })).toMatchObject({ status: "PUBLISHED" });
+    const compatibility = await expectTransitionParity(fixture.sdkId, "public");
+    initialize("canonical");
+    expect(await getUserById(fixture.sdkId)).toEqual(compatibility.profile);
   });
 
   async function consumePasswordlessCodeWithVariant(email: string, appVariantId: string, tenantId = "public") {
