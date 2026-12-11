@@ -884,3 +884,106 @@ async def test_dual_write_existing_variant_mirror_failure_does_not_fail_sign_in(
     await repo.record_rownd_app_variant_for_user(settings("dual-write"), INTERNAL, "blue", user_snapshot=core.user)
     assert update.await_args is not None
     assert update.await_args.args[0] == INTERNAL
+
+
+# Pre-2.0 Hub clients echoed derived meta, so activity keys became authority on the
+# primary while `/user/meta` drops them from writes. This is the state earlier mirrors
+# left behind: the SDK record claims authority over values it lacks.
+async def install_stale_authority(core):
+    core.store[INTERNAL] = {
+        "original_rownd_user": original_profile(), "rownd_migration_complete": True,
+        "first_name": "Live first", "last_active": "2026-01-02T00:00:00.000Z", "created": "2025-01-01T00:00:00.000Z",
+        AUTHORITY: ["deleted", "last_active", "created", "custom"],
+    }
+    core.store[SDK] = compatibility.get_canonical_presentation_metadata(await repo.get_user_metadata(SDK))
+    core.store[SDK].pop("last_active")
+    core.store[SDK].update(created="stale", deleted="Stale")
+    assert await presentations(core, "canonical") != await presentations(core, "compatibility")
+    core.reads.clear()
+    core.writes.clear()
+
+
+async def presentations(core, mode):
+    metadata = core.store[SDK] if mode == "canonical" else await repo.get_user_metadata(SDK)
+    return project_presentation(core.user, metadata, settings("dual-write"), mode)
+
+
+async def assert_authoritative_values_mirrored(core):
+    primary, sdk = core.store[INTERNAL], core.store[SDK]
+    assert sdk[AUTHORITY] == primary[AUTHORITY]
+    for key in primary[AUTHORITY]:
+        assert (key in sdk) == (key in primary)
+        assert sdk.get(key) == primary.get(key)
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
+
+
+async def test_dual_write_mirrors_authoritative_values_a_meta_write_drops(core):
+    await install_stale_authority(core)
+    with bind_request_config(settings("dual-write")):
+        await repo.update_user_metadata(SDK, {"overlay": "edited", "last_active": "client echo", "last_sign_in": None})
+    assert [selector for selector, _ in core.writes] == [INTERNAL, SDK]
+    assert "last_active" not in core.writes[0][1]
+    assert core.writes[1][1] == {
+        "overlay": "edited", AUTHORITY: ["deleted", "last_active", "created", "custom", "overlay"],
+        "last_active": "2026-01-02T00:00:00.000Z", "created": "2025-01-01T00:00:00.000Z", "deleted": None,
+        # Without an SDK snapshot, absent authoritative values ride the same PUT unconditionally.
+        "custom": None,
+    }
+    assert "deleted" not in core.store[SDK]
+    await assert_authoritative_values_mirrored(core)
+    # Without the value mirror, republish refused the owner as conflicting authority.
+    core.writes.clear()
+    assert await republish_canonical_presentation(SDK, {}, settings("dual-write")) == {"status": "UNCHANGED"}
+    assert core.writes == []
+
+
+async def test_dual_write_non_profile_write_repairs_stale_authoritative_values_without_extra_calls(core):
+    await install_stale_authority(core)
+    config = settings("dual-write")
+    await repo.record_rownd_app_variant_for_user(config, SDK, "blue", user_snapshot=core.user)
+    # The inspection's SDK snapshot feeds the comparison; the mirror adds no read.
+    reads = [("mapping", SDK), ("metadata", INTERNAL), ("metadata", LINKED), ("metadata", SDK), ("metadata", INTERNAL)]
+    assert core.reads == reads
+    assert core.writes == [(SDK, {
+        "last_active": "2026-01-02T00:00:00.000Z", "created": "2025-01-01T00:00:00.000Z", "deleted": None,
+    })]
+    await assert_authoritative_values_mirrored(core)
+
+    core.reads.clear()
+    core.writes.clear()
+    await repo.record_rownd_app_variant_for_user(config, SDK, "blue", user_snapshot=core.user)
+    assert core.reads == reads
+    assert core.writes == []
+
+
+async def test_dual_write_deletes_authoritative_key_absent_on_primary(core):
+    core.store[INTERNAL] = {"original_rownd_user": original_profile(), AUTHORITY: ["deleted", "first_name"]}
+    core.store[SDK] = compatibility.get_canonical_presentation_metadata(await repo.get_user_metadata(SDK))
+    core.store[SDK]["first_name"] = "Stale"
+    await repo.record_rownd_app_variant_for_user(settings("dual-write"), SDK, "blue", user_snapshot=core.user)
+    assert core.writes == [(SDK, {"first_name": None})]
+    assert "first_name" not in core.store[SDK]
+
+
+async def test_dual_write_leaves_stored_top_level_null_to_republish(core):
+    core.store[INTERNAL] = {"original_rownd_user": original_profile(), AUTHORITY: ["first_name"]}
+    core.store[SDK] = compatibility.get_canonical_presentation_metadata(await repo.get_user_metadata(SDK))
+    # Core cannot store a top-level null, but a fake primary can expose one.
+    core.store[INTERNAL]["first_name"] = None
+    core.store[SDK]["first_name"] = "Kept"
+    await repo.record_rownd_app_variant_for_user(settings("dual-write"), SDK, "blue", user_snapshot=core.user)
+    assert core.writes == []
+    assert core.store[SDK]["first_name"] == "Kept"
+
+
+async def test_dual_write_does_not_rewrite_authoritative_keys_equal_on_sdk_record(core):
+    await install_stale_authority(core)
+    core.store[SDK] = compatibility.get_canonical_presentation_metadata(await repo.get_user_metadata(SDK))
+    core.writes.clear()
+    with bind_request_config(settings("dual-write")):
+        await repo.update_primary_user_metadata(SDK, {"rownd_pending_verification": []})
+    assert core.writes == [
+        (INTERNAL, {"rownd_pending_verification": [], "rownd_email_metadata_version": 1}),
+        (SDK, {"rownd_email_metadata_version": 1}),
+    ]
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
