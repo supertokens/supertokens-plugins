@@ -1,5 +1,11 @@
 # @supertokens-plugins/rownd-nodejs
 
+## 2.5.0
+
+### Minor Changes
+
+- b00548b: Support reconnecting a disconnected SSO sign-in method without replacing the owner's session. The client must explicitly request reconnect and supply fresh proof of the retained email and the original provider identity. Reconnect is available wherever connected sign-in method management is enabled; unmarked sign-ins remain unchanged.
+
 ## Unreleased
 
 - Let an owner reconnect a disconnected SSO identity through ThirdParty `/signinup` with the original provider account and a fresh retained-email receipt. The existing session is kept. Unmarked sign-in still refuses disconnected identities.
