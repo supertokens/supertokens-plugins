@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -28,6 +29,8 @@ _COMPLETION_PREFIX = POLICY_PREFIX + "completion_"
 _CONFLICT_PREFIX = POLICY_PREFIX + "owner_transition_conflict_"
 _INDEX_FIELD = POLICY_PREFIX + "index"
 _INDEX_PREFIX = "rownd_dsi:"
+_RECONNECT_PREFIX = "rownd_sign_in_method_reconnect_"
+_RETIRED_ANCHOR = "rownd_retired_primary_anchor"
 _T = TypeVar("_T")
 _read_only_policy: ContextVar[bool] = ContextVar("rownd_read_only_sign_in_method_policy", default=False)
 
@@ -68,12 +71,20 @@ def is_disconnected_sign_in_method_metadata_key(key: str) -> bool:
     return key.startswith(POLICY_PREFIX)
 
 
+def is_sign_in_method_operational_metadata_key(key: str) -> bool:
+    return is_disconnected_sign_in_method_metadata_key(key) or key.startswith(_RECONNECT_PREFIX) or key == _RETIRED_ANCHOR
+
+
 def sign_in_method_policy_fields(metadata: JsonDict) -> JsonDict:
     return {key: value for key, value in metadata.items() if is_disconnected_sign_in_method_metadata_key(key)}
 
 
 def has_sign_in_method_policy(metadata: JsonDict) -> bool:
     return any(map(is_disconnected_sign_in_method_metadata_key, metadata))
+
+
+def has_sign_in_method_restoration_block(metadata: JsonDict) -> bool:
+    return _RETIRED_ANCHOR in metadata or has_sign_in_method_policy(metadata)
 
 
 def _fresh(context: Optional[UserContext]) -> UserContext:
@@ -424,6 +435,173 @@ async def _persist_owner_policy(owner: Owner, key: str, record: JsonDict, contex
         await metadata_api.update_user_metadata(id_, {key: record}, context)
 
 
+class ReconnectRecord(_Identity):
+    version: int
+    attemptId: str
+    userId: str
+    providerId: str
+    disconnectedRecipeUserId: str
+    startedAt: int | float
+
+
+def _read_reconnect_records(owner_id: str, metadata: JsonDict) -> list[ReconnectRecord]:
+    records: list[ReconnectRecord] = []
+    for key, value in metadata.items():
+        if not key.startswith(_RECONNECT_PREFIX) or not isinstance(value, dict) or (
+            type(value.get("version")) not in (int, float) or value["version"] != 1
+        ):
+            continue
+        hash_, at = value.get("identityHash"), value.get("startedAt")
+        attempt, tenant = value.get("attemptId"), value.get("tenantId")
+        provider, recipe = value.get("providerId"), value.get("disconnectedRecipeUserId")
+        if (
+            value.get("userId") == owner_id and _hash(hash_) and key == _RECONNECT_PREFIX + hash_
+            and _nonempty(attempt) and _nonempty(tenant) and real_provider(provider) and _nonempty(recipe)
+            and (type(at) is int or (type(at) is float and math.isfinite(at)))
+        ):
+            records.append({
+                "version": 1, "attemptId": attempt, "userId": owner_id, "tenantId": tenant,
+                "providerId": provider, "identityHash": hash_, "disconnectedRecipeUserId": recipe, "startedAt": at,
+            })
+    return records
+
+
+@dataclass(frozen=True)
+class ReconnectState:
+    records: list[DisconnectedSignInMethod]
+    attempts: list[ReconnectRecord]
+    indexed: set[str]
+
+
+async def read_reconnect_state(
+    owner_id: str, policy: list[DisconnectedSignInMethod], context: UserContext,
+) -> ReconnectState:
+    owner = await _owner_for(owner_id, _fresh(context))
+    if owner_id not in (owner.id, owner.alias):
+        raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", owner_id)
+    rows = await asyncio.gather(*(_raw(id_, _fresh(context)) for id_ in dict.fromkeys((owner.alias, owner.id))))
+    attempts = [attempt for row in rows for attempt in _read_reconnect_records(owner.id, row)]
+    hashes = list(dict.fromkeys(entry["identityHash"] for entry in (*policy, *attempts)))
+    keys = await asyncio.gather(*(_owned_index_keys(_INDEX_PREFIX + hash_, owner.id, context) for hash_ in hashes))
+    indexed = {hash_ for hash_, owned in zip(hashes, keys) if owned}
+    records = {record["identityHash"]: record for record in policy}
+    for attempt in attempts:
+        hash_ = attempt["identityHash"]
+        if hash_ in indexed:
+            records.setdefault(hash_, {
+                "version": 1, "userId": attempt["userId"], "tenantId": attempt["tenantId"],
+                "providerId": attempt["providerId"], "identityHash": hash_,
+                "recipeUserId": attempt["disconnectedRecipeUserId"], "completed": True,
+            })
+    return ReconnectState(list(records.values()), attempts, indexed)
+
+
+async def assert_reconnect_index_allowed(record: DisconnectedSignInMethod, context: UserContext) -> bool:
+    fresh = _fresh(context)
+    for entry in _index_entries(await _raw(_INDEX_PREFIX + record["identityHash"], fresh)).values():
+        if not entry or entry["tenantId"] != record["tenantId"] or entry["providerId"] != record["providerId"]:
+            return False
+        if entry["ownerId"] != record["userId"]:
+            try:
+                if await _confirmed_absent(entry["ownerId"], fresh):
+                    continue
+            except Exception:
+                pass
+            return False
+    return True
+
+
+async def _reconnect_owner(owner_id: str, context: UserContext) -> Owner:
+    owner = await _owner_for(owner_id, _fresh(context))
+    if not owner.user or owner.id != owner_id:
+        raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", owner_id)
+    return owner
+
+
+async def write_reconnect_record(record: DisconnectedSignInMethod, attempt_id: str, context: UserContext) -> None:
+    from .supertokens_repository import json_values_equal
+
+    owner = await _reconnect_owner(record["userId"], context)
+    key = _RECONNECT_PREFIX + record["identityHash"]
+    at = get_timestamp_ms()
+    value = {
+        "version": 1, "attemptId": attempt_id, "userId": owner.id, "tenantId": record["tenantId"],
+        "providerId": record["providerId"], "identityHash": record["identityHash"],
+        "disconnectedRecipeUserId": record["recipeUserId"], "startedAt": at,
+    }
+    patch: JsonDict = {key: value}
+    if record["recipeUserId"] == owner.id:
+        patch[_RETIRED_ANCHOR] = {"version": 1, "userId": owner.id, "at": at}
+    for id_ in dict.fromkeys((owner.alias, owner.id)):
+        await metadata_api.update_user_metadata(id_, patch, _fresh(context))
+        saved = await _raw(id_, _fresh(context))
+        if any(not json_values_equal(saved.get(key), value) for key, value in patch.items()):
+            raise DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id)
+
+
+async def lift_reconnect_policy(
+    record: DisconnectedSignInMethod, attempt_id: str, context: UserContext,
+    verify: Callable[[], Awaitable[None]], set_step: Callable[[str], None],
+) -> None:
+    owner = await _reconnect_owner(record["userId"], context)
+    assert owner.user
+    sdk_id = owner.user.id
+    hash_ = record["identityHash"]
+    index = _INDEX_PREFIX + hash_
+    intent, completion = POLICY_PREFIX + hash_, _COMPLETION_PREFIX + hash_
+    attempt_key = _RECONNECT_PREFIX + hash_
+
+    def policy_for(raw: JsonDict) -> Optional[DisconnectedSignInMethod]:
+        current = next((entry for entry in _parse_policy(owner.id, raw).methods if entry["identityHash"] == hash_), None)
+        if current and {**current, "completed": True} != record:
+            raise DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id)
+        return current
+
+    def same_attempt(raw: JsonDict) -> bool:
+        value = raw.get(attempt_key)
+        return isinstance(value, dict) and value.get("attemptId") == attempt_id
+
+    await verify()
+    sdk_policy = policy_for(await _raw(sdk_id, _fresh(context)))
+    if not (sdk_policy and sdk_policy.get("completed")) and (
+        record in (await _read_policy(owner, _fresh(context))).methods or await _owned_index_keys(index, owner.id, context)
+    ):
+        # Older canonical readers need SDK-visible policy before the index is removed.
+        set_step("lift_policy")
+        await verify()
+        await metadata_api.update_user_metadata(sdk_id, {
+            intent: {key: value for key, value in dict(record).items() if key != "completed"},
+            completion: dict(record),
+        }, _fresh(context))
+        restored = policy_for(await _raw(sdk_id, _fresh(context)))
+        if not restored or not restored.get("completed"):
+            raise DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id)
+
+    async def verify_index_removed() -> None:
+        if await _owned_index_keys(index, owner.id, context) or not await assert_reconnect_index_allowed(record, context):
+            raise DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id)
+
+    set_step("lift_index")
+    await verify()
+    await _remove_keys(index, await _owned_index_keys(index, owner.id, context), _fresh(context))
+    await verify_index_removed()
+    # The SDK-visible write commits the lift, including for older instances.
+    for id_ in dict.fromkeys((owner.id, sdk_id)):
+        await verify()
+        raw = await _raw(id_, _fresh(context))
+        current, remove_attempt = policy_for(raw), same_attempt(raw)
+        removals = [*([intent, completion] if current else []), *([attempt_key] if remove_attempt else [])]
+        if not removals:
+            continue
+        set_step("lift_policy" if current else "lift_record")
+        await _remove_keys(id_, removals, _fresh(context))
+        saved = await _raw(id_, _fresh(context))
+        if intent in saved or completion in saved or (remove_attempt and same_attempt(saved)):
+            raise DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID", owner.id)
+    await verify()
+    await verify_index_removed()
+
+
 async def _write_identity_index(method: DisconnectedSignInMethod, context: UserContext) -> None:
     owner, tenant, provider = method["userId"], method["tenantId"], method["providerId"]
     id_ = _INDEX_PREFIX + method["identityHash"]
@@ -541,6 +719,7 @@ class PolicyGate:
     owner: Owner
     policy: Optional[Policy] = None
     linked_rows: Optional[dict[str, str | bool]] = None
+    retired_anchor: bool = False
 
 
 class PolicyPresence(TypedDict):
@@ -566,13 +745,21 @@ async def read_policy_gate(
     linked = presence.get("linked_metadata", [])
     sdk_id = user.id if user else reference
     published = presence.get("sdk_metadata") or dict(linked).get(sdk_id, {})
+    internal_policy: JsonDict = {}
+    if primary == sdk_id and any(key.startswith(_RECONNECT_PREFIX) for key in metadata):
+        mapping = await core.get_user_id_mapping(sdk_id, "EXTERNAL", context)
+        if isinstance(mapping, GetUserIdMappingOkResult) and mapping.supertokens_user_id != sdk_id and (
+            _read_reconnect_records(mapping.supertokens_user_id, metadata)
+        ):
+            internal_policy = await _raw(mapping.supertokens_user_id, context)
     for id_, raw in linked:
         if id_ != sdk_id and any(
             isinstance(value, dict) and isinstance(value.get("userId"), str) and value["userId"] != primary
             for value in sign_in_method_policy_fields(raw).values()
         ):
             raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", primary)
-    if not has_sign_in_method_policy(metadata) and not has_sign_in_method_policy(published):
+    retired_anchor = _RETIRED_ANCHOR in metadata or _RETIRED_ANCHOR in published
+    if not retired_anchor and not any(map(has_sign_in_method_policy, (metadata, published, internal_policy))):
         return PolicyGate(Owner(primary, user))
     owner = None
     rows = None
@@ -590,14 +777,16 @@ async def read_policy_gate(
         owner = await _owner_for(reference, context)
     if owner.user is None or owner.user.id != sdk_id:
         raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", owner.id)
-    merged = {**metadata, **merge_sign_in_method_policy(owner.id, metadata, published)}
+    merged = {**metadata, **merge_sign_in_method_policy(
+        owner.id, metadata, merge_sign_in_method_policy(owner.id, internal_policy, published),
+    )}
     policy = _parse_policy(owner.id, merged, authentication=True)
     if policy.unknown and not policy.methods:
-        return PolicyGate(owner, policy)
+        return PolicyGate(owner, policy, retired_anchor=retired_anchor)
     if rows is None:
         rows = await _protected_rows(owner, context)
     await _assert_graph(owner, merged, rows, context)
-    return PolicyGate(owner, policy, rows)
+    return PolicyGate(owner, policy, rows, retired_anchor)
 
 
 def assert_identity_allowed_by_owner(
@@ -620,9 +809,11 @@ async def _assert_method_not_indexed(method: LoginMethod, tenant_id: str, contex
 
 
 def _retired_primary(gate: PolicyGate, recipe_id: str) -> bool:
-    return bool(gate.policy and recipe_id in (gate.owner.id, gate.owner.alias) and any(
-        entry["recipeUserId"] == gate.owner.id for entry in gate.policy.methods
-    ))
+    return recipe_id in (gate.owner.id, gate.owner.alias) and (
+        gate.retired_anchor or bool(gate.policy and any(
+            entry["recipeUserId"] == gate.owner.id for entry in gate.policy.methods
+        ))
+    )
 
 
 def _retired_recipe(gate: PolicyGate, recipe_id: str, tenant_id: str) -> bool:
@@ -632,6 +823,8 @@ def _retired_recipe(gate: PolicyGate, recipe_id: str, tenant_id: str) -> bool:
 
 
 def is_login_method_allowed_by_policy_gate(method: LoginMethod, tenant_id: str, gate: PolicyGate) -> bool:
+    if _retired_primary(gate, method.recipe_user_id.get_as_string()):
+        return False
     if not gate.policy or (gate.policy.unknown and not gate.policy.methods):
         return True
     if _retired_recipe(gate, method.recipe_user_id.get_as_string(), tenant_id):
@@ -646,7 +839,9 @@ def is_login_method_allowed_by_policy_gate(method: LoginMethod, tenant_id: str, 
 async def _recipe_method(
     owner: Owner, recipe_id: str, context: Optional[UserContext], *, strict: bool,
 ) -> Optional[LoginMethod]:
-    methods = owner.user.login_methods if owner.user else []
+    if owner.user is None:
+        return None
+    methods = owner.user.login_methods
     exact = next((method for method in methods if method.recipe_user_id.get_as_string() == recipe_id), None)
     if exact:
         return exact
@@ -662,20 +857,40 @@ async def _recipe_method(
 async def check_sign_in_method_authentication(
     user_id: str, recipe_user_id: RecipeUserId, tenant_id: str, context: Optional[UserContext] = None,
     *, user: Optional[User] = None, presence: Optional[PolicyPresence] = None, previous: Optional[PolicyGate] = None,
+    check_index: bool = False,
 ) -> tuple[PolicyGate, Optional[LoginMethod]]:
     gate = await read_policy_gate(user_id, context, user=user, presence=presence, previous=previous)
-    if not gate.policy:
-        return gate, None
-    strict = not gate.policy.unknown or bool(gate.policy.methods)
     recipe_id = recipe_user_id.get_as_string()
-    if strict and _retired_recipe(gate, recipe_id, tenant_id):
+    if _retired_primary(gate, recipe_id):
         raise DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", gate.owner.id)
-    method = await _recipe_method(gate.owner, recipe_id, context, strict=strict)
-    if strict and (method is None or tenant_id not in method.tenant_ids):
-        raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED")
-    if method:
-        _assert_method_allowed(method, tenant_id, gate)
+    method = None
+    if gate.policy:
+        strict = not gate.policy.unknown or bool(gate.policy.methods)
+        if strict and _retired_recipe(gate, recipe_id, tenant_id):
+            raise DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", gate.owner.id)
+        method = await _recipe_method(gate.owner, recipe_id, context, strict=strict)
+        if strict and (method is None or tenant_id not in method.tenant_ids):
+            raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED")
+        if method:
+            _assert_method_allowed(method, tenant_id, gate)
+    if check_index:
+        method = method or await _recipe_method(gate.owner, recipe_id, context, strict=False)
+        if method:
+            await _assert_method_not_indexed(method, tenant_id, context)
     return gate, method
+
+
+async def check_sign_in_method_refresh(
+    user_id: str, recipe_user_id: RecipeUserId, tenant_id: str, context: UserContext,
+) -> None:
+    user = await core.get_user(user_id, context)
+    if user is None:
+        return
+    method = next((entry for entry in user.login_methods if
+                   entry.recipe_user_id.get_as_string() == recipe_user_id.get_as_string()), None)
+    if method and (method.recipe_id != "thirdparty" or not real_provider(method.third_party and method.third_party.id)):
+        return
+    await check_sign_in_method_authentication(user_id, recipe_user_id, tenant_id, context, user=user, check_index=True)
 
 
 async def assert_not_retired_primary_recipe(recipe_id: str, user: User, context: UserContext) -> None:
@@ -774,7 +989,7 @@ async def assert_sign_in_method_tenant_association_allowed(
 
 
 def assert_no_policy_in_metadata(owner_id: str, metadata: JsonDict) -> None:
-    if has_sign_in_method_policy(metadata):
+    if has_sign_in_method_restoration_block(metadata):
         _parse_policy(owner_id, metadata)
         raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
 
@@ -843,9 +1058,10 @@ async def assert_no_disconnected_sign_in_methods_at_internal_owner(
 
 def _owner_index_ids(metadata: JsonDict) -> list[str]:
     return list(dict.fromkeys(
-        _INDEX_PREFIX + hash_ for key in sign_in_method_policy_fields(metadata)
-        if _hash(hash_ := key.removeprefix(_COMPLETION_PREFIX) if key.startswith(_COMPLETION_PREFIX)
-                 else key.removeprefix(POLICY_PREFIX))
+        _INDEX_PREFIX + hash_ for key in metadata
+        if is_sign_in_method_operational_metadata_key(key) and _hash(
+            hash_ := key.removeprefix(_COMPLETION_PREFIX).removeprefix(POLICY_PREFIX).removeprefix(_RECONNECT_PREFIX)
+        )
     ))
 
 
@@ -878,7 +1094,7 @@ async def delete_user_and_sign_in_method_policy(
     try:
         verify = _fresh(context)
         remaining = await asyncio.gather(*(_raw(id_, verify) for id_ in ids))
-        if any(has_sign_in_method_policy(raw) for raw in (*before, *remaining)):
+        if any(is_sign_in_method_operational_metadata_key(key) for raw in (*before, *remaining) for key in raw):
             if not await _confirmed_absent(owner_id, verify):
                 raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", owner_id)
             indexes = dict.fromkeys(index for raw in (*before, *remaining) for index in _owner_index_ids(raw))
@@ -927,7 +1143,10 @@ async def inspect_sign_in_method_policy(
         if tenant_id is not None:
             parsed["intents"] = [entry for entry in parsed["intents"] if entry["tenantId"] == tenant_id]
             parsed["completions"] = [entry for entry in parsed["completions"] if entry["tenantId"] == tenant_id]
+        reconnects = _read_reconnect_records(owner.id if user and id_ == sdk_id else id_, raw)
         rows.append({"ownerId": id_, **parsed, "indexIds": _owner_index_ids(raw),
+                     "reconnects": [entry for entry in reconnects if tenant_id is None or entry["tenantId"] == tenant_id],
+                     **({"retiredAnchor": raw[_RETIRED_ANCHOR]} if _RETIRED_ANCHOR in raw else {}),
                      "reassociated": id_ in linked and _is_reassociated(id_, linked[id_], raw)})
     indexes = dict.fromkeys(index for row in rows if row["ownerId"] in (owner.id, sdk_id) for index in row["indexIds"])
     if index_id:

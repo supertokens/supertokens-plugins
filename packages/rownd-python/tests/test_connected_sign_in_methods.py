@@ -85,8 +85,10 @@ def account(monkeypatch):
         state.events.append(("delete", id_, remove_all_linked_accounts))
         user.login_methods.remove(sso)
 
-    async def list_methods(variant=None):
-        return await management.list_connected_sign_in_methods(session, config, variant, {})
+    async def list_methods(variant=None, *, include_disconnected=False):
+        return await management.list_connected_sign_in_methods(
+            session, config, variant, {}, include_disconnected=include_disconnected,
+        )
 
     body: JsonDict = {"method_id": SSO_ID, "expected_user_id": ALIAS, "expected_tenant_id": TENANT}
 
@@ -97,6 +99,12 @@ def account(monkeypatch):
         OWNER, TENANT, RETAINED, "session", EMAIL, NOW - 10_000, NOW + 720_000,
     ))
     monkeypatch.setattr(management, "is_recipe_initialized", lambda _: True)
+    monkeypatch.setattr(management, "_reconnect_provider_available", AsyncMock(return_value=True))
+    monkeypatch.setattr(management, "read_reconnect_state", AsyncMock(
+        side_effect=lambda _, records, __: SimpleNamespace(
+            records=records, attempts=[], indexed={entry["identityHash"] for entry in records},
+        ),
+    ))
     monkeypatch.setattr(management.core, "get_user", current_user)
     monkeypatch.setattr(management.core, "get_user_id_mapping", AsyncMock(return_value=GetUserIdMappingOkResult(OWNER, ALIAS)))
     monkeypatch.setattr(management, "immutable_recipe_user_id", immutable)
@@ -301,9 +309,11 @@ async def test_keeps_recovery_checkpoint_until_all_steps_succeed(account, monkey
     # Core returning a live suppressed method does not reopen a completed operation.
     account.sso.tenant_ids = [TENANT]
     account.user.login_methods.append(account.sso)
-    row = next(row for row in (await account.list_methods())["methods"] if row["kind"] == "sso")
+    assert not any(row["kind"] == "sso" for row in (await account.list_methods())["methods"])
+    row = next(row for row in (await account.list_methods(include_disconnected=True))["methods"] if row["kind"] == "sso")
     assert row["disconnect_block_reason"] == "SIGN_IN_METHOD_ALREADY_DISCONNECTED"
-    assert "pending_disconnect" not in row
+    assert row["disconnected"] and row["pending_reconnect"] and row["can_reconnect"]
+    assert "pending_disconnect" not in row and "identifier" not in row
 
 
 async def test_recovery_is_tenant_scoped_and_still_requires_retained_email(account, monkeypatch):
@@ -318,3 +328,59 @@ async def test_recovery_is_tenant_scoped_and_still_requires_retained_email(accou
         "id": SSO_ID, "kind": "sso", "provider": "google", "verified": True, "pending_disconnect": True,
         "can_disconnect": False, "disconnect_block_reason": "SIGN_IN_METHOD_RETAINED_EMAIL_REQUIRED",
     }]
+
+
+@pytest.mark.parametrize(("pending", "retained", "fresh", "reason"), [
+    (True, False, False, "SIGN_IN_METHOD_EMAIL_CHANGE_PENDING"),
+    (False, False, False, "SIGN_IN_METHOD_RETAINED_EMAIL_REQUIRED"),
+    (False, True, False, "SIGN_IN_METHOD_REAUTHENTICATION_REQUIRED"),
+    (False, True, True, "SIGN_IN_METHOD_PROVIDER_UNAVAILABLE"),
+])
+async def test_disconnected_list_checks_reconnect_eligibility_in_order(
+    account, monkeypatch, pending, retained, fresh, reason,
+):
+    await account.disconnect()
+    account.retained.verified = retained
+    if pending:
+        account.state.metadata["rownd_pending_verification"] = [{"tenantId": TENANT, "field": "email"}]
+    if not fresh:
+        account.state.now += 600_000
+    provider = AsyncMock(return_value=False)
+    monkeypatch.setattr(management, "_reconnect_provider_available", provider)
+    row = next(row for row in (await account.list_methods(include_disconnected=True))["methods"] if row["kind"] == "sso")
+    assert not row["can_reconnect"] and row["reconnect_block_reason"] == reason
+    assert provider.await_count == int(pending is False and retained and fresh)
+
+
+@pytest.mark.parametrize("linked_tenants", [["other"], [TENANT]], ids=["other-tenant", "session-tenant"])
+async def test_pending_reconnect_requires_linked_method_in_session_tenant(account, linked_tenants):
+    await account.disconnect()
+    account.sso.tenant_ids = linked_tenants
+    account.user.login_methods.append(account.sso)
+    row = next(row for row in (await account.list_methods(include_disconnected=True))["methods"] if row["kind"] == "sso")
+    assert row["disconnected"] and row["can_reconnect"]
+    assert ("pending_reconnect" in row) is (TENANT in linked_tenants)
+
+
+@pytest.mark.parametrize("provider_type,available", [("oauth2", True), ("saml", False)])
+async def test_ambiguous_client_reconnect_availability_checks_provider_type(monkeypatch, provider_type, available):
+    from supertokens_python.recipe.thirdparty import ProviderClientConfig, ProviderConfig, ProviderInput, ThirdPartyRecipe
+    from supertokens_python.recipe.thirdparty.exceptions import ClientTypeNotFoundError
+
+    provider_id = "custom-provider"
+    static = ProviderInput(ProviderConfig(third_party_id=provider_id, clients=[
+        ProviderClientConfig(client_type="web", client_id="web-id"),
+        ProviderClientConfig(client_type="native", client_id="native-id"),
+    ]))
+    monkeypatch.setattr(ThirdPartyRecipe, "get_instance", lambda: SimpleNamespace(providers=[static]))
+    monkeypatch.setattr(management, "is_recipe_initialized", lambda _: True)
+    monkeypatch.setattr(management.multitenancy, "get_tenant", AsyncMock(
+        return_value=SimpleNamespace(third_party_providers=[]),
+    ))
+    get_provider = AsyncMock(side_effect=[
+        ClientTypeNotFoundError("please provide exactly one client config or pass clientType or tenantId"),
+        SimpleNamespace(provider_type=provider_type),
+    ])
+    monkeypatch.setattr(management.thirdparty, "get_provider", get_provider)
+    assert await management._reconnect_provider_available(TENANT, provider_id, {}) is available
+    assert get_provider.await_count == 2

@@ -8,6 +8,7 @@ from supertokens_python.recipe.accountlinking.interfaces import LinkAccountsOkRe
 from supertokens_python.types import LoginMethod, RecipeUserId
 
 import supertokens_rownd.supertokens_repository as impl
+from supertokens_rownd.config import bind_request_config
 from supertokens_rownd.errors import RowndEmailChangeError
 from supertokens_rownd.types import JsonDict, RowndPluginConfig
 
@@ -117,7 +118,7 @@ async def test_email_change_rollback_logs_safe_warning(
     monkeypatch.setattr(impl.emailverification_asyncio, "unverify_email", unverify)
     monkeypatch.setattr(impl, "replace_primary_user_metadata", restore_metadata)
 
-    with caplog.at_level(logging.DEBUG, logger="supertokens_rownd"):
+    with bind_request_config(config, "public"), caplog.at_level(logging.DEBUG, logger="supertokens_rownd"):
         with pytest.raises(RowndEmailChangeError) as caught:
             completion = await impl.complete_pending_email_verification(
                 recipe_user_id, email, user_context, session_handle="session-handle"

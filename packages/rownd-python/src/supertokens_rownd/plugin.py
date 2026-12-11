@@ -84,6 +84,7 @@ from supertokens_python.recipe.thirdparty.interfaces import (
 from supertokens_python.recipe.thirdparty.provider import Provider, RedirectUriInfo
 from supertokens_python.recipe.thirdparty.types import RawUserInfoFromProvider, UserInfo
 from supertokens_python.types import RecipeUserId, User
+from supertokens_python.types.auth_utils import LinkingToSessionUserFailedError
 from supertokens_python.types.base import UserContext
 from supertokens_python.types.recipe import BaseAPIInterface, BaseRecipeInterface
 from supertokens_python.types.response import GeneralErrorResponse
@@ -117,6 +118,7 @@ from .config import (
     assert_app_variant_is_configured,
     set_active_rownd_config,
 )
+from .connected_sign_in_methods import connected_sign_in_methods_are_available
 from .email_change_session_recovery import restore_session_after_failed_email_change
 from .disconnected_sign_in_identities import (
     PolicyPresence,
@@ -124,7 +126,8 @@ from .disconnected_sign_in_identities import (
     assert_sign_in_identity_not_indexed, assert_sign_in_method_link_allowed,
     assert_sign_in_method_tenant_association_allowed,
     assert_standalone_link_candidate_has_no_policy,
-    check_sign_in_method_authentication, delete_user_and_sign_in_method_policy, read_policy_gate, real_provider,
+    check_sign_in_method_authentication, check_sign_in_method_refresh,
+    delete_user_and_sign_in_method_policy, read_policy_gate, real_provider,
 )
 from .errors import (
     DisconnectedSignInMethodError,
@@ -137,6 +140,12 @@ from .errors import (
     RowndSignInMethodError,
 )
 from .logger import log_debug, log_warning
+from .reconnect_sign_in_method import (
+    CONFLICT, INCOMPLETE, INVALID_REQUEST, UNAVAILABLE, ReconnectAttempt, ReconnectIdentity, ReconnectMarker,
+    authorize_reconnect, cleanup_failed_reconnect, finish_reconnect, read_reconnect_marker,
+    reconnect_authorization, reconnect_covers, reconnect_failure, reconnect_failure_reason, record_reconnect_link,
+    verify_reconnect_link_candidate, verify_reconnect_link_result,
+)
 from .plugin_implementation import (
     handle_app_config,
     handle_connected_sign_in_methods,
@@ -1822,7 +1831,13 @@ def _thirdparty_function_override():
             operation = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
             identity = (tenant_id, third_party_id, third_party_user_id)
             try:
-                await _assert_thirdparty_identity_allowed(identity, session, user_context)
+                covered = reconnect_covers(user_context, identity=identity)
+                if reconnect_authorization(user_context) and not reconnect_covers(
+                    user_context, identity=identity, primary_id=session.get_user_id(user_context) if session else None,
+                ):
+                    reconnect_failure(CONFLICT)
+                if not covered:
+                    await _assert_thirdparty_identity_allowed(identity, session, user_context)
                 if operation is not None:
                     operation.checked_identity = identity
                     if operation.actual is not None:
@@ -1834,8 +1849,13 @@ def _thirdparty_function_override():
                     raw_user_info_from_provider, session, should_try_linking_with_session_user,
                     tenant_id, user_context,
                 )
+                if covered and isinstance(result, LinkingToSessionUserFailedError):
+                    # The Python API's SDK error map omits INPUT_USER_IS_NOT_A_PRIMARY_USER.
+                    return SignInUpNotAllowed(CONFLICT)
                 if isinstance(result, SignInUpOkResult):
-                    if result.created_new_recipe_user:
+                    if covered:
+                        record_reconnect_link(result.user, result.recipe_user_id.get_as_string(), user_context)
+                    elif result.created_new_recipe_user:
                         await assert_sign_in_identity_not_indexed(*identity, user_context)
                     if operation is None:
                         await check_sign_in_method_authentication(
@@ -1845,6 +1865,8 @@ def _thirdparty_function_override():
                         operation.actual = ThirdPartyAuthentication(result.user, result.recipe_user_id, *identity)
                 return result
             except DisconnectedSignInMethodError as error:
+                if reconnect_authorization(user_context):
+                    raise
                 log_policy_event("rownd_disconnect_auth_denied", error.code, "thirdparty", error.owner_id)
                 return SignInUpNotAllowed(error.code)
             finally:
@@ -1900,26 +1922,61 @@ def _thirdparty_api_override(config: RowndPluginConfig):
             context = create_derived_user_context(user_context, {
                 "rowndAppVariantId": app_variant_id, THIRD_PARTY_AUTHENTICATION: operation,
             })
-            wrapped = with_apple_jwks_retry(provider, request_config)
-            if (
-                session is not None and should_try_linking_with_session_user is not False
-                and real_provider(provider.id) and provider.provider_type == "oauth2"
-            ):
-                wrapped = copy(wrapped)
-                original_get_user_info = wrapped.get_user_info
+            body = await api_options.request.json()
+            marker = read_reconnect_marker(body)
+            attempt = ReconnectAttempt.start(tenant_id, provider.id) if marker is not None else None
+            if attempt is not None:
+                reason = (
+                    INVALID_REQUEST if marker == "invalid" or session is None
+                    or should_try_linking_with_session_user is not True or provider.provider_type != "oauth2"
+                    else UNAVAILABLE if not connected_sign_in_methods_are_available(request_config) else None
+                )
+                if reason:
+                    attempt.denied(reason)
+                    return SignInUpNotAllowed(reason)
+                client_type = body.get("clientType") if isinstance(body, dict) else None
+                # The SDK chooses the initial provider before learning the session tenant.
+                try:
+                    resolved_provider = await api_options.recipe_implementation.get_provider(
+                        provider.id, client_type if isinstance(client_type, str) else None, tenant_id, context,
+                    )
+                except Exception:
+                    resolved_provider = None
+                if resolved_provider is None or resolved_provider.provider_type != "oauth2":
+                    attempt.denied(INVALID_REQUEST)
+                    return SignInUpNotAllowed(INVALID_REQUEST)
+                provider = resolved_provider
 
-                async def get_user_info(oauth_tokens: UserContext, user_context: UserContext) -> UserInfo:
-                    info = await original_get_user_info(oauth_tokens, user_context)
-                    identity = (tenant_id, provider.id, info.third_party_user_id)
-                    # Check before the SDK translates preflight link failures into generic messages.
-                    await assert_sign_in_identity_not_indexed(*identity, user_context)
-                    return info
-
-                wrapped.get_user_info = get_user_info
+            verified_identity: Optional[ReconnectIdentity] = None
+            checking_final_state = False
             buffered = BufferedAuthenticationResponse(api_options.response)
             options = copy(api_options)
             options.response = buffered
             try:
+                wrapped = with_apple_jwks_retry(provider, request_config)
+                if attempt or (
+                    session is not None and should_try_linking_with_session_user is not False
+                    and real_provider(provider.id) and provider.provider_type == "oauth2"
+                ):
+                    wrapped = copy(wrapped)
+                    original_get_user_info = wrapped.get_user_info
+
+                    async def get_user_info(oauth_tokens: UserContext, user_context: UserContext) -> UserInfo:
+                        nonlocal verified_identity
+                        info = await original_get_user_info(oauth_tokens, user_context)
+                        identity = (tenant_id, provider.id, info.third_party_user_id)
+                        # The SDK can reject linking during preflight, before sign_in_up runs.
+                        if attempt and isinstance(marker, ReconnectMarker):
+                            await authorize_reconnect(
+                                session, should_try_linking_with_session_user, identity, marker,
+                                request_config, app_variant_id, context, attempt,
+                            )
+                            verified_identity = identity
+                        else:
+                            await assert_sign_in_identity_not_indexed(*identity, user_context)
+                        return info
+
+                    wrapped.get_user_info = get_user_info
                 result = await original_sign_in_up_post(
                     wrapped, redirect_uri_info, oauth_tokens, session,
                     should_try_linking_with_session_user, tenant_id, options, context,
@@ -1930,6 +1987,10 @@ def _thirdparty_api_override(config: RowndPluginConfig):
                     returned_session = result.session
                     operation.sessions.append(returned_session)
                     actual = operation.actual
+                    reconnect = reconnect_authorization(context)
+                    if attempt and (not reconnect or not actual or not session
+                                    or returned_session.get_handle(context) != session.get_handle(context)):
+                        reconnect_failure(INCOMPLETE)
                     anonymous_provider = provider.id in (INSTANT_AUTH_METHOD_ID, GUEST_AUTH_METHOD_ID)
                     if (actual is None and not anonymous_provider) or (actual is not None and (
                         actual.tenant_id != tenant_id or actual.provider_id != provider.id
@@ -1939,6 +2000,11 @@ def _thirdparty_api_override(config: RowndPluginConfig):
                         raise RowndSignInMethodError(
                             "SIGN_IN_METHOD_AUTHENTICATION_UNPROVEN", 403, "The authenticated sign-in method changed.",
                         )
+                    if reconnect and actual and session:
+                        await finish_reconnect(
+                            session, request_config, app_variant_id, context, actual.recipe_user_id.get_as_string(),
+                        )
+                        checking_final_state = True
                     await record_rownd_app_variant_for_user(
                         request_config, user_id, app_variant_id, context,
                         user_snapshot=user_snapshot, tenant_id=tenant_id,
@@ -1969,8 +2035,16 @@ def _thirdparty_api_override(config: RowndPluginConfig):
                         request_config, returned_session, user_id, app_variant_id, context, real_provider(provider.id),
                         user_snapshot=user_snapshot, inspect_policy=inspect_policy,
                     )
+                    if reconnect:
+                        reconnect.attempt.log("rownd_reconnect_completed", "verify", "OK")
                     buffered.publish()
                 else:
+                    if verified_identity:
+                        await cleanup_failed_reconnect(verified_identity, context)
+                    if attempt and isinstance(result, SignInUpNotAllowed):
+                        reconnect = reconnect_authorization(context)
+                        (reconnect.attempt if reconnect else attempt).failed("link", CONFLICT)
+                        result = SignInUpNotAllowed(CONFLICT)
                     await _revoke_unpublished_sessions(operation.sessions, session, context, _detach_unpublished_session(api_options.request))
                 return result
             except asyncio.CancelledError:
@@ -1978,6 +2052,16 @@ def _thirdparty_api_override(config: RowndPluginConfig):
                 raise
             except Exception as error:
                 await _revoke_unpublished_sessions(operation.sessions, session, context, _detach_unpublished_session(api_options.request))
+                if attempt:
+                    if verified_identity and not checking_final_state:
+                        await cleanup_failed_reconnect(verified_identity, context)
+                    if checking_final_state:
+                        reconnect = reconnect_authorization(context)
+                        (reconnect.attempt if reconnect else attempt).failed("verify", INCOMPLETE)
+                        return SignInUpNotAllowed(INCOMPLETE)
+                    reason = reconnect_failure_reason(error)
+                    if reason:
+                        return SignInUpNotAllowed(reason)
                 if isinstance(error, DisconnectedSignInMethodError):
                     log_policy_event("rownd_disconnect_auth_denied", error.code, "thirdparty_post", error.owner_id)
                     return SignInUpNotAllowed(error.code)
@@ -2025,6 +2109,16 @@ async def _assert_native_session_publication(
             raise AdministrativePolicyError("Orphan mapping recovery is incomplete")
 
 
+async def _assert_native_session_binding(
+    user_id: str, recipe_user_id: str, tenant_id: str, context: UserContext,
+) -> None:
+    from .provider_session import assert_provider_session_membership
+
+    # Publication starts a fresh read phase. Membership can reuse its mapping and metadata reads.
+    await _assert_native_session_publication(user_id, recipe_user_id, context)
+    await assert_provider_session_membership(user_id, recipe_user_id, tenant_id, context)
+
+
 def _session_function_override(config: RowndPluginConfig):
     def override(original: SessionRecipeInterface) -> SessionRecipeInterface:
         original_create_new_session = original.create_new_session
@@ -2059,7 +2153,6 @@ def _session_function_override(config: RowndPluginConfig):
             tenant_id: str,
             user_context: UserContext,
         ):
-            from .provider_session import assert_provider_session_membership
             from .migration_plan import claim_session_evidence, finish_coordinated_session
 
             authentication = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
@@ -2067,9 +2160,8 @@ def _session_function_override(config: RowndPluginConfig):
                                                 recipe_user_id.get_as_string(), tenant_id)
             migration_request = bool(user_context.get(MIGRATION_REQUEST_ID))
             if evidence is None:
-                await _assert_native_session_publication(user_id, recipe_user_id.get_as_string(), user_context)
                 try:
-                    await assert_provider_session_membership(user_id, recipe_user_id.get_as_string(), tenant_id, user_context)
+                    await _assert_native_session_binding(user_id, recipe_user_id.get_as_string(), tenant_id, user_context)
                 except MigrationError:
                     # The immutable primary can survive without its retired credential.
                     try:
@@ -2093,6 +2185,7 @@ def _session_function_override(config: RowndPluginConfig):
                 try:
                     gate, _ = await check_sign_in_method_authentication(
                         user_id, recipe_user_id, tenant_id, user_context, presence=presence,
+                        check_index=authentication is None,
                     )
                 except DisconnectedSignInMethodError as error:
                     if authentication or issuance or evidence is not None or migration_request:
@@ -2117,6 +2210,8 @@ def _session_function_override(config: RowndPluginConfig):
                 request_config, user_id, payload, app_variant_id, user_context,
                 recipe_user_id.get_as_string(), True, inspect_policy=inspect_policy,
             )
+            if reconnect_authorization(user_context):
+                reconnect_failure(INCOMPLETE)
             payload = {**payload, **rownd_claims, **is_anonymous_claim}
             session = await original_create_new_session(
                 user_id,
@@ -2129,8 +2224,7 @@ def _session_function_override(config: RowndPluginConfig):
             )
             try:
                 if evidence is None:
-                    await _assert_native_session_publication(user_id, recipe_user_id.get_as_string(), user_context)
-                    await assert_provider_session_membership(user_id, recipe_user_id.get_as_string(), tenant_id, user_context)
+                    await _assert_native_session_binding(user_id, recipe_user_id.get_as_string(), tenant_id, user_context)
                 else:
                     # The private coordinator owns the fresh post-hook phase, after
                     # this SDK call and any outer session hooks have returned.
@@ -2153,12 +2247,23 @@ def _session_function_override(config: RowndPluginConfig):
             user_context: UserContext,
         ):
             from .provider_session import assert_provider_session_membership
+
             session = await original_refresh_session(refresh_token, anti_csrf_token, disable_anti_csrf, user_context)
             try:
-                await _assert_native_session_publication(
-                    session.get_user_id(), session.get_recipe_user_id().get_as_string(),
-                    user_context,
+                await check_sign_in_method_refresh(
+                    session.get_user_id(user_context), session.get_recipe_user_id(user_context),
+                    session.get_tenant_id(user_context), user_context,
                 )
+            except DisconnectedSignInMethodError as error:
+                await session.revoke_session(user_context)
+                log_policy_event("rownd_disconnect_auth_denied", error.code, "refresh_session",
+                                 error.owner_id or session.get_user_id(user_context))
+                raise UnauthorisedError(error.code, True) from error
+            try:
+                await _assert_native_session_publication(
+                    session.get_user_id(), session.get_recipe_user_id().get_as_string(), user_context,
+                )
+                utils.clear_supertokens_core_call_cache(user_context)
                 await assert_provider_session_membership(
                     session.get_user_id(), session.get_recipe_user_id().get_as_string(),
                     session.get_tenant_id(), user_context,
@@ -2401,6 +2506,12 @@ def _accountlinking_config_override(config: RowndPluginConfig):
             if user_context.get("rowndDisableAutomaticAccountLinking") is True:
                 return ShouldNotAutomaticallyLink()
             candidate = new_account_info.third_party
+            if candidate is not None and real_provider(candidate.id):
+                identity = (tenant_id, candidate.id, candidate.user_id)
+                if reconnect_covers(user_context, primary_id=user.id if user else None, identity=identity):
+                    return ShouldAutomaticallyLink(should_require_verification=False)
+                if user is not None and reconnect_covers(user_context, identity=identity):
+                    return ShouldNotAutomaticallyLink()
             if candidate is not None and real_provider(candidate.id) and (user is not None or session_ is not None):
                 owner_id = user.id if user is not None else cast(SessionContainer, session_).get_user_id(user_context)
                 try:
@@ -2503,6 +2614,19 @@ def _accountlinking_function_override(config: RowndPluginConfig):
                     )
 
             try:
+                reconnect = reconnect_authorization(user_context)
+                if reconnect:
+                    try:
+                        if not await verify_reconnect_link_candidate(user_context, primary_user_id, id_):
+                            raise DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", reconnect.owner_id)
+                        await assert_standalone_link_candidate_has_no_policy(id_, user_context)
+                        result = await original_link(recipe_user_id, primary_user_id, user_context)
+                        if isinstance(result, LinkAccountsOkResult):
+                            verify_reconnect_link_result(result.user, id_, user_context)
+                        return result
+                    except Exception as error:
+                        reconnect.attempt.failed("link", reconnect_failure_reason(error) or INCOMPLETE)
+                        raise
                 donor_metadata = None
                 issuance = get_operation(user_context, PASSWORDLESS_LINK_CANDIDATE, PasswordlessIssuance)
                 if issuance is not None:

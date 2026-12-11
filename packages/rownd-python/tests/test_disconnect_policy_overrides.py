@@ -29,6 +29,7 @@ async def test_sdk_success_without_authentication_does_not_publish_or_keep_sessi
     ))
     request = SimpleNamespace(
         get_query_param=lambda _: None, get_session=lambda: session, set_session_as_none=Mock(),
+        json=AsyncMock(return_value={}),
     )
 
     async def sign_in(_provider, _uri, _tokens, _session, _link, _tenant, options, context):
@@ -155,7 +156,8 @@ async def test_allowed_sso_publishes_using_one_final_policy_snapshot(monkeypatch
 
     monkeypatch.setattr(plugin, "build_rownd_session_and_anonymous_claims", build_claims)
     response = Mock()
-    request = SimpleNamespace(get_query_param=lambda _: None, get_session=lambda: session, set_session_as_none=Mock())
+    request = SimpleNamespace(get_query_param=lambda _: None, get_session=lambda: session, set_session_as_none=Mock(),
+                              json=AsyncMock(return_value={}))
 
     async def sign_in(_provider, _uri, _tokens, _session, _link, _tenant, options, context):
         context[THIRD_PARTY_AUTHENTICATION].actual = ThirdPartyAuthentication(user, recipe, "public", "google", "subject")
@@ -183,7 +185,8 @@ async def test_cancelled_sso_detaches_response_without_waiting_for_revocation():
         await allow_revocation.wait()
 
     session = cast(Any, SimpleNamespace(get_handle=lambda _: "new", revoke_session=revoke))
-    request = SimpleNamespace(get_query_param=lambda _: None, get_session=lambda: session, set_session_as_none=Mock())
+    request = SimpleNamespace(get_query_param=lambda _: None, get_session=lambda: session, set_session_as_none=Mock(),
+                              json=AsyncMock(return_value={}))
     response = Mock()
 
     async def sign_in(_provider, _uri, _tokens, _session, _link, _tenant, options, context):

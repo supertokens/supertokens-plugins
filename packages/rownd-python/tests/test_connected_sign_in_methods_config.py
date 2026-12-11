@@ -49,7 +49,9 @@ def test_app_config_resolves_capability_per_tenant(rownd_client, static, dynamic
     response = client.get(APP_CONFIG, params={"tenantId": "override"})
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
     if available:
-        assert response.json()["plugin_capabilities"] == {"connected_sign_in_methods": {"version": 1}}
+        assert response.json()["plugin_capabilities"] == {
+            "connected_sign_in_methods": {"version": 1, "reconnect": {"version": 1}},
+        }
     else:
         assert "plugin_capabilities" not in response.json()
     default_response = client.get(APP_CONFIG)
@@ -104,7 +106,7 @@ async def test_management_handler_binds_and_restores_resolved_configuration(monk
     resolve = AsyncMock(return_value={"connected_sign_in_methods": {"enabled": True}})
     config = RowndPluginConfig(resolve_config=resolve)
 
-    async def manage(session, resolved, app_variant, context, *args):
+    async def manage(session, resolved, app_variant, context, *args, **kwargs):
         assert get_request_config(config) is resolved
         assert resolved.connected_sign_in_methods == {"enabled": True}
         return {"status": "OK"}
