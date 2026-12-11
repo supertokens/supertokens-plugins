@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import suppress
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Literal, Optional
 from uuid import uuid4
 
 from supertokens_python.interfaces import GetUserIdMappingOkResult
@@ -14,7 +14,8 @@ from supertokens_python.types.base import UserContext
 from . import supertokens_repository as repo
 from .authentication_operation import MIGRATION_REQUEST_ID
 from .disconnected_sign_in_identities import (
-    assert_no_policy_in_metadata, has_sign_in_method_policy, is_login_method_allowed_by_policy_gate, read_policy_gate,
+    assert_no_policy_in_metadata, has_sign_in_method_policy, has_sign_in_method_restoration_block,
+    is_login_method_allowed_by_policy_gate, read_policy_gate,
 )
 from .errors import DisconnectedSignInMethodError, MigrationError, MigrationErrorReason
 from .migration_plan import _debt_ids, _read_literal_metadata
@@ -24,18 +25,21 @@ from .session_authentication import proven_session_authentication
 from .types import RowndPluginConfig
 
 
-async def has_mapped_disconnect_policy(source: str, context: UserContext) -> bool:
+async def mapped_restoration_block(
+    source: str, context: UserContext,
+) -> Literal["disconnect-policy", "retired-anchor"] | None:
     source_metadata = await _read_literal_metadata(source, context)
     mapping = await repo.get_user_id_mapping(source, "EXTERNAL", context)
     owner_id = mapping.supertokens_user_id if isinstance(mapping, GetUserIdMappingOkResult) else source
     owner_metadata = await _read_literal_metadata(owner_id, context) if owner_id != source else source_metadata
-    if not any(has_sign_in_method_policy(row or {}) for row in (source_metadata, owner_metadata)):
-        return False
+    rows = (source_metadata or {}, owner_metadata or {})
+    if not any(map(has_sign_in_method_restoration_block, rows)):
+        return None
     if isinstance(mapping, GetUserIdMappingOkResult) and await repo.get_user(source, context):
-        return True
-    for row in (source_metadata, owner_metadata):
-        assert_no_policy_in_metadata(owner_id, row or {})
-    return False
+        return "disconnect-policy" if any(map(has_sign_in_method_policy, rows)) else "retired-anchor"
+    for row in rows:
+        assert_no_policy_in_metadata(owner_id, row)
+    return None
 
 
 async def _owner(source: str, tenant: str, context: UserContext) -> tuple[str, str, str, bool]:
@@ -89,7 +93,7 @@ async def _owner(source: str, tenant: str, context: UserContext) -> tuple[str, s
     if await _read_literal_metadata(email_debt, context) != {}:
         raise invalid()
     gate = None
-    if any(has_sign_in_method_policy(record) for record in records.values()):
+    if any(map(has_sign_in_method_restoration_block, records.values())):
         sdk_metadata = records.get(user.id)
         if sdk_metadata is None:
             raise DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED", target)

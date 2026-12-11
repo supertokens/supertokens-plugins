@@ -59,6 +59,9 @@ class FakeRequest:
     def get_query_param(self, key: str) -> Optional[str]:
         return self.query.get(key)
 
+    async def json(self) -> Dict[str, Any]:
+        return {}
+
     def get_session(self):
         return None
 

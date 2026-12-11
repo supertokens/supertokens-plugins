@@ -184,7 +184,7 @@ async def test_blocked_migration_aliases_return_422_without_session(
     create_session = AsyncMock()
     monkeypatch.setattr(session_asyncio, "create_new_session", create_session)
     monkeypatch.setattr(migration_plan, "read_completed_migration", AsyncMock(return_value=None))
-    monkeypatch.setattr(mapped_session, "has_mapped_disconnect_policy", AsyncMock(return_value=False))
+    monkeypatch.setattr(mapped_session, "mapped_restoration_block", AsyncMock(return_value=None))
     monkeypatch.setattr(impl, "read_fresh_migration_snapshot", AsyncMock())
     monkeypatch.setattr(impl, "get_raw_user_metadata", AsyncMock(return_value={}))
     monkeypatch.setattr(

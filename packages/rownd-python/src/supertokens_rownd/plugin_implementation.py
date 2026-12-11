@@ -146,7 +146,7 @@ async def handle_app_config(
         )
     result = {"status": "OK", **app_config}
     if connected_sign_in_methods_are_available(config):
-        result["plugin_capabilities"] = {"connected_sign_in_methods": {"version": 1}}
+        result["plugin_capabilities"] = {"connected_sign_in_methods": {"version": 1, "reconnect": {"version": 1}}}
     return utils.json_response(response, result)
 
 
@@ -174,7 +174,10 @@ async def handle_connected_sign_in_methods(
                     session, config, app_variant_id, user_context, await utils.get_json_body(request),
                 )
             else:
-                result = await list_connected_sign_in_methods(session, config, app_variant_id, user_context)
+                result = await list_connected_sign_in_methods(
+                    session, config, app_variant_id, user_context,
+                    include_disconnected=request.get_query_param("include_disconnected") == "1",
+                )
     except Exception as error:
         status = 409
         reauthentication = None
@@ -506,15 +509,18 @@ async def _handle_migrate(
 
         plan = await read_completed_migration(config, source, user_context)
         owner = None
-        from .mapped_session import create_mapped_session, has_mapped_disconnect_policy
+        block = None
+        from .mapped_session import create_mapped_session, mapped_restoration_block
 
         if plan is None:
             # The entry reader already opened this fresh, read-only SDK phase.
             # Keep its literal reads through conservative fallback discovery.
             await assert_source_not_superseded_in_phase(rownd_user_id, user_context)
-            owner = await _resolve_consolidated_owner(
-                rownd_user_id, tenant_id, user_context, fetch_fresh_profile,
-            )
+            block = await mapped_restoration_block(rownd_user_id, user_context)
+            if block is None:
+                owner = await _resolve_consolidated_owner(
+                    rownd_user_id, tenant_id, user_context, fetch_fresh_profile,
+                )
         owner_id: str = owner["canonical_rownd_id"] if owner is not None else rownd_user_id
         republish_owner = owner_id
         canonical = config.metadata_mode == "canonical"
@@ -533,10 +539,12 @@ async def _handle_migrate(
                 config, source, owner, request, response, tenant_id, app_variant_id,
                 user_context, migration_state, read_fresh_source, fetch_fresh_profile, **session_hooks,
             )
-        elif await has_mapped_disconnect_policy(rownd_user_id, user_context):
+        elif block is not None:
+            if block == "retired-anchor":
+                republish_owner = None
             result = await create_mapped_session(
                 config, rownd_user_id, tenant_id, app_variant_id, request, response, user_context,
-                **session_hooks,
+                **(session_hooks if block == "disconnect-policy" else {}),
             )
             migration_state.update(path="already_complete", target_source="mapping", supertokens_user_id=result)
         else:

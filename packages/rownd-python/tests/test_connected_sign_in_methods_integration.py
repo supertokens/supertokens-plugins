@@ -94,7 +94,8 @@ def _provider(subject, email):
             return {"access_token": "fixture-oauth-token"}
 
         async def user_info(oauth_tokens, user_context):
-            return UserInfo(subject, UserInfoEmail(email, True))
+            return UserInfo(oauth_tokens.get("fixture_subject", subject),
+                            UserInfoEmail(oauth_tokens.get("fixture_email", email), True))
 
         provider.exchange_auth_code_for_oauth_tokens = exchange
         provider.get_user_info = user_info
@@ -142,7 +143,9 @@ async def test_removes_only_the_sso_recipe_and_preserves_account(connected_accou
     unrelated_session = await sessions.create_new_session_without_request_response(other_tenant, unrelated.recipe_user_id)
     capability = client.get(APP_CONFIG)
     assert capability.headers["cache-control"] == "no-store"
-    assert capability.json()["plugin_capabilities"] == {"connected_sign_in_methods": {"version": 1}}
+    assert capability.json()["plugin_capabilities"] == {
+        "connected_sign_in_methods": {"version": 1, "reconnect": {"version": 1}},
+    }
     native = _google_sign_in(client)
     assert native.json()["status"] == "OK", native.text
     sso_headers = auth_headers(native.headers["st-access-token"])
