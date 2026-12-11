@@ -273,11 +273,12 @@ describe("dual-write metadata transition mode", () => {
       configure("dual-write");
       puts = [];
       await updateUserPresentationMetadata(externalId, { first_name: null, custom: { next: true } });
+      // Without an SDK snapshot, authoritative values ride the same PUT unconditionally.
       expect(puts).toEqual([
         { id: internalId, patch: { first_name: null, custom: { next: true },
           rownd_profile_authoritative_fields: ["deleted", "first_name", "custom"] } },
         { id: externalId, patch: { first_name: null, custom: { next: true },
-          rownd_profile_authoritative_fields: ["deleted", "first_name", "custom"] } },
+          rownd_profile_authoritative_fields: ["deleted", "first_name", "custom"], deleted: null } },
       ]);
     },
   );
@@ -287,7 +288,7 @@ describe("dual-write metadata transition mode", () => {
     configure("dual-write");
     await updateUserPresentationMetadata(externalId, { rownd_app_variants: { public: ["x"] }, first_name: "Edited" });
     expect(puts[puts.length - 1]).toEqual({ id: externalId, patch: { first_name: "Edited",
-      rownd_profile_authoritative_fields: ["deleted", "rownd_app_variants", "first_name"] } });
+      rownd_profile_authoritative_fields: ["deleted", "rownd_app_variants", "first_name"], deleted: null } });
   });
 
   it("does not mirror unmapped writes or compatibility-mode writes", async () => {
@@ -415,6 +416,139 @@ describe("dual-write metadata transition mode", () => {
     await recordRowndAppVariantForUser(externalId, "blue", {}, "public");
     expect(puts).toEqual([{ id: externalId, patch: { rownd_profile_authoritative_fields: ["deleted"] } }]);
     await expectEqualPresentation();
+  });
+
+  describe("authoritative values on the SDK record", () => {
+    // Pre-2.0 Hub clients echoed derived meta, so activity keys became authority on the
+    // primary while `/user/meta` drops them from writes. This is the state earlier
+    // mirrors left behind: the SDK record claims authority over values it lacks.
+    function installStaleAuthority() {
+      install({ mapped: true, linked: true, source: "internal" });
+      const primary = store.get(internalId)!;
+      store.set(internalId, { ...primary, last_active: "2026-01-02T00:00:00.000Z", created: "2025-01-01T00:00:00.000Z",
+        rownd_profile_authoritative_fields: ["deleted", "last_active", "created", "custom"] });
+    }
+
+    async function publishStale() {
+      await publish();
+      const sdk = store.get(externalId)!;
+      delete sdk.last_active;
+      store.set(externalId, { ...sdk, created: "stale", deleted: "Stale" });
+      expect(await projections("canonical")).not.toEqual(await projections("compatibility"));
+    }
+
+    function expectAuthoritativeValuesMirrored() {
+      const primary = store.get(internalId)!;
+      const sdk = store.get(externalId)!;
+      expect(sdk.rownd_profile_authoritative_fields).toEqual(primary.rownd_profile_authoritative_fields);
+      for (const key of primary.rownd_profile_authoritative_fields as string[]) {
+        expect(Object.prototype.hasOwnProperty.call(sdk, key)).toBe(Object.prototype.hasOwnProperty.call(primary, key));
+        expect(sdk[key]).toEqual(primary[key]);
+      }
+    }
+
+    it("mirrors values a `/user/meta` write establishes authority over but drops", async () => {
+      installStaleAuthority();
+      await publishStale();
+      configure("dual-write");
+      puts = [];
+      await updateUserMetadata(externalId, { overlay: "edited", last_active: "client echo", last_sign_in: null });
+      expect(puts.map(({ id }) => id)).toEqual([internalId, externalId]);
+      expect(puts[0]!.patch).not.toHaveProperty("last_active");
+      expect(puts[1]!.patch).toMatchObject({ overlay: "edited", last_active: "2026-01-02T00:00:00.000Z",
+        created: "2025-01-01T00:00:00.000Z", deleted: null });
+      expectAuthoritativeValuesMirrored();
+      expect(store.get(externalId)).not.toHaveProperty("deleted");
+      await expectEqualPresentation();
+    });
+
+    it("repairs stale authoritative values on a non-profile write without extra Core calls", async () => {
+      installStaleAuthority();
+      await publishStale();
+      configure("dual-write");
+      puts = [];
+      vi.mocked(UserMetadata.getUserMetadata).mockClear();
+      await recordRowndAppVariantForUser(externalId, "blue", {}, "public");
+      const reads = vi.mocked(UserMetadata.getUserMetadata).mock.calls.length;
+      expect(puts).toEqual([{ id: externalId, patch: { last_active: "2026-01-02T00:00:00.000Z",
+        created: "2025-01-01T00:00:00.000Z", deleted: null } }]);
+      expectAuthoritativeValuesMirrored();
+      await expectEqualPresentation();
+
+      // Converged owners cost no write and no extra read.
+      configure("dual-write");
+      puts = [];
+      vi.mocked(UserMetadata.getUserMetadata).mockClear();
+      await recordRowndAppVariantForUser(externalId, "blue", {}, "public");
+      expect(vi.mocked(UserMetadata.getUserMetadata).mock.calls.length).toBe(reads);
+      expect(puts).toEqual([]);
+    });
+
+    it("re-converges when a delayed mirror carries an older authoritative value", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      store.set(internalId, { ...store.get(internalId), rownd_profile_authoritative_fields: ["deleted", "first_name"] });
+      await publish();
+      configure("dual-write");
+      // L's mirror carries the first_name L's primary write returned, landing after F's newer value.
+      const order = ["L:internal", "F:internal", "F:sdk", "L:sdk"];
+      const waiting = new Map<string, () => void>();
+      let next = 0;
+      const step = () => {
+        const release = waiting.get(order[next]!);
+        if (!release) return;
+        waiting.delete(order[next]!);
+        next++;
+        release();
+      };
+      beforePut = async (id, patch) => {
+        const name = `${Object.prototype.hasOwnProperty.call(patch, "last_name") ? "L" : "F"}:${id === internalId ? "internal" : "sdk"}`;
+        await new Promise<void>((resolve) => {
+          waiting.set(name, resolve);
+          step();
+        });
+        setImmediate(step);
+      };
+      await Promise.all([
+        updateUserPresentationMetadata(externalId, { last_name: "L" }),
+        updateUserPresentationMetadata(externalId, { first_name: "F" }),
+      ]);
+      beforePut = undefined;
+      expect(next).toBe(4);
+      expect(store.get(internalId)?.first_name).toBe("F");
+      expect(store.get(externalId)?.first_name).toBe("Live first");
+
+      // Any later mirror with an SDK snapshot repairs it, as for a delayed authority list.
+      configure("dual-write");
+      await recordRowndAppVariantForUser(externalId, "blue", {}, "public");
+      expect(store.get(externalId)?.first_name).toBe("F");
+      await expectEqualPresentation();
+    });
+
+    it("deletes an authoritative key absent on the primary even if its name is inherited", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      store.set(internalId, { ...store.get(internalId), rownd_profile_authoritative_fields: ["deleted", "toString"] });
+      await publish();
+      store.set(externalId, { ...store.get(externalId), toString: "Stale" } as RowndMetadata);
+      configure("dual-write");
+      puts = [];
+      await recordRowndAppVariantForUser(externalId, "blue", {}, "public");
+      expect(puts).toEqual([{ id: externalId, patch: { toString: null } }]);
+      expect(Object.prototype.hasOwnProperty.call(store.get(externalId), "toString")).toBe(false);
+    });
+
+    it("does not rewrite authoritative keys already equal on the SDK record", async () => {
+      installStaleAuthority();
+      await publish();
+      configure("dual-write");
+      puts = [];
+      // Pending cleanup publishes the email metadata version; nothing else differs.
+      await updatePrimaryUserMetadata(externalId, { rownd_pending_verification: [] });
+      expect(puts).toEqual([
+        { id: internalId, patch: { rownd_pending_verification: [], rownd_email_metadata_version: 1 } },
+        { id: externalId, patch: { rownd_email_metadata_version: 1 } },
+      ]);
+      await expectEqualPresentation();
+    });
   });
 
   it.each([false, true].flatMap((mapped) => (["meta", "profile", "field"] as const).map((route) => ({ mapped, route }))))(
