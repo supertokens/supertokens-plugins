@@ -90,7 +90,7 @@ class Reconciliation:
                 raise AdministrativePolicyError("Rownd source changed before reconciliation completion")
 
     async def discover(self, users: list[Any], initial: list[JsonDict]) -> tuple[dict[str, Any], list[JsonDict]]:
-        from .disconnected_sign_in_identities import has_sign_in_method_policy
+        from .disconnected_sign_in_identities import has_sign_in_method_restoration_block
         from .errors import DisconnectedSignInMethodError
 
         owners = await self.store.owners(users)
@@ -104,12 +104,12 @@ class Reconciliation:
                     literals.update((mapping["id"], mapping["alias"]))
             for literal in sorted(literals):
                 raw = await self.store.raw(literal)
-                if has_sign_in_method_policy(raw):
+                if has_sign_in_method_restoration_block(raw):
                     raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
                 checkpoint = read_owner_plan(raw)
                 if checkpoint:
                     for member in checkpoint["initial"]["graph"]:
-                        if member["owner"] != literal and has_sign_in_method_policy(await self.store.raw(member["owner"])):
+                        if member["owner"] != literal and has_sign_in_method_restoration_block(await self.store.raw(member["owner"])):
                             raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
                 if checkpoint and checkpoint["status"] == "COMPLETE":
                     await validate_admin_completed_plan(self, checkpoint)
@@ -133,7 +133,7 @@ class Reconciliation:
                 for source_id in source_ids:
                     await self.store.namespace(source_id)
                     source_metadata = await self.store.raw(source_id)
-                    if has_sign_in_method_policy(source_metadata):
+                    if has_sign_in_method_restoration_block(source_metadata):
                         raise DisconnectedSignInMethodError("DISCONNECT_RESTORATION_BLOCKED")
                     retirement = source_metadata.get("rownd_migration_superseded")
                     source_mapping = await self.store.mapping(source_id)

@@ -424,15 +424,15 @@ async def test_canonical_automatic_provider_link_and_returning_signin_budget(
     assert linked is not None
     donor = next(method for method in linked.login_methods if method.recipe_id == "thirdparty")
     assert linking_mappings == [donor.recipe_user_id.get_as_string()]
-    # Python checks mapping publication and credential lifecycle before and after session creation.
-    assert core_calls["GET", "/recipe/userid/map"] == 13
+    # Publication and membership share mapping reads within each pre- and post-issuance phase.
+    assert core_calls["GET", "/recipe/userid/map"] == 9
     linking_mappings.clear()
     core_calls.clear()
     returning = _google_sign_in(client)
     assert returning.json()["status"] == "OK", returning.text
     assert returning.json()["user"]["id"] == owner and returning.json()["createdNewRecipeUser"] is False
     assert not linking_mappings
-    assert core_calls["GET", "/recipe/userid/map"] == 12
+    assert core_calls["GET", "/recipe/userid/map"] == 8
     assert core_calls["PUT", METADATA] == 0
     core_calls.clear()
     profile = client.get(PROFILE, headers=auth_headers(returning.headers["st-access-token"])).json()

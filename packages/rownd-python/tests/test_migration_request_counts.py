@@ -90,8 +90,8 @@ def read_phases(core_url, monkeypatch):
     return phases, requests
 
 
-# Initial bulk import checks policy on both sides of the Core write. The
-# completed-session path already has literal owner rows and keeps its budget.
+# Initial bulk import checks policy on both sides of the Core write. Completed
+# SSO sessions also check the identity index for blocks stored on another owner.
 @pytest.mark.parametrize("kind,first_budget,stable_budget", [("email", 143, 28), ("provider", 153, 27)])
 def test_migration_request_budget(core_url, core_requests, read_phases, monkeypatch, kind, first_budget, stable_budget):
     rownd = MockRowndClient()
@@ -138,7 +138,16 @@ def test_migration_request_budget(core_url, core_requests, read_phases, monkeypa
             print(json.dumps({"label": kind + "-" + label, "read_phases": dict(Counter(entry[0] for entry in phase_requests))}))
         assert response.status_code == 200, response.text
         report(kind + "-" + label, core_requests, len(fetches))
-        assert len(core_requests) <= budget
+        if label != "first":
+            index_reads = sum(
+                method == "GET" and endpoint == "/recipe/user/metadata"
+                and any(key == "userId" and value.startswith("rownd_dsi:") for key, value in params)
+                for method, endpoint, params in core_requests
+            )
+            assert index_reads == int(kind == "provider")
+            assert len(core_requests) - index_reads <= budget
+        else:
+            assert len(core_requests) <= budget
         assert len(fetches) == source_count
 
     if kind == "provider":

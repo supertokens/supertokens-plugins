@@ -148,6 +148,27 @@ async def test_writes_node_compatible_intent_completion_and_index(store, monkeyp
     }
 
 
+async def test_reconnect_operational_rows_match_node_and_never_become_profile_data(store, monkeypatch):
+    rows, users, mappings = store
+    users[OWNER] = users[ALIAS] = _user(ALIAS, _method(RECIPE))
+    mappings[ALIAS, "EXTERNAL"] = mappings[OWNER, "SUPERTOKENS"] = GetUserIdMappingOkResult(OWNER, ALIAS)
+    monkeypatch.setattr(policy, "get_timestamp_ms", lambda: NODE_INDEX_ENTRY["at"])
+    record = cast(policy.DisconnectedSignInMethod, {**NODE_INTENT, "recipeUserId": OWNER, "completed": True})
+    await policy.write_reconnect_record(record, "attempt", {})
+    attempt = {"version": 1, "attemptId": "attempt", "userId": OWNER, "tenantId": "public", "providerId": "google",
+               "identityHash": NODE_HASH, "disconnectedRecipeUserId": OWNER, "startedAt": NODE_INDEX_ENTRY["at"]}
+    anchor = {"version": 1, "userId": OWNER, "at": NODE_INDEX_ENTRY["at"]}
+    expected = {"rownd_sign_in_method_reconnect_" + NODE_HASH: attempt, "rownd_retired_primary_anchor": anchor}
+    assert rows == {ALIAS: expected, OWNER: expected}
+    for raw in rows.values():
+        assert not policy.has_sign_in_method_policy(raw)
+        assert not public_metadata(raw)
+        assert not get_canonical_presentation_metadata(raw)
+        assert policy.has_sign_in_method_restoration_block(raw)
+    state = await policy.read_reconnect_state(OWNER, [], {})
+    assert not state.records and not state.indexed and state.attempts == [attempt, attempt]
+
+
 async def test_unknown_policy_denies_matching_factor_without_locking_out_unrelated_recipe(store):
     rows, users, _ = store
     user = users[OWNER] = _user(OWNER, _method(RECIPE, "google"), _method(OWNER))

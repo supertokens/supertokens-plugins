@@ -83,7 +83,7 @@ async def read_ordinary_snapshot(
 ) -> Optional[_OrdinarySnapshot]:
     """Read one bounded phase using only the SDK's ordinary GET cache."""
     from . import supertokens_repository as repo
-    from .disconnected_sign_in_identities import has_sign_in_method_policy
+    from .disconnected_sign_in_identities import has_sign_in_method_restoration_block
 
     assert_source_authority(source)
     if (not has_authenticated_source(source) or source.snapshot.app_variant_id is not None
@@ -103,7 +103,7 @@ async def read_ordinary_snapshot(
         return None
     if "rownd_migration_superseded" in source_record:
         raise MigrationError(MigrationErrorReason.IDENTITY_OWNED_BY_ANOTHER_USER, "state_inspect")
-    if has_sign_in_method_policy(source_record) or not _ordinary_metadata(source_record, source):
+    if has_sign_in_method_restoration_block(source_record) or not _ordinary_metadata(source_record, source):
         return None
     user = await repo.get_user(rownd_id, context)
     if user is None or len(user.login_methods) > 8:
@@ -122,7 +122,7 @@ async def read_ordinary_snapshot(
             return None
         records[identifier] = record
     # Stop before identity discovery for administrative or uncertain state.
-    if any(has_sign_in_method_policy(record) or not _ordinary_metadata(record, source) for record in records.values()):
+    if any(has_sign_in_method_restoration_block(record) or not _ordinary_metadata(record, source) for record in records.values()):
         return None
     for identifier in sorted(ids):
         for role in ("EXTERNAL", "SUPERTOKENS"):

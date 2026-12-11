@@ -72,10 +72,14 @@ def linked_user(monkeypatch):
 
 
 async def test_instant_creation_ignores_forged_context_and_payload_proofs(linked_user, monkeypatch):
-    from supertokens_rownd import provider_session
+    from supertokens_python.interfaces import GetUserIdMappingOkResult
+    from supertokens_rownd import disconnected_sign_in_identities, provider_session
 
     monkeypatch.setattr(plugin, "_assert_native_session_publication", AsyncMock())
     monkeypatch.setattr(provider_session, "assert_provider_session_membership", AsyncMock())
+    monkeypatch.setattr(disconnected_sign_in_identities.core, "get_user_id_mapping", AsyncMock(
+        return_value=GetUserIdMappingOkResult("instant", "external-instant", None),
+    ))
     create = AsyncMock()
     original = SimpleNamespace(create_new_session=create, refresh_session=AsyncMock())
     overridden = plugin._session_function_override(RowndPluginConfig())(cast(Any, original))
@@ -525,7 +529,8 @@ async def test_only_successful_real_provider_attests_authentication(monkeypatch,
         cast(
             Any,
             SimpleNamespace(
-                request=SimpleNamespace(get_query_param=lambda key: None, get_session=lambda: None, set_session_as_none=lambda: None),
+                request=SimpleNamespace(get_query_param=lambda key: None, get_session=lambda: None,
+                                        set_session_as_none=lambda: None, json=AsyncMock(return_value={})),
                 response=Mock(),
             ),
         ),
