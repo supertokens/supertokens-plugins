@@ -499,14 +499,33 @@ Recommended procedure:
    claims and email selection). Republish any owner that differs.
 4. Switch to `metadataMode: "canonical"` (migration may remain enabled or be disabled via `disableRowndUserMigration: true`).
 
-There is no compare-and-set. Concurrent writes can leave the SDK record stale,
-even if a value flips back to its previous value: a mirror can skip a key
-based on a pre-write read while another writer is changing it. A later write
-can repair drift, including a stale authority list. Run the final verify and
-republish step after draining writers, immediately before switching to canonical.
+Core has no compare-and-set, so overlapping mirrors can reach the SDK record out
+of order. After each mirror PUT the plugin re-reads the primary record and
+repairs any mirrored key that differs, up to three PUTs in total. If the primary
+changed while a republish was writing, the republish then runs the same mirror, so
+it can send up to four PUTs. Overlapping plugin writes normally converge once they
+finish. The SDK record can still stay stale when:
 
-If a mirror fails after a compatibility write, the request fails, but the
-compatibility write remains committed. Sign-in retries app-variant mirroring
+- the process stops, or a mirror or repair call fails, after the primary write;
+- other writes keep changing the primary until the three-PUT limit (logged);
+- app variants are stored on a linked recipe record, neither the primary nor the
+  SDK record, and writes to it overlap;
+- two first edits of different fields overlap, so one drops the other's entry from
+  the primary's authority list, and the compatibility view then falls back to
+  another linked record;
+- an email-change request writes back an older identity value (such as
+  `phone_number`) that it read before a newer edit;
+- a republish is refused, or a linked record changes while it runs;
+- something outside the plugin writes metadata.
+
+A republish of an owner without a user ID mapping writes the same record as profile
+edits, so it can overwrite an edit that lands between its reads and its write.
+
+A later write that mirrors the same keys repairs the drift. Run the final verify
+and republish step after draining writers, immediately before switching to canonical.
+
+If a mirror or its repair fails after a compatibility write, the request fails, but
+the compatibility write remains committed. Sign-in retries app-variant mirroring
 only when an app-variant ID is configured for that sign-in, even if the variant
 is already recorded. A replay-only failure is logged without failing sign-in.
 Otherwise a failed mirror is repaired only by a later write to the same keys

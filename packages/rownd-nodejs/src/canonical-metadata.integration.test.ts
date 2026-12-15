@@ -916,6 +916,56 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
     expect(await getUserById(fixture.sdkId)).toEqual(compatibility.profile);
   });
 
+  it("keeps the SDK record equal to the primary when dual-write profile writes overlap on real Core", async () => {
+    initialize("dual-write");
+    const fixture = await seed(true);
+    const fields = ["first_name", "last_name", "preference", "rownd_profile_authoritative_fields"];
+    const expectConverged = async () => {
+      const primary = (await UserMetadata.getUserMetadata(fixture.internalId)).metadata;
+      const sdk = (await UserMetadata.getUserMetadata(fixture.sdkId)).metadata;
+      expect(Object.fromEntries(fields.map((key) => [key, sdk[key]])))
+        .toEqual(Object.fromEntries(fields.map((key) => [key, primary[key]])));
+      return sdk;
+    };
+    await updateUserPresentationMetadata(fixture.sdkId, { first_name: "First", last_name: "Last", preference: "Initial" });
+
+    // Deterministic overlap: the older mirror reaches Core after the newer one.
+    let reachedMirror!: () => void;
+    let resumeMirror!: () => void;
+    const atMirror = new Promise<void>((resolve) => { reachedMirror = resolve; });
+    const resume = new Promise<void>((resolve) => { resumeMirror = resolve; });
+    const realUpdate = UserMetadata.updateUserMetadata.bind(UserMetadata);
+    let held = false;
+    const spy = vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(async (id, patch, context) => {
+      if (id === fixture.sdkId && !held) {
+        held = true;
+        reachedMirror();
+        await resume;
+      }
+      return realUpdate(id, patch, context);
+    });
+    try {
+      const older = updateUserPresentationMetadata(fixture.sdkId, { first_name: "Older" });
+      await atMirror;
+      await updateUserPresentationMetadata(fixture.sdkId, { last_name: "Newer" });
+      resumeMirror();
+      await older;
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await expectConverged()).toMatchObject({ first_name: "Older", last_name: "Newer" });
+
+    // With three writers no mirror can see more than two other commits, so the repair bound is never reached.
+    for (let round = 0; round < 25; round++) {
+      await Promise.all([
+        updateUserData(fixture.sdkId, { first_name: `First ${round}` }, "public", {}),
+        updateUserData(fixture.sdkId, { last_name: `Last ${round}` }, "public", {}),
+        updateUserMetadata(fixture.sdkId, { preference: `Preference ${round}` }, {}),
+      ]);
+      await expectConverged();
+    }
+  });
+
   async function consumePasswordlessCodeWithVariant(email: string, appVariantId: string, tenantId = "public") {
     const code = await Passwordless.createCode({ tenantId, email });
     const prefix = tenantId === "public" ? "" : `/${tenantId}`;

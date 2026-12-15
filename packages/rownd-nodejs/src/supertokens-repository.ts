@@ -1426,7 +1426,7 @@ export async function recordRowndAppVariantForUser(
       { original_rownd_user: updatedOriginalRowndUser },
       operationContext,
     );
-    await mirrorAppVariantWrite(inspection, metadataUserId, result.metadata as RowndMetadata, operationContext);
+    await mirrorAppVariantWrite(inspection, metadataUserId, result.metadata as RowndMetadata, operationContext, metadataUserId === inspection?.primaryUserId);
   }
   migrationTelemetry(operationContext)?.emit(
     "transition",
@@ -1439,6 +1439,7 @@ async function mirrorAppVariantWrite(
   writtenUserId: string,
   writtenMetadata: RowndMetadata,
   userContext: JsonRecord,
+  sdkMetadataPredatesWrite = false,
 ) {
   const sdkUserId = inspection?.user?.id;
   if (!inspection || !sdkUserId) return;
@@ -1453,6 +1454,7 @@ async function mirrorAppVariantWrite(
     sdkMetadata: sdkUserId === writtenUserId ? writtenMetadata
       : sdkUserId === inspection.primaryUserId ? inspection.primaryMetadata
         : inspection.linkedMetadata.find(({ userId }) => userId === sdkUserId)?.metadata,
+    sdkMetadataPredatesWrite,
     userContext,
   });
 }

@@ -486,7 +486,7 @@ export async function inspectUserPresentationMetadata(
   return { user, primaryUserId: user.id, primaryMetadata: combinedMetadata, combinedMetadata };
 }
 
-const PRESENTATION_EMAIL_STATE_FIELDS = [
+export const PRESENTATION_EMAIL_STATE_FIELDS = [
   "rownd_email_metadata_version",
   "rownd_email_recipe_user_id",
   "rownd_email_recipe_user_ids",
@@ -515,6 +515,33 @@ export function isDualWriteMetadataMode(config = getPluginConfig()) {
   return config?.metadataMode === "dual-write";
 }
 
+const MAX_MIRROR_WRITES = 3;
+
+/**
+ * Re-reads a record another request may have changed since this one last read it.
+ * Later reads in the same request reuse the result.
+ */
+export async function rereadUserMetadata(userId: string, userContext?: Record<string, any>) {
+  // The SDK clears its cache before a PUT, so a parallel read can fill it while the PUT is in flight.
+  if (userContext) clearSuperTokensCoreCallCache(userContext);
+  invalidateReconciliationReads("metadata", userId);
+  return getRawUserMetadata(userId, userContext);
+}
+
+type CompatibilityMirrorInput = {
+  sdkUserId: string;
+  primaryUserId: string;
+  primaryMetadata: RowndMetadata;
+  writtenUserId: string;
+  profileFields?: JsonRecord;
+  updatesEmailState?: boolean;
+  originalRowndUser?: JsonValue;
+  sdkMetadata?: RowndMetadata;
+  /** The SDK snapshot was read before this request wrote the primary record. */
+  sdkMetadataPredatesWrite?: boolean;
+  userContext?: Record<string, any>;
+};
+
 /**
  * Applies a compatibility write's presentation effect to the SDK-visible record
  * that canonical mode reads, so a published owner stays equal across modes.
@@ -530,77 +557,129 @@ export function isDualWriteMetadataMode(config = getPluginConfig()) {
  * never mirrored: replacing a linked copy could change the compatibility merge.
  * Canonical-only keys are never written because compatibility treats them as
  * public metadata. Keys already equal in the SDK snapshot are skipped.
+ *
+ * Core has no conditional update, so overlapping mirrors can land out of order.
+ * Whoever writes the SDK record therefore re-reads the primary afterwards and
+ * repairs what it left stale, and whoever writes the primary never skips its
+ * mirror based on an SDK snapshot older than that write.
  */
-export async function mirrorCompatibilityPresentationWrite(input: {
-  sdkUserId: string;
-  primaryUserId: string;
-  primaryMetadata: RowndMetadata;
-  writtenUserId: string;
-  profileFields?: JsonRecord;
-  updatesEmailState?: boolean;
-  originalRowndUser?: JsonValue;
-  sdkMetadata?: RowndMetadata;
-  userContext?: Record<string, any>;
-}) {
+export async function mirrorCompatibilityPresentationWrite(input: CompatibilityMirrorInput) {
   if (!isDualWriteMetadataMode()) return;
   const mirrorsAuthority = input.sdkUserId !== input.primaryUserId;
-  const mirrorsWrite = input.sdkUserId !== input.writtenUserId;
-  if (!mirrorsAuthority && !mirrorsWrite) return;
+  if (!mirrorsAuthority && input.sdkUserId === input.writtenUserId) return;
 
-  const mirror: JsonRecord = {};
-  if (mirrorsWrite) {
-    for (const [key, value] of Object.entries(input.profileFields ?? {})) {
-      if (isInternalMetadataField(key) || isCanonicalReservedMetadataKey(key) || value === undefined) continue;
-      // A deleted identity key is not authoritative: the view falls back to the linked copy.
-      if (isIdentityField(key) && value === null) continue;
-      mirror[key] = value;
-    }
-    if (input.updatesEmailState) {
-      for (const key of PRESENTATION_EMAIL_STATE_FIELDS) {
-        mirror[key] = input.primaryMetadata[key] ?? null;
-      }
-    }
-  }
-  const original = mirrorsWrite ? input.originalRowndUser : undefined;
+  const source: MirrorSource = {
+    primaryMetadata: input.primaryMetadata,
+    keys: new Set(Object.keys(input.profileFields ?? {})),
+    original: input.sdkUserId !== input.writtenUserId && isJsonRecord(input.originalRowndUser) ? input.originalRowndUser : undefined,
+  };
   let sdkMetadata = input.sdkMetadata;
-  if (isJsonRecord(original)) {
-    sdkMetadata ??= await getRawUserMetadata(input.sdkUserId, input.userContext);
+  // If a PUT is already needed, include authority without a separate comparison read.
+  if (!sdkMetadata && (source.original || Object.keys(getWrittenMirrorKeys(input, source)).length === 0)) {
+    sdkMetadata = await getRawUserMetadata(input.sdkUserId, input.userContext);
+  }
+  source.sdkOriginalRecord = sdkMetadata;
+  let mirror = buildCompatibilityMirror(input, source, sdkMetadata);
+  if (Object.keys(mirror).length === 0 && input.sdkMetadataPredatesWrite) {
+    sdkMetadata = await rereadUserMetadata(input.sdkUserId, input.userContext);
+    source.sdkOriginalRecord = sdkMetadata;
+    mirror = buildCompatibilityMirror(input, source, sdkMetadata);
+  }
+  if (Object.keys(mirror).length === 0) return;
+
+  for (let write = 0; write < MAX_MIRROR_WRITES; write++) {
+    const written = await UserMetadata.updateUserMetadata(input.sdkUserId, mirror as JSONObject, input.userContext);
+    if (!mirrorsAuthority) return;
+    // Keep checking every key written here, even if the primary stops claiming authority over it.
+    for (const key of Object.keys(mirror)) source.keys.add(key);
+    source.primaryMetadata = await rereadUserMetadata(input.primaryUserId, input.userContext);
+    if (source.original) {
+      // An original written to a linked record cannot be checked against the primary.
+      const original = input.writtenUserId === input.primaryUserId ? source.primaryMetadata.original_rownd_user : undefined;
+      source.original = isJsonRecord(original) ? original : undefined;
+    }
+    const writtenMetadata = written.metadata as RowndMetadata;
+    // Repairs merge with the original found before this mirror, because merging with the
+    // one it wrote could restore members the primary has since dropped.
+    if (!Object.prototype.hasOwnProperty.call(mirror, "original_rownd_user")) source.sdkOriginalRecord = writtenMetadata;
+    mirror = buildCompatibilityMirror(input, source, writtenMetadata);
+    if (Object.prototype.hasOwnProperty.call(mirror, "original_rownd_user")) {
+      // Sign-ins can add variants directly to the SDK record's original; keep them.
+      const current = await rereadUserMetadata(input.sdkUserId, input.userContext);
+      if (!isDeepStrictEqual(current.original_rownd_user, writtenMetadata.original_rownd_user)) source.sdkOriginalRecord = current;
+      mirror = buildCompatibilityMirror(input, source, current);
+    }
+    if (Object.keys(mirror).length === 0) return;
+  }
+  console.warn("RowndMigrationPlugin: dual-write mirror kept racing other writes; owner is left for a later write or the final canonical check.");
+}
+
+type MirrorSource = {
+  primaryMetadata: RowndMetadata;
+  /** Profile keys to mirror even when they are not authoritative on the primary. */
+  keys: Set<string>;
+  original?: JsonRecord;
+  sdkOriginalRecord?: RowndMetadata;
+};
+
+function getWrittenMirrorKeys(input: CompatibilityMirrorInput, { primaryMetadata, keys }: MirrorSource, sdkMetadata?: RowndMetadata) {
+  const mirror: JsonRecord = {};
+  const authoritative = new Set(getAuthoritativeProfileFields(primaryMetadata));
+  for (const key of keys) {
+    if (isInternalMetadataField(key) || isCanonicalReservedMetadataKey(key)) continue;
+    const value = getOwnValue(primaryMetadata, key);
+    if (authoritative.has(key)) {
+      // Core cannot store a top-level null; leave it to the offline copy's refusal.
+      if (value !== null) mirror[key] = value ?? null;
+      continue;
+    }
+    // Without authority the view falls back to the linked copy of an absent key and
+    // fills missing object members from it, so neither may be dropped here.
+    if (value === undefined || value === null) continue;
+    const sdkValue = sdkMetadata && getOwnValue(sdkMetadata, key);
+    mirror[key] = isJsonRecord(value) && isJsonRecord(sdkValue) ? mergeMissingValues(value, sdkValue) : value;
+  }
+  if (input.updatesEmailState) {
+    for (const key of PRESENTATION_EMAIL_STATE_FIELDS) mirror[key] = primaryMetadata[key] ?? null;
+  }
+  return mirror;
+}
+
+function buildCompatibilityMirror(input: CompatibilityMirrorInput, source: MirrorSource, sdkMetadata: RowndMetadata | undefined): JsonRecord {
+  const { primaryMetadata, original, sdkOriginalRecord } = source;
+  const mirror = getWrittenMirrorKeys(input, source, sdkMetadata);
+  if (original && sdkOriginalRecord) {
     // A mapped SDK ID is the selected Rownd ID. Selected originals deep-merge in the
     // view and shadow unselected ones; with none selected, every original merges.
-    const sdkSelected = getOriginalRowndUserId(sdkMetadata) === input.sdkUserId;
+    const sdkSelected = getOriginalRowndUserId(sdkOriginalRecord) === input.sdkUserId;
     const writtenSelected = getOriginalRowndUserId({ original_rownd_user: original }) === input.sdkUserId;
     if (writtenSelected || !sdkSelected) {
-      const sdkOriginal = sdkMetadata.original_rownd_user;
+      const sdkOriginal = sdkOriginalRecord.original_rownd_user;
       mirror.original_rownd_user = getCanonicalOriginalRowndUser(mergeMissingValues(original,
         isJsonRecord(sdkOriginal) && (sdkSelected || !writtenSelected) ? sdkOriginal : {}));
     }
   }
-  if (mirrorsAuthority) {
-    // If a PUT is already needed, include authority without a separate comparison read.
-    if (Object.keys(mirror).length === 0) {
-      sdkMetadata ??= await getRawUserMetadata(input.sdkUserId, input.userContext);
-    }
-    mirror.rownd_profile_authoritative_fields = input.primaryMetadata.rownd_profile_authoritative_fields ?? null;
+  if (input.sdkUserId !== input.primaryUserId) {
+    mirror.rownd_profile_authoritative_fields = primaryMetadata.rownd_profile_authoritative_fields ?? null;
     // The view takes authoritative values from the primary alone, and a write can
     // establish authority without carrying the value (e.g. dropped activity keys).
-    for (const key of getAuthoritativeProfileFields(input.primaryMetadata)) {
-      if (Object.prototype.hasOwnProperty.call(mirror, key) || isCanonicalReservedMetadataKey(key)) continue;
-      if (!Object.prototype.hasOwnProperty.call(input.primaryMetadata, key)) {
-        mirror[key] = null;
-        continue;
-      }
-      const value = input.primaryMetadata[key];
-      // Core cannot store a top-level null; leave it to the offline copy's refusal.
-      if (value !== null) mirror[key] = value;
+    for (const key of getAuthoritativeProfileFields(primaryMetadata)) {
+      if (isCanonicalReservedMetadataKey(key)) continue;
+      const value = getOwnValue(primaryMetadata, key);
+      if (value !== null) mirror[key] = value ?? null;
     }
   }
   if (sdkMetadata) {
     for (const [key, value] of Object.entries(mirror)) {
-      if (isDeepStrictEqual(value ?? undefined, sdkMetadata[key])) delete mirror[key];
+      if (isDeepStrictEqual(value ?? undefined, getOwnValue(sdkMetadata, key))) delete mirror[key];
     }
   }
-  if (Object.keys(mirror).length === 0) return;
-  await UserMetadata.updateUserMetadata(input.sdkUserId, mirror as JSONObject, input.userContext);
+  return mirror;
+}
+
+// Profile keys are client-chosen and can collide with Object.prototype members.
+function getOwnValue(record: JsonRecord, key: string): JsonValue | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 }
 
 export async function updateUserPresentationMetadata(
@@ -675,6 +754,7 @@ export async function updatePrimaryUserMetadata(
       updatesEmailState,
       originalRowndUser: updates.original_rownd_user,
       sdkMetadata: aliasMetadata,
+      sdkMetadataPredatesWrite: true,
       userContext,
     });
   }
