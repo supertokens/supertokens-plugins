@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextvars import ContextVar
 from importlib import import_module
 from typing import cast
@@ -548,3 +549,50 @@ async def test_dual_write_meta_put_mirrors_dropped_authoritative_values_so_owner
     }
     compat, canonical = await projection_pair(user_id)
     assert compat == canonical
+
+
+async def test_dual_write_overlapping_profile_writes_converge_on_real_core(core_url, rownd_client, monkeypatch):
+    user_id, _, native_id = await seed_unpublished_mapped_owner(core_url, rownd_client)
+    make_client(core_url, rownd_client, enable_email_verification=True, plugin_config={"metadata_mode": "dual-write"})
+
+    def edit(patch):
+        return repo.update_primary_user_metadata(user_id, patch, {}, profile_update=True)
+
+    async def assert_converged():
+        primary = (await metadata.get_user_metadata(native_id)).metadata
+        sdk = (await metadata.get_user_metadata(user_id)).metadata
+        for key in ("first_name", "last_name", "preference", "rownd_profile_authoritative_fields"):
+            assert sdk.get(key) == primary.get(key), key
+        return sdk
+
+    await edit({"first_name": "First", "last_name": "Last", "preference": "Initial"})
+
+    # Deterministic overlap: the older mirror reaches Core after the newer one.
+    reached, released = asyncio.Event(), asyncio.Event()
+    put = repo.usermetadata_asyncio.update_user_metadata
+
+    async def hold_first_mirror(selector, patch, context=None):
+        if selector == user_id and not reached.is_set():
+            reached.set()
+            await released.wait()
+        return await put(selector, patch, context)
+
+    with monkeypatch.context() as held:
+        held.setattr(repo.usermetadata_asyncio, "update_user_metadata", hold_first_mirror)
+        older = asyncio.create_task(edit({"first_name": "Older"}))
+        try:
+            await asyncio.wait_for(reached.wait(), 30)
+            await edit({"last_name": "Newer"})
+        finally:
+            released.set()
+            await older
+    sdk = await assert_converged()
+    assert (sdk["first_name"], sdk["last_name"]) == ("Older", "Newer")
+
+    # With three writers no mirror can see more than two other commits, so the repair bound is never reached.
+    for index in range(25):
+        await asyncio.gather(
+            edit({"first_name": f"First {index}"}), edit({"last_name": f"Last {index}"}),
+            edit({"preference": f"Preference {index}"}),
+        )
+        await assert_converged()
