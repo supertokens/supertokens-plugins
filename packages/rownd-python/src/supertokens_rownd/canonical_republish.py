@@ -14,7 +14,7 @@ from . import rownd_compatibility as compatibility
 from . import supertokens_repository as repository
 from .admin_orphan import ORPHAN_KEY
 from .admin_planning import OWNER_PLAN_KEY, AdministrativePolicyError, read_owner_plan
-from .constants import ROWND_APP_VARIANTS_KEY, ROWND_PROFILE_AUTHORITY_PREFIX
+from .constants import PRESENTATION_EMAIL_STATE_FIELDS, ROWND_APP_VARIANTS_KEY, ROWND_PROFILE_AUTHORITY_PREFIX
 from .types import JsonDict, RowndPluginConfig
 from .utils import clear_supertokens_core_call_cache
 
@@ -381,10 +381,36 @@ async def republish_canonical_presentation(
             _refuse("projection-mismatch")
         if not patch:
             return {"status": "UNCHANGED"}
-        await repository.usermetadata_asyncio.update_user_metadata(user.id, patch, user_context)
+        written = await repository.usermetadata_asyncio.update_user_metadata(user.id, patch, user_context)
+        if config.metadata_mode == "dual-write" and primary_id != user.id:
+            await _mirror_newer_primary(user.id, inspection, patch, written.metadata, user_context)
         return {"status": "PUBLISHED", "keys": sorted(patch)}
     except CanonicalRepublishRefusal as error:
         return {"status": "SKIPPED", "reason": error.reason}
+
+
+async def _mirror_newer_primary(
+    sdk_user_id: str, inspection: repository.LinkedMetadataInspection, patch: JsonDict,
+    sdk_metadata: JsonDict, user_context: UserContext,
+) -> None:
+    """Repair a mirror the republish overwrote because the primary changed after it was read.
+
+    Not a second republish: the overwritten mirror looks like conflicting authority,
+    which republish refuses.
+    """
+    primary_id = inspection["primary_user_id"]
+    primary = await repository.reread_user_metadata(primary_id, user_context)
+    if repository.json_values_equal(primary, inspection["primary_metadata"]):
+        return
+    await repository.mirror_compatibility_presentation_write(
+        sdk_user_id, primary_id, primary, primary_id, user_context,
+        profile_fields=patch,
+        # While the primary has no email state, the view takes selectors from the SDK record itself.
+        updates_email_state=any(primary.get(key) is not None for key in PRESENTATION_EMAIL_STATE_FIELDS)
+        and any(key in patch for key in PRESENTATION_EMAIL_STATE_FIELDS),
+        original_rownd_user=primary.get("original_rownd_user") if "original_rownd_user" in patch else None,
+        sdk_metadata=sdk_metadata,
+    )
 
 
 async def merge_donor_metadata_into_canonical_owner(

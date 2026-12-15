@@ -937,13 +937,13 @@ async def test_dual_write_mirrors_authoritative_values_a_meta_write_drops(core):
     assert core.writes == []
 
 
-async def test_dual_write_non_profile_write_repairs_stale_authoritative_values_without_extra_calls(core):
+async def test_dual_write_non_profile_write_repairs_stale_authoritative_values_with_one_primary_reread(core):
     await install_stale_authority(core)
     config = settings("dual-write")
     await repo.record_rownd_app_variant_for_user(config, SDK, "blue", user_snapshot=core.user)
-    # The inspection's SDK snapshot feeds the comparison; the mirror adds no read.
+    # The inspection's SDK snapshot feeds the comparison; only a mirror PUT is followed by a primary re-read.
     reads = [("mapping", SDK), ("metadata", INTERNAL), ("metadata", LINKED), ("metadata", SDK), ("metadata", INTERNAL)]
-    assert core.reads == reads
+    assert core.reads == [*reads, ("metadata", INTERNAL)]
     assert core.writes == [(SDK, {
         "last_active": "2026-01-02T00:00:00.000Z", "created": "2025-01-01T00:00:00.000Z", "deleted": None,
     })]
@@ -987,3 +987,374 @@ async def test_dual_write_does_not_rewrite_authoritative_keys_equal_on_sdk_recor
         (SDK, {"rownd_email_metadata_version": 1}),
     ]
     assert await presentations(core, "canonical") == await presentations(core, "compatibility")
+
+
+async def install_published_owner(core, *authority, original_on_sdk=False):
+    primary: JsonDict = {
+        "original_rownd_user": original_profile(), "rownd_migration_complete": True, "rownd_email_metadata_version": 1,
+        "first_name": "Live first", "last_name": "Live last", AUTHORITY: ["deleted", *authority],
+    }
+    if original_on_sdk:
+        core.store[SDK] = {"original_rownd_user": primary.pop("original_rownd_user")}
+    core.store[INTERNAL] = primary
+    core.store[SDK] = compatibility.get_canonical_presentation_metadata(await repo.get_user_metadata(SDK))
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
+    core.reads.clear()
+    core.writes.clear()
+
+
+def hook_writes(monkeypatch, hook):
+    """Awaits `hook(selector)` before each metadata write reaches the store."""
+    put = repo.usermetadata_asyncio.update_user_metadata
+
+    async def hooked(selector, patch, context=None):
+        await hook(selector)
+        return await put(selector, patch, context)
+
+    monkeypatch.setattr(repo.usermetadata_asyncio, "update_user_metadata", hooked)
+
+
+async def overlap(monkeypatch, older, newer, held=SDK):
+    """Runs `newer` to completion while the first write of `older` to `held` waits."""
+    reached, released = asyncio.Event(), asyncio.Event()
+
+    async def hold_first(selector):
+        if selector == held and not reached.is_set():
+            reached.set()
+            await released.wait()
+
+    hook_writes(monkeypatch, hold_first)
+    pending = asyncio.create_task(older())
+    try:
+        await asyncio.wait_for(reached.wait(), 5)
+        await newer()
+    finally:
+        released.set()
+        await pending
+
+
+async def edit(patch):
+    with bind_request_config(settings("dual-write")):
+        await repo.update_primary_user_metadata(SDK, patch, profile_update=True)
+
+
+async def select_email(method):
+    profile = original_profile()
+    profile["data"]["email"] = f"{method}@example.org"
+    with bind_request_config(settings("dual-write")):
+        await repo.update_primary_user_metadata(SDK, {
+            "rownd_email_recipe_user_id": method, "rownd_email_recipe_user_ids": {"public": method},
+            "original_rownd_user": profile,
+        })
+
+
+async def record_variant(core, variant):
+    await repo.record_rownd_app_variant_for_user(settings("dual-write"), SDK, variant, user_snapshot=core.user)
+
+
+async def assert_converged(core):
+    primary, sdk = core.store[INTERNAL], core.store[SDK]
+    for key in (AUTHORITY, "rownd_email_metadata_version", "rownd_email_recipe_user_id",
+                "rownd_email_recipe_user_ids", *primary[AUTHORITY]):
+        assert (key in sdk, sdk.get(key)) == (key in primary, primary.get(key)), key
+    for _, patch in (write for write in core.writes if write[0] == SDK):
+        assert compatibility.get_canonical_presentation_metadata(patch).keys() == patch.keys()
+        assert not any(compatibility.is_canonical_reserved_metadata_key(key) for key in patch)
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
+
+
+BOTH = ("first_name", "last_name")
+
+
+@pytest.mark.parametrize(("authority", "older", "newer", "expected"), [
+    pytest.param(BOTH, {"first_name": "A"}, {"first_name": "B"}, {"first_name": "B"}, id="same-field"),
+    pytest.param(BOTH, {"first_name": "A"}, {"last_name": "B"}, {"first_name": "A", "last_name": "B"},
+                 id="different-fields"),
+    pytest.param((), {"first_name": "A"}, {"last_name": "B"}, {"first_name": "A", "last_name": "B"},
+                 id="new-authority"),
+    pytest.param(BOTH, {"first_name": None}, {"first_name": "B"}, {"first_name": "B"}, id="delete-then-restore"),
+    pytest.param(BOTH, {"first_name": "A"}, {"first_name": None}, {"first_name": None}, id="edit-then-delete"),
+    pytest.param(BOTH, {"custom": {"a": 1}}, {"custom": {"b": None}}, {"custom": {"b": None}}, id="object"),
+])
+async def test_dual_write_overlapping_edits_converge(core, monkeypatch, authority, older, newer, expected):
+    await install_published_owner(core, *authority)
+    await overlap(monkeypatch, lambda: edit(older), lambda: edit(newer))
+    assert {key: core.store[SDK].get(key) for key in expected} == expected
+    await assert_converged(core)
+
+
+async def test_dual_write_overlapping_email_selectors_and_original_converge(core, monkeypatch):
+    await install_published_owner(core, *BOTH)
+    await overlap(monkeypatch, lambda: select_email(INTERNAL), lambda: select_email(LINKED))
+    assert core.store[SDK]["rownd_email_recipe_user_id"] == LINKED
+    assert core.store[SDK]["original_rownd_user"]["data"]["email"] == f"{LINKED}@example.org"
+    await assert_converged(core)
+
+
+async def test_dual_write_new_variant_then_edit_converges(core, monkeypatch):
+    await install_published_owner(core, *BOTH)
+    await overlap(monkeypatch, lambda: record_variant(core, "green"), lambda: edit({"first_name": "B"}))
+    assert core.store[SDK]["first_name"] == "B"
+    await assert_converged(core)
+
+
+async def test_dual_write_edit_between_sign_in_inspection_and_mirror_converges(core, monkeypatch):
+    await install_published_owner(core, *BOTH, original_on_sdk=True)
+    # Leaves the sign-in something to mirror, which then carries its older inspection.
+    core.store[SDK]["last_name"] = "Stale"
+    read = repo.get_raw_user_metadata
+    edited = False
+
+    async def read_then_edit(selector, context=None):
+        nonlocal edited
+        result = await read(selector, context)
+        if selector == INTERNAL and not edited:
+            edited = True
+            await edit({"first_name": "B"})
+        return result
+
+    monkeypatch.setattr(repo, "get_raw_user_metadata", read_then_edit)
+    await record_variant(core, "blue")
+    assert core.store[SDK]["first_name"] == "B"
+    await assert_converged(core)
+
+
+async def test_dual_write_does_not_skip_mirror_from_snapshot_older_than_its_write(core, monkeypatch):
+    await install_published_owner(core, *BOTH)
+    # Email writers echo the metadata they read, so this one reverts the newer edit on the
+    # primary while its SDK snapshot still shows the value it is about to restore.
+    echoed = deepcopy(core.store[INTERNAL])
+
+    async def echo():
+        with bind_request_config(settings("dual-write")):
+            await repo.update_primary_user_metadata(SDK, {**echoed, "rownd_pending_verification": []})
+
+    await overlap(monkeypatch, echo, lambda: edit({"first_name": "B"}), held=INTERNAL)
+    assert core.store[INTERNAL]["first_name"] == core.store[SDK]["first_name"] == "Live first"
+    await assert_converged(core)
+
+
+async def test_dual_write_keeps_repairing_a_field_the_primary_lost_authority_over(core, monkeypatch):
+    await install_published_owner(core, *BOTH)
+
+    # Overlapping edits read and replace the authority list, so one can drop another's field.
+    async def land_newer():
+        for record in (core.store[INTERNAL], core.store[SDK]):
+            record.update({"first_name": "Newer", AUTHORITY: ["deleted", "last_name"]})
+
+    await overlap(monkeypatch, lambda: edit({"last_name": "A"}), land_newer)
+    assert core.store[SDK]["first_name"] == "Newer"
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
+
+
+async def test_dual_write_does_not_restore_original_members_the_primary_dropped(core, monkeypatch):
+    await install_published_owner(core, *BOTH)
+    before = {**core.store[SDK]["original_rownd_user"], "attributes": {"rownd:app_variants": ["blue"]}}
+    core.store[INTERNAL]["original_rownd_user"] = deepcopy(before)
+    core.store[SDK]["original_rownd_user"] = deepcopy(before)
+
+    def record_tenant_variant():
+        return repo.record_rownd_app_variant_for_user(
+            settings("dual-write"), SDK, "green", user_snapshot=core.user, tenant_id="private",
+        )
+
+    # Another original writer that read the primary earlier drops the new tenant variant.
+    async def drop_variant():
+        core.store[INTERNAL]["original_rownd_user"] = {**before, "auth_level": "newer"}
+
+    await overlap(monkeypatch, record_tenant_variant, drop_variant)
+    assert core.store[SDK]["original_rownd_user"] == {**before, "auth_level": "newer"}
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
+
+
+async def test_dual_write_keeps_a_variant_added_to_the_sdk_record_before_the_repair(core, monkeypatch):
+    await install_published_owner(core, *BOTH)
+    read = repo.get_raw_user_metadata
+    landed = False
+
+    async def read_then_add(selector, context=None):
+        nonlocal landed
+        result = await read(selector, context)
+        # The repair's primary re-read: the SDK-side variant lands right after it.
+        if selector == INTERNAL and not landed:
+            landed = True
+            attributes = core.store[SDK]["original_rownd_user"]["attributes"]
+            attributes["rownd:app_variants_by_tenant"]["third"] = ["blue"]
+        return result
+
+    async def change_primary():
+        core.store[INTERNAL]["original_rownd_user"]["auth_level"] = "newer"
+        monkeypatch.setattr(repo, "get_raw_user_metadata", read_then_add)
+
+    await overlap(monkeypatch, lambda: record_variant(core, "green"), change_primary)
+    original = core.store[SDK]["original_rownd_user"]
+    assert original["auth_level"] == "newer"
+    assert original["attributes"]["rownd:app_variants"] == ["blue", "green"]
+    assert original["attributes"]["rownd:app_variants_by_tenant"]["third"] == ["blue"]
+
+
+async def test_dual_write_ignores_a_primary_read_cached_while_its_mirror_was_in_flight(core, monkeypatch):
+    await install_published_owner(core, *BOTH)
+    read = repo.get_raw_user_metadata
+    context: dict[str, Any] = {}
+
+    async def cached_read(selector, user_context=None):
+        cache = context.get("_default", {}).get("core_call_cache", {}) if user_context is context else {}
+        return cache[selector] if selector in cache else await read(selector, user_context)
+
+    async def land_newer():
+        context["_default"] = {"core_call_cache": {INTERNAL: deepcopy(core.store[INTERNAL])}}
+        await edit({"first_name": "B"})
+
+    async def older():
+        with bind_request_config(settings("dual-write")):
+            await repo.update_primary_user_metadata(SDK, {"first_name": "A"}, context, profile_update=True)
+
+    monkeypatch.setattr(repo, "get_raw_user_metadata", cached_read)
+    await overlap(monkeypatch, older, land_newer)
+    assert core.store[SDK]["first_name"] == "B"
+    await assert_converged(core)
+
+
+async def test_dual_write_never_repairs_with_values_the_mirror_refuses(core, monkeypatch):
+    await install_published_owner(core, "first_name")
+
+    async def replace_primary():
+        core.store[INTERNAL].pop("phone_number")
+        core.store[INTERNAL].update({
+            "first_name": None, "public_echo": "not written here", "late": "Late", VARIANTS: {"public": ["x"]},
+            "rownd_pending_verification": [{"id": "pending"}],
+            AUTHORITY: ["deleted", "first_name", VARIANTS, "late"],
+        })
+
+    await overlap(monkeypatch, lambda: edit({"first_name": "A", "phone_number": "+15550000000"}), replace_primary)
+    assert [selector for selector, _ in core.writes] == [INTERNAL, SDK, SDK]
+    assert core.writes[-1] == (SDK, {"late": "Late", AUTHORITY: ["deleted", "first_name", VARIANTS, "late"]})
+
+
+async def test_dual_write_mirror_stops_after_three_writes(core, monkeypatch, caplog):
+    await install_published_owner(core, *BOTH)
+    rounds = 0
+
+    async def keep_changing(selector):
+        nonlocal rounds
+        if selector == SDK:
+            core.store[INTERNAL]["last_name"] = f"Other {rounds}"
+            rounds += 1
+
+    with monkeypatch.context() as racing:
+        hook_writes(racing, keep_changing)
+        await edit({"first_name": "A"})
+    assert [selector for selector, _ in core.writes] == [INTERNAL, SDK, SDK, SDK]
+    assert "dual-write mirror kept racing other writes" in caplog.text
+    assert SDK not in caplog.text and INTERNAL not in caplog.text
+    assert core.store[INTERNAL]["last_name"] == "Other 2"
+    assert core.store[SDK]["last_name"] == "Other 1"
+    await edit({"first_name": "C"})
+    await assert_converged(core)
+
+
+@pytest.mark.parametrize("step", ["read", "write"])
+async def test_dual_write_failed_repair_fails_after_the_primary_commit(core, monkeypatch, step):
+    await install_published_owner(core, *BOTH)
+
+    async def fail_repair(selector):
+        if selector == SDK:
+            mirrored = any(written == SDK for written, _ in core.writes)
+            core.store[INTERNAL]["last_name"] = "Other"
+            if step == "read":
+                core.fail.add(INTERNAL)
+            elif mirrored:
+                core.fail.add(SDK)
+
+    with monkeypatch.context() as failing:
+        hook_writes(failing, fail_repair)
+        with pytest.raises(RuntimeError, match=f"Core {step} failed"):
+            await edit({"first_name": "A"})
+    assert core.store[INTERNAL]["first_name"] == "A"
+    core.fail.clear()
+    await edit({"first_name": "A"})
+    await assert_converged(core)
+
+
+def install_unpublished_owner(core, **sdk):
+    core.store[INTERNAL] = {
+        "original_rownd_user": original_profile(), "rownd_migration_complete": True,
+        "first_name": "Live first", AUTHORITY: ["deleted"],
+    }
+    core.store[SDK] = {"first_name": "Stale", **sdk}
+
+
+@pytest.mark.parametrize("newer", ["edit", "email", "edit-without-email-version"])
+async def test_republish_repairs_a_newer_mirror_it_overwrote(core, monkeypatch, newer):
+    selectors: JsonDict = {"rownd_email_recipe_user_id": INTERNAL, "rownd_email_recipe_user_ids": {"public": INTERNAL}}
+    install_unpublished_owner(core, **(selectors if newer == "edit-without-email-version" else {}))
+    landed = False
+
+    async def land_newer(selector):
+        nonlocal landed
+        if not landed:
+            landed = True
+            await (select_email(LINKED) if newer == "email" else edit({"first_name": "Newer"}))
+
+    hook_writes(monkeypatch, land_newer)
+    result = await republish_canonical_presentation(SDK, {}, settings("dual-write"))
+    assert result["status"] == "PUBLISHED"
+    if newer == "email":
+        assert core.store[SDK]["rownd_email_recipe_user_id"] == LINKED
+        assert core.store[SDK]["rownd_email_recipe_user_ids"] == {"public": LINKED}
+    else:
+        assert core.store[SDK]["first_name"] == "Newer"
+    if newer == "edit-without-email-version":
+        assert core.store[SDK]["rownd_email_recipe_user_ids"] == {"public": INTERNAL}
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
+
+
+async def test_republish_repairs_newer_values_that_never_become_authoritative(core, monkeypatch):
+    install_unpublished_owner(core, custom={"alias": True})
+    core.store[INTERNAL].update({"phone_number": "+15550000000", "custom": {"live": True}})
+    landed = False
+
+    async def land_newer(selector):
+        nonlocal landed
+        if not landed:
+            landed = True
+            await edit({"phone_number": "+15550000001"})
+            core.store[INTERNAL]["custom"] = {"newer": True}
+
+    hook_writes(monkeypatch, land_newer)
+    result = await republish_canonical_presentation(SDK, {}, settings("dual-write"))
+    assert result["status"] == "PUBLISHED"
+    assert core.store[SDK]["phone_number"] == "+15550000001"
+    # The view fills missing object members from the SDK record, so the repair keeps them.
+    assert core.store[SDK]["custom"]["newer"] is core.store[SDK]["custom"]["alias"] is True
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
+
+
+async def test_republish_repairs_newer_selectors_written_without_an_email_version(core, monkeypatch):
+    install_unpublished_owner(core)
+    core.store[INTERNAL]["rownd_email_recipe_user_id"] = INTERNAL
+
+    async def select_linked(selector):
+        core.store[INTERNAL]["rownd_email_recipe_user_id"] = LINKED
+
+    hook_writes(monkeypatch, select_linked)
+    result = await republish_canonical_presentation(SDK, {}, settings("dual-write"))
+    assert result["status"] == "PUBLISHED"
+    assert core.store[SDK]["rownd_email_recipe_user_id"] == LINKED
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
+
+
+async def test_republish_rereads_only_the_primary_and_only_after_a_dual_write_put(core):
+    async def metadata_reads(mode):
+        core.reads.clear()
+        result = await republish_canonical_presentation(SDK, {}, settings(mode))
+        return result["status"], [selector for kind, selector in core.reads if kind == "metadata"]
+
+    install_unpublished_owner(core)
+    published, published_reads = await metadata_reads("dual-write")
+    unchanged, unchanged_reads = await metadata_reads("dual-write")
+    assert (published, unchanged) == ("PUBLISHED", "UNCHANGED")
+    assert published_reads == [*unchanged_reads, INTERNAL]
+    install_unpublished_owner(core)
+    assert await metadata_reads("canonical") == ("PUBLISHED", unchanged_reads)

@@ -837,12 +837,36 @@ To switch an existing deployment:
 
 Dual-write mirrors profile fields, the legacy authority list, email selectors
 and the presentation fields of `original_rownd_user`. It does not write
-canonical-only markers or variant overlays. A failed mirror fails the request
+canonical-only markers or variant overlays. A failed mirror or repair fails the request
 after the compatibility write has landed; repeating the write can repair it.
 Sign-in with an app variant also retries its variant mirror, even if the
-variant is already present. A repair-only failure does not block sign-in.
-Concurrent writes can drift: there is no compare-and-set. Do not skip the
-drained verification step. Writes outside the plugin are not mirrored.
+variant is already present. A failed retry of an already recorded variant does not
+block sign-in; a failure after recording a new variant does.
+
+Core has no compare-and-set, so overlapping mirrors can reach the SDK record out
+of order. After each mirror PUT the plugin re-reads the primary record and
+repairs any mirrored key that differs, up to three PUTs in total. If the primary
+changed while a republish was writing, the republish then runs the same mirror, so
+it can send up to four PUTs. Overlapping plugin writes normally converge once they
+finish. The SDK record can still stay stale when:
+
+- the process stops, or a mirror or repair call fails, after the primary write;
+- other writes keep changing the primary until the three-PUT limit (logged);
+- app variants are stored on a linked recipe record, neither the primary nor the
+  SDK record, and writes to it overlap;
+- two first edits of different fields overlap, so one drops the other's entry from
+  the primary's authority list, and the compatibility view then falls back to
+  another linked record;
+- an email-change request writes back an older identity value (such as
+  `phone_number`) that it read before a newer edit;
+- a republish is refused, or a linked record changes while it runs;
+- something outside the plugin writes metadata.
+
+A republish of an owner without a user ID mapping writes the same record as profile
+edits, so it can overwrite an edit that lands between its reads and its write.
+
+A later write that mirrors the same keys repairs the drift. Do not skip the
+drained verification step.
 
 Before reverting from canonical to compatibility, resynchronize legacy records,
 folding per-field markers into `rownd_profile_authoritative_fields` and scoped
