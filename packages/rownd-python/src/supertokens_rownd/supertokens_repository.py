@@ -1375,7 +1375,7 @@ _EMAIL_SELECTION_KEYS = ("rownd_email_recipe_user_id", "rownd_email_recipe_user_
 
 
 async def same_verified_email_patch(
-    user: User, metadata: JsonDict, combined: JsonDict, decided: JsonDict, config: RowndPluginConfig,
+    user: User, metadata: JsonDict, decided: JsonDict, config: RowndPluginConfig,
     user_context: Optional[UserContext],
 ) -> JsonDict:
     """Saving the current, already verified email publishes only the email state that differs.
@@ -1391,9 +1391,6 @@ async def same_verified_email_patch(
     ]
     stale = config.metadata_mode == "dual-write" and await sdk_email_selection_is_stale(user, user_context)
     if not changed and not stale:
-        return {}
-    # The selector map was built from the earlier view; a primary value that differs from it changed since.
-    if any(key in metadata and not json_values_equal(metadata[key], combined.get(key)) for key in _EMAIL_SELECTION_KEYS):
         return {}
     # If another request changed any email state since this one decided (for example by
     # completing an email change), that request's state wins.
@@ -3952,7 +3949,11 @@ async def start_pending_email_verification(
                         current_passwordless_method.recipe_user_id.get_as_string()
                     ),
                     "rownd_email_recipe_user_ids": {
-                        **as_json_dict(combined_metadata.get("rownd_email_recipe_user_ids")),
+                        # The primary's own selection, once it has one, so the race check covers it.
+                        **as_json_dict((
+                            metadata if "rownd_email_recipe_user_ids" in metadata
+                            or "rownd_email_metadata_version" in metadata else combined_metadata
+                        ).get("rownd_email_recipe_user_ids")),
                         tenant_id: current_passwordless_method.recipe_user_id.get_as_string(),
                     },
                 }
@@ -3965,9 +3966,7 @@ async def start_pending_email_verification(
         }
         updated_metadata: JsonDict = {}
         if pending_email_verifications or current_passwordless_method is not None:
-            updated_metadata = await same_verified_email_patch(
-                user, metadata, combined_metadata, decided, config, user_context,
-            )
+            updated_metadata = await same_verified_email_patch(user, metadata, decided, config, user_context)
         if "rownd_pending_verification" in updated_metadata:
             # Only now, so a save that leaves a concurrent change alone does not revoke its link.
             await revoke_pending_tokens()

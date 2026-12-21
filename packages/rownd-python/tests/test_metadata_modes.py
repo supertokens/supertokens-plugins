@@ -1575,7 +1575,8 @@ async def test_same_email_save_does_not_write_back_a_concurrent_edit(core, monke
     assert core.store[INTERNAL]["first_name"] == "Concurrent edit"
 
 
-async def test_same_email_save_does_not_restore_a_selector_changed_before_its_primary_read(core, monkeypatch):
+@pytest.mark.parametrize("changed", [{"other": "y"}, None], ids=["changed", "deleted"])
+async def test_same_email_save_does_not_restore_a_selector_changed_before_its_primary_read(core, monkeypatch, changed):
     await publish_single_email_owner(core)
     core.store[INTERNAL].update(rownd_email_metadata_version=1, rownd_email_recipe_user_ids={"other": "x"})
     read = repo.get_raw_user_metadata
@@ -1586,18 +1587,22 @@ async def test_same_email_save_does_not_restore_a_selector_changed_before_its_pr
         reads += selector == INTERNAL
         # Another tenant's change completes between the view read and the save's primary read.
         if selector == INTERNAL and reads == 2:
-            core.store[INTERNAL]["rownd_email_recipe_user_ids"] = {"other": "y"}
+            if changed is None:
+                core.store[INTERNAL].pop("rownd_email_recipe_user_ids")
+            else:
+                core.store[INTERNAL]["rownd_email_recipe_user_ids"] = changed
         return await read(selector, context)
 
     monkeypatch.setattr(repo, "get_raw_user_metadata", change_between_reads)
     await save_current_email("compatibility")
-    assert core.store[INTERNAL]["rownd_email_recipe_user_ids"] == {"other": "y"}
+    assert core.store[INTERNAL].get("rownd_email_recipe_user_ids", {}).get("other") == (changed or {}).get("other")
 
 
 async def test_same_email_save_leaves_a_concurrently_replaced_pending_change_usable(core, monkeypatch):
     await publish_single_email_owner(core)
     await save_current_email()
-    pending = {"id": "p", "field": "email", "value": "x@example.org", "tenantId": "public", "status": "PENDING"}
+    pending = {"id": "p", "field": "email", "value": "x@example.org", "tenantId": "public", "status": "PENDING",
+               "created_at": "2026-01-01T00:00:00Z"}
     core.store[INTERNAL]["rownd_pending_verification"] = [pending]
     revoke = AsyncMock()
     monkeypatch.setattr(repo, "revoke_pending_email_verification_tokens", revoke)
