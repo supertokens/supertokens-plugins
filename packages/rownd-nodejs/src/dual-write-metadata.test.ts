@@ -354,6 +354,7 @@ describe("dual-write metadata transition mode", () => {
     const scenarios = [
       { order: ["A:internal", "A:sdk", "B:internal", "B:sdk"], repair: "none" },
       { order: ["A:internal", "B:internal", "A:sdk", "B:sdk"], repair: "none" },
+      { order: reversedMirrors, repair: "none" },
       { order: reversedMirrors, repair: "new variant then pending cleanup" },
       { order: reversedMirrors, repair: "existing variant then pending cleanup" },
       { order: reversedMirrors, repair: "pending cleanup alone" },
@@ -374,6 +375,8 @@ describe("dual-write metadata transition mode", () => {
           release();
         };
         beforePut = async (id, patch) => {
+          // Writes after the scripted order are the older mirror's repair.
+          if (next === order.length) return;
           const name = `${Object.prototype.hasOwnProperty.call(patch, "first_name") ? "A" : "B"}:${id === internalId ? "internal" : "sdk"}`;
           await new Promise<void>((resolve) => {
             waiting.set(name, resolve);
@@ -462,7 +465,7 @@ describe("dual-write metadata transition mode", () => {
       await expectEqualPresentation();
     });
 
-    it("repairs stale authoritative values on a non-profile write without extra Core calls", async () => {
+    it("repairs stale authoritative values on a non-profile write with one primary re-read", async () => {
       installStaleAuthority();
       await publishStale();
       configure("dual-write");
@@ -475,16 +478,16 @@ describe("dual-write metadata transition mode", () => {
       expectAuthoritativeValuesMirrored();
       await expectEqualPresentation();
 
-      // Converged owners cost no write and no extra read.
+      // Converged owners cost no write and skip the re-read that follows a mirror PUT.
       configure("dual-write");
       puts = [];
       vi.mocked(UserMetadata.getUserMetadata).mockClear();
       await recordRowndAppVariantForUser(externalId, "blue", {}, "public");
-      expect(vi.mocked(UserMetadata.getUserMetadata).mock.calls.length).toBe(reads);
+      expect(vi.mocked(UserMetadata.getUserMetadata).mock.calls.length).toBe(reads - 1);
       expect(puts).toEqual([]);
     });
 
-    it("re-converges when a delayed mirror carries an older authoritative value", async () => {
+    it("repairs its own delayed mirror that carries an older authoritative value", async () => {
       install({ mapped: true, linked: false, source: "internal" });
       store.set(internalId, { ...store.get(internalId), rownd_profile_authoritative_fields: ["deleted", "first_name"] });
       await publish();
@@ -501,6 +504,7 @@ describe("dual-write metadata transition mode", () => {
         release();
       };
       beforePut = async (id, patch) => {
+        if (next === order.length) return;
         const name = `${Object.prototype.hasOwnProperty.call(patch, "last_name") ? "L" : "F"}:${id === internalId ? "internal" : "sdk"}`;
         await new Promise<void>((resolve) => {
           waiting.set(name, resolve);
@@ -515,11 +519,6 @@ describe("dual-write metadata transition mode", () => {
       beforePut = undefined;
       expect(next).toBe(4);
       expect(store.get(internalId)?.first_name).toBe("F");
-      expect(store.get(externalId)?.first_name).toBe("Live first");
-
-      // Any later mirror with an SDK snapshot repairs it, as for a delayed authority list.
-      configure("dual-write");
-      await recordRowndAppVariantForUser(externalId, "blue", {}, "public");
       expect(store.get(externalId)?.first_name).toBe("F");
       await expectEqualPresentation();
     });
@@ -547,6 +546,244 @@ describe("dual-write metadata transition mode", () => {
         { id: internalId, patch: { rownd_pending_verification: [], rownd_email_metadata_version: 1 } },
         { id: externalId, patch: { rownd_email_metadata_version: 1 } },
       ]);
+      await expectEqualPresentation();
+    });
+  });
+
+  describe("overlapping writes for one owner", () => {
+    const edit = (patch: JsonRecord) => updateUserPresentationMetadata(externalId, patch);
+    const selectEmail = (id: string) => updatePrimaryUserMetadata(externalId, {
+      rownd_email_recipe_user_id: id, rownd_email_recipe_user_ids: { public: id },
+      original_rownd_user: { ...originalFor(externalId), data: { ...originalFor(externalId).data, email: `${id}@example.com` } },
+    });
+
+    async function publishedOwner(authority: string[], source: Fixture["source"] = "internal") {
+      install({ mapped: true, linked: true, source });
+      const primary = { ...store.get(internalId), last_name: "Live last", rownd_email_metadata_version: 1,
+        rownd_profile_authoritative_fields: ["deleted", ...authority] } as RowndMetadata;
+      store.set(internalId, primary);
+      await publish();
+      await expectEqualPresentation();
+      configure("dual-write");
+      puts = [];
+    }
+
+    /** Runs `newer` to completion while the first write of `older` to `heldId` waits. */
+    async function overlap(older: () => Promise<unknown>, newer: () => Promise<unknown>, heldId = externalId) {
+      let release!: () => void;
+      let reached!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      const held = new Promise<void>((resolve) => { reached = resolve; });
+      beforePut = async (id) => {
+        if (id !== heldId) return;
+        beforePut = undefined;
+        reached();
+        await released;
+      };
+      const pending = older();
+      await held;
+      await newer();
+      release();
+      await pending;
+    }
+
+    function expectConverged() {
+      const primary = store.get(internalId)!;
+      const sdk = store.get(externalId)!;
+      for (const key of ["rownd_profile_authoritative_fields", "rownd_email_metadata_version", "rownd_email_recipe_user_id",
+        "rownd_email_recipe_user_ids", ...primary.rownd_profile_authoritative_fields as string[]]) {
+        expect({ [key]: sdk[key] }).toEqual({ [key]: primary[key] });
+      }
+      for (const { patch } of puts.filter(({ id }) => id === externalId)) {
+        expect(Object.keys(getCanonicalPresentationMetadata(patch as RowndMetadata)).sort()).toEqual(Object.keys(patch).sort());
+        expect(Object.keys(patch).some(isCanonicalReservedMetadataKey)).toBe(false);
+      }
+    }
+
+    const both = ["first_name", "last_name"];
+    it.each([
+      { name: "the same field", authority: both, expected: { first_name: "B" },
+        older: () => edit({ first_name: "A" }), newer: () => edit({ first_name: "B" }) },
+      { name: "different authoritative fields", authority: both, expected: { first_name: "A", last_name: "B" },
+        older: () => edit({ first_name: "A" }), newer: () => edit({ last_name: "B" }) },
+      { name: "different fields that become authoritative", authority: [], expected: { first_name: "A", last_name: "B" },
+        older: () => edit({ first_name: "A" }), newer: () => edit({ last_name: "B" }) },
+      { name: "a deletion, then a restoration", authority: both, expected: { first_name: "B" },
+        older: () => edit({ first_name: null }), newer: () => edit({ first_name: "B" }) },
+      { name: "an edit, then a deletion", authority: both, expected: { first_name: undefined },
+        older: () => edit({ first_name: "A" }), newer: () => edit({ first_name: null }) },
+      { name: "an object, then a smaller object", authority: both, expected: { custom: { b: null } },
+        older: () => edit({ custom: { a: 1 } }), newer: () => edit({ custom: { b: null } }) },
+      { name: "email selectors and the original", authority: both, expected: { rownd_email_recipe_user_id: "linked-recipe" },
+        older: () => selectEmail(internalId), newer: () => selectEmail("linked-recipe") },
+      { name: "a new app variant, then an edit", authority: both, expected: { first_name: "B" },
+        older: () => recordRowndAppVariantForUser(externalId, "green", {}, "public"), newer: () => edit({ first_name: "B" }) },
+    ])("converges for $name", async ({ authority, older, newer, expected }) => {
+      await publishedOwner(authority);
+      await overlap(older, newer);
+      expect(store.get(externalId)).toMatchObject(Object.fromEntries(Object.entries(expected).filter(([, value]) => value !== undefined)));
+      for (const [key, value] of Object.entries(expected)) if (value === undefined) expect(store.get(externalId)).not.toHaveProperty(key);
+      expectConverged();
+      await expectEqualPresentation();
+    });
+
+    it("converges when an edit lands between a sign-in's inspection and its mirror to an SDK-sourced owner", async () => {
+      await publishedOwner(both, "alias");
+      // Leaves the sign-in something to mirror, which then carries its older inspection.
+      store.set(externalId, { ...store.get(externalId), last_name: "Stale" });
+      const read = vi.mocked(UserMetadata.getUserMetadata).getMockImplementation()!;
+      let edited = false;
+      vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (...args) => {
+        const result = await read(...args);
+        if (args[0] === internalId && !edited) {
+          edited = true;
+          await edit({ first_name: "B" });
+        }
+        return result;
+      });
+      await recordRowndAppVariantForUser(externalId, "blue", {}, "public");
+      expect(store.get(externalId)?.first_name).toBe("B");
+      expectConverged();
+      await expectEqualPresentation();
+    });
+
+    it("does not skip a mirror because of an SDK snapshot older than its own primary write", async () => {
+      await publishedOwner(both);
+      // Email writers echo the metadata they read, so this one reverts the newer edit on the
+      // primary while its SDK snapshot still shows the value it is about to restore.
+      const echoed = await getPrimaryUserMetadata(externalId);
+      await overlap(() => updatePrimaryUserMetadata(externalId, { ...echoed, rownd_pending_verification: [] }),
+        () => edit({ first_name: "B" }), internalId);
+      expect(store.get(internalId)?.first_name).toBe("Live first");
+      expect(store.get(externalId)?.first_name).toBe("Live first");
+      expectConverged();
+      await expectEqualPresentation();
+    });
+
+    it("keeps repairing a field it mirrored after the primary loses authority over it", async () => {
+      await publishedOwner(both);
+      // Overlapping edits read and replace the authority list, so one can drop another's field.
+      const newer = { first_name: "Newer", rownd_profile_authoritative_fields: ["deleted", "last_name"] };
+      await overlap(() => edit({ last_name: "A" }), async () => {
+        for (const id of [internalId, externalId]) store.set(id, { ...store.get(id), ...newer } as RowndMetadata);
+      });
+      expect(store.get(externalId)?.first_name).toBe("Newer");
+      await expectEqualPresentation();
+    });
+
+    it("does not restore original members the primary dropped after its first mirror", async () => {
+      await publishedOwner(both);
+      const before = store.get(internalId)!.original_rownd_user;
+      await overlap(() => recordRowndAppVariantForUser(externalId, "green", {}, "public"), async () => {
+        store.set(internalId, { ...store.get(internalId), original_rownd_user: { ...before!, attributes: { "rownd:other": ["x"] } } });
+      });
+      expect(store.get(externalId)?.original_rownd_user?.attributes).toMatchObject({ "rownd:other": ["x"], "rownd:app_variants": ["blue"] });
+      await expectEqualPresentation();
+    });
+
+    it("keeps a variant another sign-in adds to the SDK record before the repair", async () => {
+      await publishedOwner(both);
+      let reads = 0;
+      const read = vi.mocked(UserMetadata.getUserMetadata).getMockImplementation()!;
+      await overlap(() => recordRowndAppVariantForUser(externalId, "green", {}, "public"), async () => {
+        const primary = store.get(internalId)!;
+        store.set(internalId, { ...primary, original_rownd_user: { ...primary.original_rownd_user!, auth_level: "newer" } });
+        vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (...args) => {
+          const result = await read(...args);
+          // The repair's primary re-read: the SDK-side variant lands right after it.
+          if (args[0] === internalId && reads++ === 0) {
+            const sdk = store.get(externalId)!;
+            const original = sdk.original_rownd_user!;
+            store.set(externalId, { ...sdk, original_rownd_user: { ...original,
+              attributes: { ...original.attributes, "rownd:app_variants_by_tenant": { other: ["green"], third: ["blue"] } } } });
+          }
+          return result;
+        });
+      });
+      expect(store.get(externalId)?.original_rownd_user).toMatchObject({ auth_level: "newer", attributes: {
+        "rownd:app_variants": ["blue", "green"], "rownd:app_variants_by_tenant": { third: ["blue"] } } });
+      await expectEqualPresentation();
+    });
+
+    it("adds no read when a new variant is written to the SDK record itself", async () => {
+      await publishedOwner(both, "alias");
+      vi.mocked(UserMetadata.getUserMetadata).mockClear();
+      await recordRowndAppVariantForUser(externalId, "green", {}, "public");
+      expect(puts.map(({ id }) => id)).toEqual([externalId]);
+      // Three owner records in the inspection, then the fresh read of the write source.
+      expect(vi.mocked(UserMetadata.getUserMetadata).mock.calls.slice(-1)[0]![0]).toBe(externalId);
+      expect(vi.mocked(UserMetadata.getUserMetadata)).toHaveBeenCalledTimes(5);
+    });
+
+    it("ignores a primary read cached while its mirror was in flight", async () => {
+      await publishedOwner(both);
+      const read = vi.mocked(UserMetadata.getUserMetadata).getMockImplementation()!;
+      const context: JsonRecord = {};
+      const cacheOf = () => (context._default as { coreCallCache: Record<string, RowndMetadata> } | undefined)?.coreCallCache ?? {};
+      vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (id, userContext) => {
+        const cached = userContext === context ? cacheOf()[id] : undefined;
+        return cached ? { status: "OK", metadata: cached } : read(id, userContext);
+      });
+      await overlap(() => updateUserPresentationMetadata(externalId, { first_name: "A" }, context), async () => {
+        context._default = { coreCallCache: { [internalId]: structuredClone(store.get(internalId)!) } } as unknown as JsonRecord;
+        await edit({ first_name: "B" });
+      });
+      expect(store.get(externalId)?.first_name).toBe("B");
+      expectConverged();
+    });
+
+    it("never repairs with values the mirror itself refuses", async () => {
+      await publishedOwner(["phone_number", "first_name"]);
+      await overlap(() => edit({ first_name: "A", phone_number: "+15550000000" }), async () => {
+        const primary = { ...store.get(internalId), first_name: null, public_echo: "not written here",
+          rownd_app_variants: { public: ["x"] }, rownd_pending_verification: [{ id: "pending" }],
+          rownd_profile_authoritative_fields: ["deleted", "first_name", "rownd_app_variants", "late"], late: "Late" };
+        delete (primary as RowndMetadata).phone_number;
+        store.set(internalId, primary as unknown as RowndMetadata);
+      });
+      const repair = puts[puts.length - 1]!;
+      expect(puts.filter(({ id }) => id === externalId)).toHaveLength(2);
+      expect(repair).toEqual({ id: externalId, patch: { late: "Late",
+        rownd_profile_authoritative_fields: ["deleted", "first_name", "rownd_app_variants", "late"] } });
+    });
+
+    it("stops after three mirror writes and leaves the compatibility write committed", async () => {
+      await publishedOwner(both);
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      let round = 0;
+      beforePut = async (id) => {
+        if (id === externalId) store.set(internalId, { ...store.get(internalId), last_name: `Other ${round++}` });
+      };
+      await edit({ first_name: "A" });
+      beforePut = undefined;
+      expect(puts.map(({ id }) => id)).toEqual([internalId, externalId, externalId, externalId]);
+      expect(warn.mock.calls.flat().join(" ")).toContain("dual-write mirror kept racing other writes");
+      expect(warn.mock.calls.flat().join(" ")).not.toContain(externalId);
+      expect(store.get(internalId)).toMatchObject({ first_name: "A", last_name: "Other 2" });
+      expect(store.get(externalId)).toMatchObject({ first_name: "A", last_name: "Other 1" });
+      configure("dual-write");
+      await edit({ first_name: "C" });
+      await expectEqualPresentation();
+    });
+
+    it.each(["read", "write"] as const)("fails the request but keeps the compatibility write when the repair %s fails", async (step) => {
+      await publishedOwner(both);
+      const read = vi.mocked(UserMetadata.getUserMetadata).getMockImplementation()!;
+      vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (...args) => {
+        if (step === "read" && args[0] === internalId && puts.some(({ id }) => id === externalId)) throw new Error("repair unavailable");
+        return read(...args);
+      });
+      beforePut = async (id) => {
+        if (id !== externalId) return;
+        if (step === "write" && puts.some((put) => put.id === externalId)) throw new Error("repair unavailable");
+        store.set(internalId, { ...store.get(internalId), last_name: "Other" });
+      };
+      await expect(edit({ first_name: "A" })).rejects.toThrow("repair unavailable");
+      beforePut = undefined;
+      vi.mocked(UserMetadata.getUserMetadata).mockImplementation(read);
+      expect(store.get(internalId)).toMatchObject({ first_name: "A", last_name: "Other" });
+      configure("dual-write");
+      await edit({ first_name: "A" });
       await expectEqualPresentation();
     });
   });

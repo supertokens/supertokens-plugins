@@ -20,6 +20,8 @@ import {
   inspectUserPresentationMetadata,
   ROWND_APP_VARIANTS_KEY,
   ROWND_PROFILE_AUTHORITY_PREFIX,
+  updatePrimaryUserMetadata,
+  updateUserPresentationMetadata,
   type RowndMetadata,
   type SuperTokensUser,
 } from "./rownd-compatibility";
@@ -91,6 +93,7 @@ describe("dual-write canonical republish", () => {
   let mapped: boolean;
   let puts: Array<{ id: string; patch: JsonRecord }>;
   let failPut: Error | undefined;
+  let beforePut: ((id: string) => void | Promise<void>) | undefined;
 
   function install(layout: (typeof layouts)[string], mutate?: (records: Record<string, RowndMetadata>) => void) {
     mapped = layout.mapped;
@@ -110,6 +113,7 @@ describe("dual-write canonical republish", () => {
   beforeEach(() => {
     puts = [];
     failPut = undefined;
+    beforePut = undefined;
     vi.spyOn(SuperTokens, "getUser").mockImplementation(async (id) =>
       [user.id, ...user.loginMethods.map((entry) => entry.recipeUserId.getAsString())].includes(id) ? user : undefined);
     vi.spyOn(SuperTokens, "getUserIdMapping").mockImplementation(async ({ userId, userIdType }) =>
@@ -121,6 +125,7 @@ describe("dual-write canonical republish", () => {
     }));
     vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(async (id, patch) => {
       if (failPut) throw failPut;
+      await beforePut?.(id);
       puts.push({ id, patch: structuredClone(patch) as JsonRecord });
       const next = { ...store.get(id) };
       for (const [key, value] of Object.entries(patch)) {
@@ -186,6 +191,108 @@ describe("dual-write canonical republish", () => {
     expect(puts[0]!.patch).toMatchObject({ deleted: null, first_name: "Live first", rownd_profile_authoritative_fields: ["deleted"] });
     expect(store.get(externalId)).not.toHaveProperty("deleted");
     expect(store.get(externalId)?.original_rownd_user).not.toHaveProperty("meta");
+  });
+
+  describe("primary writes that land between a republish's reads and its write", () => {
+    it("repairs a newer edit whose mirror the republish overwrote", async () => {
+      install(layouts["reconciliation onto an existing user"]!);
+      configure("dual-write");
+      beforePut = async () => {
+        beforePut = undefined;
+        await updateUserPresentationMetadata(externalId, { first_name: "Newer edit" });
+      };
+      expect(await republishCanonicalPresentation({ userId: externalId, userContext: {} })).toMatchObject({ status: "PUBLISHED" });
+      expect(store.get(internalId)?.first_name).toBe("Newer edit");
+      expect(store.get(externalId)?.first_name).toBe("Newer edit");
+      expect(await projections("canonical")).toEqual(await projections("compatibility"));
+    });
+
+    it("repairs newer values of keys that never become authoritative", async () => {
+      install(layouts["reconciliation onto an existing user"]!, (records) => {
+        records[internalId]!.phone_number = "+15550000000";
+        records[externalId]!.custom = { alias: true };
+      });
+      configure("dual-write");
+      beforePut = async () => {
+        beforePut = undefined;
+        await updateUserPresentationMetadata(externalId, { phone_number: "+15550000001" });
+        store.set(internalId, { ...store.get(internalId), custom: { newer: true } } as RowndMetadata);
+      };
+      expect(await republishCanonicalPresentation({ userId: externalId, userContext: {} })).toMatchObject({ status: "PUBLISHED" });
+      // The view fills missing object members from the SDK record, so the repair keeps them.
+      expect(store.get(externalId)).toMatchObject({ phone_number: "+15550000001", custom: { newer: true, alias: true } });
+      expect(await projections("canonical")).toEqual(await projections("compatibility"));
+    });
+
+    it("repairs newer email selectors and a newer original", async () => {
+      install(layouts["repair that linked methods and deleted a stale field"]!, (records) => {
+        Object.assign(records[internalId]!, { rownd_email_metadata_version: 1, rownd_email_recipe_user_id: internalId,
+          rownd_email_recipe_user_ids: { public: internalId } });
+      });
+      configure("dual-write");
+      beforePut = async () => {
+        beforePut = undefined;
+        await updatePrimaryUserMetadata(externalId, {
+          rownd_email_recipe_user_id: "linked-recipe", rownd_email_recipe_user_ids: { public: internalId, other: "linked-recipe" },
+          original_rownd_user: original(externalId, "Newer original"),
+        });
+      };
+      expect(await republishCanonicalPresentation({ userId: externalId, userContext: {} })).toMatchObject({ status: "PUBLISHED" });
+      expect(store.get(externalId)).toMatchObject({ rownd_email_recipe_user_id: "linked-recipe",
+        rownd_email_recipe_user_ids: { public: internalId, other: "linked-recipe" },
+        original_rownd_user: { data: { first_name: "Newer original" } } });
+      expect(await projections("canonical")).toEqual(await projections("compatibility"));
+    });
+
+    it("repairs newer selectors written without an email version", async () => {
+      install(layouts["repair that linked methods and deleted a stale field"]!, (records) => {
+        records[internalId]!.rownd_email_recipe_user_id = internalId;
+      });
+      configure("dual-write");
+      beforePut = () => {
+        beforePut = undefined;
+        store.set(internalId, { ...store.get(internalId), rownd_email_recipe_user_id: "linked-recipe" } as RowndMetadata);
+      };
+      expect(await republishCanonicalPresentation({ userId: externalId, userContext: {} })).toMatchObject({ status: "PUBLISHED" });
+      expect(store.get(externalId)?.rownd_email_recipe_user_id).toBe("linked-recipe");
+      expect(await projections("canonical")).toEqual(await projections("compatibility"));
+    });
+
+    it("keeps SDK selectors the view falls back to while the primary has no email version", async () => {
+      install(layouts["reconciliation onto an existing user"]!, (records) => {
+        delete records[internalId]!.rownd_email_metadata_version;
+        delete records[internalId]!.rownd_email_recipe_user_ids;
+        // The scoped map hides the scalar in the view, so the republish deletes the scalar.
+        records[externalId]!.rownd_email_recipe_user_ids = { public: internalId };
+        records[externalId]!.rownd_email_recipe_user_id = internalId;
+      });
+      configure("dual-write");
+      beforePut = async () => {
+        beforePut = undefined;
+        await updateUserPresentationMetadata(externalId, { first_name: "Newer edit" });
+      };
+      expect(await republishCanonicalPresentation({ userId: externalId, userContext: {} })).toMatchObject({ status: "PUBLISHED" });
+      expect(puts.some(({ id, patch }) => id === externalId && patch.rownd_email_recipe_user_id === null)).toBe(true);
+      expect(store.get(externalId)).toMatchObject({ first_name: "Newer edit", rownd_email_recipe_user_ids: { public: internalId } });
+      expect(await projections("canonical")).toEqual(await projections("compatibility"));
+    });
+
+    it("re-reads only the primary after a write and nothing after a no-op or in canonical mode", async () => {
+      const reads = async () => {
+        vi.mocked(UserMetadata.getUserMetadata).mockClear();
+        const { status } = await republishCanonicalPresentation({ userId: externalId, userContext: {} });
+        return { status, ids: vi.mocked(UserMetadata.getUserMetadata).mock.calls.map(([id]) => id) };
+      };
+      install(layouts["reconciliation onto an existing user"]!);
+      configure("dual-write");
+      const published = await reads();
+      const unchanged = await reads();
+      expect(published).toEqual({ status: "PUBLISHED", ids: [...unchanged.ids, internalId] });
+      expect(unchanged.status).toBe("UNCHANGED");
+      install(layouts["reconciliation onto an existing user"]!);
+      configure("canonical");
+      expect(await reads()).toEqual({ status: "PUBLISHED", ids: unchanged.ids });
+    });
   });
 
   const refusals: Array<[string, string, (records: Record<string, RowndMetadata>) => void]> = [

@@ -23,6 +23,9 @@ import {
   isIdentityField,
   isInternalMetadataField,
   mergeMissingValues,
+  mirrorCompatibilityPresentationWrite,
+  PRESENTATION_EMAIL_STATE_FIELDS,
+  rereadUserMetadata,
   ROWND_APP_VARIANTS_KEY,
   ROWND_PROFILE_AUTHORITY_PREFIX,
   type LinkedUserMetadataInspection,
@@ -319,6 +322,8 @@ function recordingReader() {
 /**
  * Republishes one owner's compatibility presentation onto the SDK-visible record
  * that canonical mode reads. Reads are fresh; the write is a minimal top-level patch.
+ * In dual-write, a primary write that lands between those reads and the republish
+ * write is mirrored again, because the republish may have overwritten its mirror.
  */
 export async function republishCanonicalPresentation(input: {
   userId: string;
@@ -363,12 +368,41 @@ export async function republishCanonicalPresentation(input: {
       }
     }
     if (Object.keys(patch).length === 0) return { status: "UNCHANGED" };
-    await UserMetadata.updateUserMetadata(user.id, patch as JSONObject, input.userContext);
+    const written = await UserMetadata.updateUserMetadata(user.id, patch as JSONObject, input.userContext);
+    if (isDualWriteMetadataMode(config) && inspection.primaryUserId !== user.id) {
+      await mirrorNewerPrimary(inspection, patch, written.metadata as RowndMetadata, input.userContext);
+    }
     return { status: "PUBLISHED", keys: Object.keys(patch).sort() };
   } catch (error) {
     if (error instanceof CanonicalRepublishRefusal) return { status: "SKIPPED", reason: error.reason };
     throw error;
   }
+}
+
+// Not a second republish: the overwritten mirror looks like conflicting authority,
+// which republish refuses.
+async function mirrorNewerPrimary(
+  inspection: LinkedUserMetadataInspection,
+  patch: JsonRecord,
+  sdkMetadata: RowndMetadata,
+  userContext: Record<string, any>,
+) {
+  const { primaryUserId } = inspection;
+  const primaryMetadata = await rereadUserMetadata(primaryUserId, userContext);
+  if (isDeepStrictEqual(primaryMetadata, inspection.primaryMetadata)) return;
+  await mirrorCompatibilityPresentationWrite({
+    sdkUserId: inspection.user!.id,
+    primaryUserId,
+    primaryMetadata,
+    writtenUserId: primaryUserId,
+    profileFields: patch,
+    // While the primary has no email state, the view takes selectors from the SDK record itself.
+    updatesEmailState: PRESENTATION_EMAIL_STATE_FIELDS.some((key) => primaryMetadata[key] !== undefined) &&
+      PRESENTATION_EMAIL_STATE_FIELDS.some((key) => own(patch, key)),
+    originalRowndUser: own(patch, "original_rownd_user") ? primaryMetadata.original_rownd_user : undefined,
+    sdkMetadata,
+    userContext,
+  });
 }
 
 /**
