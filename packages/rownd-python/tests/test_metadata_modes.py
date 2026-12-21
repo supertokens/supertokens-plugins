@@ -1598,6 +1598,24 @@ async def test_same_email_save_does_not_restore_a_selector_changed_before_its_pr
     assert core.store[INTERNAL].get("rownd_email_recipe_user_ids", {}).get("other") == (changed or {}).get("other")
 
 
+async def test_same_email_save_keeps_a_same_tenant_change_completed_before_its_primary_read(core, monkeypatch):
+    await publish_single_email_owner(core)
+    core.store[INTERNAL].update(rownd_email_metadata_version=1, rownd_email_recipe_user_ids={"public": INTERNAL})
+    read = repo.get_raw_user_metadata
+    reads = 0
+
+    async def complete_change(selector, context=None):
+        nonlocal reads
+        reads += selector == INTERNAL
+        if selector == INTERNAL and reads == 2:
+            core.store[INTERNAL]["rownd_email_recipe_user_ids"] = {"public": LINKED}
+        return await read(selector, context)
+
+    monkeypatch.setattr(repo, "get_raw_user_metadata", complete_change)
+    await save_current_email("compatibility")
+    assert core.store[INTERNAL]["rownd_email_recipe_user_ids"] == {"public": LINKED}
+
+
 async def test_same_email_save_leaves_a_concurrently_replaced_pending_change_usable(core, monkeypatch):
     await publish_single_email_owner(core)
     await save_current_email()

@@ -1376,7 +1376,7 @@ _EMAIL_SELECTION_KEYS = ("rownd_email_recipe_user_id", "rownd_email_recipe_user_
 
 async def same_verified_email_patch(
     user: User, metadata: JsonDict, decided: JsonDict, config: RowndPluginConfig,
-    user_context: Optional[UserContext],
+    user_context: Optional[UserContext], *, selected: Optional[Tuple[str, str]] = None,
 ) -> JsonDict:
     """Saving the current, already verified email publishes only the email state that differs.
 
@@ -1392,6 +1392,14 @@ async def same_verified_email_patch(
     stale = config.metadata_mode == "dual-write" and await sdk_email_selection_is_stale(user, user_context)
     if not changed and not stale:
         return {}
+    if selected is not None:
+        # The method was chosen from an earlier view. If the primary already selects another
+        # one for this tenant, an email change completed since, and its selection wins.
+        tenant_id, method_id = selected
+        ids = metadata.get("rownd_email_recipe_user_ids")
+        current = as_json_dict(ids).get(tenant_id) if ids is not None else metadata.get("rownd_email_recipe_user_id")
+        if current is not None and current != method_id:
+            return {}
     # If another request changed any email state since this one decided (for example by
     # completing an email change), that request's state wins.
     fresh = await get_primary_email_metadata(user, create_uncached_user_context(user_context or {}))
@@ -3966,7 +3974,11 @@ async def start_pending_email_verification(
         }
         updated_metadata: JsonDict = {}
         if pending_email_verifications or current_passwordless_method is not None:
-            updated_metadata = await same_verified_email_patch(user, metadata, decided, config, user_context)
+            updated_metadata = await same_verified_email_patch(
+                user, metadata, decided, config, user_context,
+                selected=(tenant_id, current_passwordless_method.recipe_user_id.get_as_string())
+                if current_passwordless_method is not None else None,
+            )
         if "rownd_pending_verification" in updated_metadata:
             # Only now, so a save that leaves a concurrent change alone does not revoke its link.
             await revoke_pending_tokens()
