@@ -289,6 +289,15 @@ describe("canonical presentation runtime writes", () => {
     }
   });
 
+  it("does not restore membership removed after passwordless validation", async () => {
+    const validatedSdkMetadata = canonical();
+    records.set(sdkId, { ...validatedSdkMetadata, [ROWND_APP_VARIANTS_KEY]: { public: [] } });
+    await recordRowndAppVariantForUser(sdkId, "existing", {}, "public", { userSnapshot: user(), validatedSdkMetadata });
+    expect(UserMetadata.getUserMetadata).not.toHaveBeenCalled();
+    expect(UserMetadata.updateUserMetadata).not.toHaveBeenCalled();
+    expect(canonical()[ROWND_APP_VARIANTS_KEY]).toEqual({ public: [] });
+  });
+
   it("does not replace another tenant's concurrent variant with a validation snapshot", async () => {
     const validatedSdkMetadata = canonical();
     records.set(sdkId, { ...validatedSdkMetadata, [ROWND_APP_VARIANTS_KEY]: { other: ["concurrent"] } });

@@ -1545,10 +1545,12 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
               ...originalImplementation,
               listUsersByAccountInfo: (input) => {
                 const { thirdParty, email, phoneNumber, webauthn } = input.accountInfo;
+                const checked = thirdPartyAuthenticationOperation(input.userContext)?.indexedIdentity;
                 // Match the SDK preflight cache key only for a single provider subject.
                 return originalImplementation.listUsersByAccountInfo(
                   thirdParty && email === undefined && phoneNumber === undefined && webauthn === undefined &&
-                    thirdPartyAuthenticationOperation(input.userContext)
+                    checked?.tenantId === input.tenantId && checked.providerId === thirdParty.id &&
+                    checked.providerUserId === thirdParty.userId && !reconnectAuthorization(input.userContext)
                     ? { ...input, doUnionOfAccountInfo: true } : input,
                 );
               },
