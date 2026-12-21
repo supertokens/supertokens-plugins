@@ -23,6 +23,7 @@ from supertokens_python.types import RecipeUserId
 from conftest import auth_headers, make_client, reset_st, session_headers
 from supertokens_rownd import reconcile_user
 from supertokens_rownd import migration_plan, plugin, provider_session
+from supertokens_rownd import rownd_compatibility as compatibility
 from supertokens_rownd import supertokens_repository as repo
 from supertokens_rownd.admin_finalization import FINAL_KEY
 from supertokens_rownd.canonical_republish import (
@@ -596,3 +597,42 @@ async def test_dual_write_overlapping_profile_writes_converge_on_real_core(core_
             edit({"preference": f"Preference {index}"}),
         )
         await assert_converged()
+
+
+
+
+async def test_dual_write_variant_keys_keep_a_concurrently_published_original_on_real_core(
+    core_url, rownd_client, monkeypatch,
+):
+    user_id, _, native_id = await seed_unpublished_mapped_owner(core_url, rownd_client)
+    make_client(core_url, rownd_client, enable_email_verification=True, plugin_config={
+        "metadata_mode": "dual-write", "app_variant_storage": "keys", "sub_brands": {"added": {}},
+    })
+    config = get_active_rownd_config()
+    assert (await republish_canonical_presentation(user_id, {}, config))["status"] == "PUBLISHED"
+    stored = (await metadata.get_user_metadata(native_id)).metadata["original_rownd_user"]
+    published = {**stored, "data": {**stored["data"], "first_name": "Published"}}
+    put = repo.usermetadata_asyncio.update_user_metadata
+    landed = False
+
+    async def publish_first(selector, patch, context=None):
+        nonlocal landed
+        if selector == native_id and not landed:
+            landed = True
+            await put(selector, {"original_rownd_user": published}, context)
+        return await put(selector, patch, context)
+
+    with monkeypatch.context() as racing:
+        racing.setattr(repo.usermetadata_asyncio, "update_user_metadata", publish_first)
+        await repo.record_rownd_app_variant_for_user(config, user_id, "added", {})
+    assert (await metadata.get_user_metadata(native_id)).metadata["original_rownd_user"] == published
+    # A later writer that read the original before the variant existed cannot drop it.
+    await metadata.update_user_metadata(native_id, {"original_rownd_user": stored})
+    user = await get_user(user_id)
+    assert user is not None
+    compat = project_presentation(user, await repo.get_user_metadata(user_id), config, "compatibility")
+    canonical = project_presentation(user, (await metadata.get_user_metadata(user_id)).metadata, config, "canonical")
+    for presentation in (compat, canonical):
+        profile = cast(dict, presentation["profiles"])["public"]
+        assert "added" in profile["attributes"]["rownd:app_variants"]
+        assert compatibility.app_variant_key("public", "added") not in profile["meta"]

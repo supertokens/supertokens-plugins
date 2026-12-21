@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
 import time
 from hashlib import sha256
 from types import SimpleNamespace
 from typing import AbstractSet, Any, Dict, List, Literal, Optional, Tuple, Union, cast
+from urllib.parse import quote, unquote
 
 from supertokens_python.asyncio import list_users_by_account_info
 from supertokens_python.recipe.accountlinking.types import AccountInfoWithRecipeId
@@ -28,7 +30,7 @@ from .constants import (
 from .disconnected_sign_in_identities import is_sign_in_method_operational_metadata_key
 from .errors import RowndPluginError
 from .identity import core_phone_number, normalize_optional_identities, provider_subject
-from .types import JsonDict, RowndPluginConfig
+from .types import JsonDict, JsonValue, RowndPluginConfig
 
 
 SUPERTOKENS_FAKE_EMAIL_DOMAIN = "stfakeemail.supertokens.com"
@@ -46,13 +48,92 @@ def is_identity_field(field_name: str) -> bool:
     return field_name in IDENTITY_USER_DATA_FIELDS
 
 
+ROWND_APP_VARIANT_PREFIX = "rownd_app_variant:"
+# Matches JavaScript's encodeURIComponent, so both plugins write the same keys.
+_URI_COMPONENT_SAFE = "!~*'()"
+
+
+def app_variant_key(scope: str, app_variant_id: str) -> str:
+    """One top-level key per recorded app variant.
+
+    Core merges top-level keys, so recording a variant this way never rewrites
+    ``original_rownd_user`` and cannot lose, or be lost to, a concurrent write of the original.
+    """
+    return (
+        f"{ROWND_APP_VARIANT_PREFIX}{quote(scope, safe=_URI_COMPONENT_SAFE)}:"
+        f"{quote(app_variant_id, safe=_URI_COMPONENT_SAFE)}"
+    )
+
+
+def is_app_variant_key(key: str) -> bool:
+    return key.startswith(ROWND_APP_VARIANT_PREFIX)
+
+
+def parse_app_variant_key(key: str) -> Optional[Tuple[str, str]]:
+    if not is_app_variant_key(key):
+        return None
+    parts = key[len(ROWND_APP_VARIANT_PREFIX):].split(":")
+    if len(parts) != 2 or not all(parts) or any(re.search(r"%(?![0-9A-Fa-f]{2})", part) for part in parts):
+        return None
+    try:
+        scope, variant = (unquote(part, errors="strict") for part in parts)
+    except UnicodeDecodeError:
+        return None
+    return scope, variant
+
+
+def get_recorded_app_variants(metadata: JsonDict, scope: str) -> List[str]:
+    """Variants recorded with :func:`app_variant_key` for one scope (a tenant ID, or "public")."""
+    # JavaScript sorts strings by UTF-16 code unit; match it so both plugins list variants alike.
+    return sorted(
+        (
+            parsed[1] for key, value in metadata.items()
+            if value is True and (parsed := parse_app_variant_key(key)) is not None and parsed[0] == scope
+        ),
+        key=lambda variant: variant.encode("utf-16-be", "surrogatepass"),
+    )
+
+
+def union_app_variants(*lists: object) -> List[JsonValue]:
+    return list(dict.fromkeys(variant for values in lists for variant in get_string_list(values)))
+
+
+def with_recorded_app_variants(attributes: JsonDict, metadata: JsonDict) -> JsonDict:
+    """Fold recorded variant keys into ``original_rownd_user`` attributes.
+
+    The result has the legacy writer's shape: public keys join the account-wide list,
+    and a tenant's keys form or extend its own list.
+    """
+    scopes = {
+        parsed[0] for key, value in metadata.items()
+        if value is True and (parsed := parse_app_variant_key(key)) is not None
+    }
+    if not scopes:
+        return attributes
+    folded = dict(attributes)
+    if PUBLIC_TENANT_ID in scopes:
+        folded["rownd:app_variants"] = union_app_variants(
+            attributes.get("rownd:app_variants"), get_recorded_app_variants(metadata, PUBLIC_TENANT_ID),
+        )
+    tenant_scopes = sorted(scopes - {PUBLIC_TENANT_ID})
+    if tenant_scopes:
+        by_tenant = dict(as_json_dict(attributes.get("rownd:app_variants_by_tenant")))
+        for scope in tenant_scopes:
+            # The recorder copies the inherited list into a tenant's first keys, as the
+            # legacy writer copies it into the tenant list, so later account-wide changes stay out.
+            by_tenant[scope] = union_app_variants(by_tenant.get(scope), get_recorded_app_variants(metadata, scope))
+        folded["rownd:app_variants_by_tenant"] = by_tenant
+    return folded
+
+
 def is_canonical_reserved_metadata_key(key: str) -> bool:
     return key == ROWND_APP_VARIANTS_KEY or key.startswith(ROWND_PROFILE_AUTHORITY_PREFIX)
 
 
 def is_internal_metadata_field(field_name: str, *, canonical: bool = False) -> bool:
-    return field_name in INTERNAL_METADATA_FIELDS or is_sign_in_method_operational_metadata_key(field_name) or (
-        canonical and is_canonical_reserved_metadata_key(field_name)
+    return (
+        field_name in INTERNAL_METADATA_FIELDS or is_sign_in_method_operational_metadata_key(field_name)
+        or is_app_variant_key(field_name) or (canonical and is_canonical_reserved_metadata_key(field_name))
     )
 
 
@@ -356,6 +437,7 @@ def get_canonical_presentation_metadata(metadata: JsonDict) -> JsonDict:
         key: value for key, value in metadata.items()
         if not is_internal_metadata_field(key)
         or key in (*PRESENTATION_EMAIL_STATE_FIELDS, "rownd_profile_authoritative_fields")
+        or is_app_variant_key(key)
     }
     if "original_rownd_user" in metadata:
         original = metadata["original_rownd_user"]
@@ -520,7 +602,7 @@ def project_rownd_compat_user(
     }
 
     original_auth_level = original.get("auth_level")
-    attributes = dict(as_json_dict(original.get("attributes")))
+    attributes = with_recorded_app_variants(dict(as_json_dict(original.get("attributes"))), metadata)
     scoped = as_json_dict(attributes.pop("rownd:app_variants_by_tenant", None))
     overlay = as_json_dict(metadata.get(ROWND_APP_VARIANTS_KEY)) if canonical else {}
     dynamic = config is not None and config.resolve_config is not None

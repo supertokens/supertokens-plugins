@@ -63,6 +63,7 @@ class RowndPluginKwargs(TypedDict, total=False):
     rownd_app_id: Optional[str]
     disable_rownd_user_migration: bool
     metadata_mode: Literal["compatibility", "canonical", "dual-write"]
+    app_variant_storage: Literal["original", "keys"]
     api_base_path: str
     api_domain: str
     website_domain: str
@@ -194,6 +195,11 @@ class RowndPluginConfig:
     resolve_config: Optional[Callable[[Dict[str, Any]], Awaitable[JsonDict]]] = None
     # Publish existing owners before enabling canonical. New migrations publish before session issuance.
     metadata_mode: Literal["compatibility", "canonical", "dual-write"] = "compatibility"
+    # Where compatibility and dual-write record a newly seen app variant. "original" rewrites
+    # original_rownd_user, which a concurrent writer of that object can overwrite (or be
+    # overwritten by); "keys" stores one top-level key per variant, which this version reads
+    # in every mode. Switch to "keys" only after every instance runs such a version.
+    app_variant_storage: Literal["original", "keys"] = "original"
     connected_sign_in_methods: RowndConnectedSignInMethodsConfig = field(
         default_factory=lambda: {"enabled": False}
     )

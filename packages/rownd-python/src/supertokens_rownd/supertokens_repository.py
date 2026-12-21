@@ -1371,6 +1371,59 @@ def get_mapped_email_pointer_fallback(primary: JsonDict, alias: JsonDict, user: 
     return {"rownd_email_recipe_user_id": scalar} if owns_method(scalar) else {}
 
 
+_EMAIL_SELECTION_KEYS = ("rownd_email_recipe_user_id", "rownd_email_recipe_user_ids")
+
+
+async def same_verified_email_patch(
+    user: User, metadata: JsonDict, combined: JsonDict, decided: JsonDict, config: RowndPluginConfig,
+    user_context: Optional[UserContext],
+) -> JsonDict:
+    """Saving the current, already verified email publishes only the email state that differs.
+
+    Unversioned selectors are still published, so the primary takes over email selection.
+    """
+    keys = [*_EMAIL_SELECTION_KEYS, "rownd_pending_verification"]
+    changed = [
+        key for key in keys if key in decided and (
+            not json_values_equal(decided[key], metadata.get(key))
+            or (key != "rownd_pending_verification" and "rownd_email_metadata_version" not in metadata)
+        )
+    ]
+    stale = config.metadata_mode == "dual-write" and await sdk_email_selection_is_stale(user, user_context)
+    if not changed and not stale:
+        return {}
+    # The selector map was built from the earlier view; a primary value that differs from it changed since.
+    if any(key in metadata and not json_values_equal(metadata[key], combined.get(key)) for key in _EMAIL_SELECTION_KEYS):
+        return {}
+    # If another request changed any email state since this one decided (for example by
+    # completing an email change), that request's state wins.
+    fresh = await get_primary_email_metadata(user, create_uncached_user_context(user_context or {}))
+    if any(
+        not json_values_equal(fresh.get(key), metadata.get(key))
+        for key in (*keys, "rownd_email_metadata_version", "original_rownd_user")
+    ):
+        return {}
+    patch = {key: decided[key] for key in changed}
+    # Rewriting current selectors mirrors them again after an earlier mirror failed.
+    if stale:
+        for key in _EMAIL_SELECTION_KEYS:
+            if key not in patch and key in fresh:
+                patch[key] = fresh[key]
+    return patch
+
+
+async def sdk_email_selection_is_stale(user: User, user_context: Optional[UserContext]) -> bool:
+    inspection = await inspect_linked_user_metadata(user.id, user_context)
+    primary = cast(JsonDict, inspection["primary_metadata"])
+    sdk = inspection["sdk_metadata"]
+    if sdk is None or user.id == inspection["primary_user_id"]:
+        return False
+    return any(
+        key in primary and not json_values_equal(primary[key], sdk.get(key))
+        for key in ("rownd_email_metadata_version", *_EMAIL_SELECTION_KEYS)
+    )
+
+
 async def get_primary_email_metadata(
     user: User,
     user_context: Optional[UserContext],
@@ -1628,6 +1681,11 @@ async def mirror_compatibility_presentation_write(
                     continue
                 if key not in primary or primary[key] is not None:
                     mirror[key] = primary.get(key)
+            # Recorded variant keys only ever appear, so they are copied and never deleted.
+            mirror.update({
+                key: True for key, value in primary.items()
+                if rownd_compatibility.is_app_variant_key(key) and value is True
+            })
         if sdk is None:
             return mirror
         return {
@@ -1770,7 +1828,9 @@ async def replace_primary_user_metadata(
     # Clearing the row would also erase independently published disconnect intent.
     patch = {
         key: metadata.get(key) for key in current.keys() | metadata.keys()
-        if not is_sign_in_method_operational_metadata_key(key) and not json_values_equal(current.get(key), metadata.get(key))
+        # Variant keys only ever record memberships, so a restore never removes one.
+        if not is_sign_in_method_operational_metadata_key(key) and not rownd_compatibility.is_app_variant_key(key)
+        and not json_values_equal(current.get(key), metadata.get(key))
     }
     if patch:
         await usermetadata_asyncio.update_user_metadata(primary_user_id, patch, user_context)
@@ -2114,16 +2174,24 @@ async def record_rownd_app_variant_for_user(
     if not canonical and "attributes" in original and not isinstance(original["attributes"], dict):
         return
     attributes = as_json_dict(original.get("attributes"))
-    by_tenant = as_json_dict(attributes.get("rownd:app_variants_by_tenant"))
+    # Variants recorded as separate keys may sit on any record the view merges.
+    folded = rownd_compatibility.with_recorded_app_variants(attributes, {
+        **(cast(JsonDict, inspection["combined_metadata"]) if inspection is not None else {}), **metadata,
+    })
+    by_tenant = as_json_dict(folded.get("rownd:app_variants_by_tenant"))
     overlay = as_json_dict(metadata.get(ROWND_APP_VARIANTS_KEY)) if canonical else {}
     scoped = tenant_id != PUBLIC_TENANT_ID
+    has_tenant_variants = scoped and tenant_id in by_tenant
     legacy = (
-        by_tenant.get(tenant_id) if scoped and (tenant_id in by_tenant or config.resolve_config)
-        else attributes.get("rownd:app_variants")
+        by_tenant.get(tenant_id) if scoped and (has_tenant_variants or config.resolve_config)
+        else folded.get("rownd:app_variants")
     )
+    records_keys = not canonical and config.app_variant_storage == "keys"
     app_variants = rownd_compatibility.get_string_list(overlay.get(tenant_id, legacy))
 
-    async def mirror_variant(written: JsonDict, *, sdk_metadata_predates_write: bool = False) -> None:
+    async def mirror_variant(
+        written: JsonDict, *, sdk_metadata_predates_write: bool = False, mirrors_original: bool = True,
+    ) -> None:
         if config.metadata_mode != "dual-write" or inspection is None:
             return
         user = cast(Optional[User], inspection["user"])
@@ -2135,14 +2203,38 @@ async def record_rownd_app_variant_for_user(
             user.id, primary_id,
             written if metadata_user_id == primary_id else inspection["primary_metadata"],
             metadata_user_id, operation_context,
-            original_rownd_user=written_original if isinstance(written_original.get("data"), dict) else None,
+            original_rownd_user=(
+                written_original if mirrors_original and isinstance(written_original.get("data"), dict) else None
+            ),
             sdk_metadata=written if user.id == metadata_user_id else inspection["sdk_metadata"],
             sdk_metadata_predates_write=sdk_metadata_predates_write,
         )
 
+    async def mirror_variant_keys(written: JsonDict) -> None:
+        # Canonical mode reads the SDK record alone, so it needs every recorded variant key.
+        if config.metadata_mode != "dual-write" or inspection is None:
+            return
+        user = cast(Optional[User], inspection["user"])
+        if user is None:
+            return
+        sdk = written if user.id == metadata_user_id else as_json_dict(inspection["sdk_metadata"])
+        primary_id = inspection["primary_user_id"]
+        primary = written if metadata_user_id == primary_id else as_json_dict(inspection["primary_metadata"])
+        recorded = {**cast(JsonDict, inspection["combined_metadata"]), **written}
+        # The mirror's repair loop copies keys held on the primary; this copies the rest.
+        missing = {
+            key: True for key, value in recorded.items()
+            if rownd_compatibility.is_app_variant_key(key) and value is True and sdk.get(key) is not True
+            and (user.id == primary_id or primary.get(key) is not True)
+        }
+        if missing:
+            await usermetadata_asyncio.update_user_metadata(user.id, missing, operation_context)
+
     if app_variant_id in app_variants:
         try:
-            await mirror_variant(metadata)
+            # With keys, variant recording never writes an original, not even the SDK record's copy.
+            await mirror_variant(metadata, mirrors_original=not records_keys)
+            await mirror_variant_keys(metadata)
         except Exception:
             log_debug(config, "Rownd app variant mirror replay failed")
         return
@@ -2152,6 +2244,21 @@ async def record_rownd_app_variant_for_user(
             metadata_user_id, {ROWND_APP_VARIANTS_KEY: {**overlay, tenant_id: variants}}, operation_context,
         )
         clear_supertokens_core_call_cache(operation_context)
+        return
+    if records_keys:
+        # A tenant's first keys copy the list it inherits, as the legacy writer does.
+        recorded = variants if scoped and not has_tenant_variants and not config.resolve_config else [app_variant_id]
+        result = await usermetadata_asyncio.update_user_metadata(
+            metadata_user_id,
+            {rownd_compatibility.app_variant_key(tenant_id, variant): True for variant in recorded},
+            operation_context,
+        )
+        if config.metadata_mode == "dual-write":
+            await mirror_variant(
+                result.metadata, mirrors_original=False,
+                sdk_metadata_predates_write=inspection is not None and metadata_user_id == inspection["primary_user_id"],
+            )
+        await mirror_variant_keys(result.metadata)
         return
 
     updated_attributes = (
@@ -3795,7 +3902,7 @@ async def start_pending_email_verification(
     if any(item.get("status") == "COMMITTING" for item in pending_email_verifications):
         raise RowndEmailChangeError("CONFLICT", 409, "an email change is already being committed")
 
-    if isinstance(current_email, str) and normalize_email(current_email) == normalized_email:
+    async def revoke_pending_tokens() -> None:
         for verification in pending_email_verifications:
             await revoke_pending_email_verification_tokens(
                 user,
@@ -3803,6 +3910,10 @@ async def start_pending_email_verification(
                 session.get_recipe_user_id(user_context),
                 user_context,
             )
+
+    if isinstance(current_email, str) and normalize_email(current_email) == normalized_email:
+        if canonical:
+            await revoke_pending_tokens()
         current_passwordless_method = next(
             (
                 method
@@ -3834,8 +3945,7 @@ async def start_pending_email_verification(
                     user_context,
                 )
             return await get_rownd_compat_user(user_id, config, tenant_id, user_context=user_context)
-        updated_metadata = {
-            **metadata,
+        decided = {
             **(
                 {
                     "rownd_email_recipe_user_id": (
@@ -3853,7 +3963,15 @@ async def start_pending_email_verification(
                 item for item in pending if item.get("field") != "email"
             ],
         }
+        updated_metadata: JsonDict = {}
         if pending_email_verifications or current_passwordless_method is not None:
+            updated_metadata = await same_verified_email_patch(
+                user, metadata, combined_metadata, decided, config, user_context,
+            )
+        if "rownd_pending_verification" in updated_metadata:
+            # Only now, so a save that leaves a concurrent change alone does not revoke its link.
+            await revoke_pending_tokens()
+        if updated_metadata:
             await update_primary_user_metadata(user_id, updated_metadata, user_context)
         return await get_rownd_compat_user(
             user_id,
@@ -3895,7 +4013,6 @@ async def start_pending_email_verification(
     await update_primary_user_metadata(
         user_id,
         {
-            **({} if canonical else metadata),
             "rownd_pending_verification": [
                 *[item for item in pending if not is_current_pending_email(item)],
                 pending_verification,
