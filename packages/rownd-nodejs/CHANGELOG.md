@@ -1,5 +1,13 @@
 # @supertokens-plugins/rownd-nodejs
 
+## 2.5.2
+
+### Patch Changes
+
+- c32e782: Reduce redundant Core requests during sign-in, profile access and mapped token exchange. Canonical profile PUT responses reflect the write's snapshot and may omit a concurrent edit.
+- d401a61: Dual-write now repairs the SDK-visible record when overlapping requests for the same user would leave older profile values, email selectors or app variants on it. After mirroring a write or republishing an owner, the plugin re-reads the primary record and writes back any mirrored key another request changed meanwhile. The README lists the cases that can still leave the record stale.
+- cdb3a7a: Add `appVariantStorage: "keys"`, which records app variants in compatibility and dual-write modes as separate top-level keys instead of rewriting `original_rownd_user`, so variant recording and concurrent writers of the original (including the SDK-visible copy in dual-write) can no longer undo each other. Enable it only after every instance runs this version; see the README before rolling back to an earlier version. Saving the current verified email now writes only the email state that changed and that no other request changed meanwhile, never echoes the whole record, and keeps the presented original (and its Rownd user ID) when the internal record has none. Starting a different email change no longer writes back the rest of the record.
+
 ## 2.5.1
 
 ### Patch Changes
