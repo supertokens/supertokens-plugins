@@ -739,6 +739,15 @@ export interface RowndPluginConfig extends RowndPluginDynamicConfig {
    * after Rownd migration writes.
    */
   metadataMode?: RowndMetadataMode;
+  /**
+   * Where compatibility and dual-write modes record a newly seen app variant.
+   * `original` rewrites `original_rownd_user`, which a concurrent writer of that
+   * object can overwrite (or be overwritten by). `keys` stores one top-level key
+   * per variant instead; every reader of this version merges both.
+   * Switch to `keys` only after every instance runs a version that reads them.
+   * @default "original"
+   */
+  appVariantStorage?: RowndAppVariantStorage;
   rowndAppKey?: string;
   /** App scope for administrative email discovery and uncached profile reads. */
   rowndAppId?: string;
@@ -929,10 +938,12 @@ export interface MigrationResponse {
 }
 
 export type RowndMetadataMode = "compatibility" | "dual-write" | "canonical";
+export type RowndAppVariantStorage = "original" | "keys";
 
 export interface RowndPluginNormalisedConfig {
   connectedSignInMethods?: { enabled: boolean };
   metadataMode?: RowndMetadataMode;
+  appVariantStorage?: RowndAppVariantStorage;
   rowndAppKey: string;
   rowndAppId?: string;
   rowndAppSecret?: string;

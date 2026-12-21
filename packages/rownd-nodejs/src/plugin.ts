@@ -2008,6 +2008,9 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
       if (config.metadataMode !== undefined && !["compatibility", "dual-write", "canonical"].includes(config.metadataMode)) {
         throw new Error("metadataMode must be compatibility, dual-write or canonical in plugin config");
       }
+      if (config.appVariantStorage !== undefined && !["original", "keys"].includes(config.appVariantStorage)) {
+        throw new Error("appVariantStorage must be original or keys in plugin config");
+      }
       const telemetryProvider = (
         config.telemetry as { provider?: unknown } | undefined
       )?.provider;
@@ -2062,6 +2065,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
       }
       return {
         metadataMode: config.metadataMode ?? "compatibility",
+        appVariantStorage: config.appVariantStorage ?? "original",
         rowndAppKey: config.rowndAppKey ?? DISABLED_MIGRATION_ROWND_APP_KEY,
         rowndAppId: config.rowndAppId,
         rowndAppSecret: config.rowndAppSecret,

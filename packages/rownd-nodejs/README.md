@@ -428,6 +428,36 @@ records if canonical writes have made them stale, including folding authority
 markers into `rownd_profile_authoritative_fields` and `rownd_app_variants` into
 `original_rownd_user` attributes.
 
+### Recording app variants without rewriting the original
+
+By default, compatibility and dual-write modes record a newly seen app variant by
+rewriting the whole `original_rownd_user` object. Core has no conditional update,
+so a sign-in that read the record before another writer replaced the original
+(another sign-in, an email change, or an offline publication) can overwrite that
+change, and the other writer can drop the variant.
+
+With `appVariantStorage: "keys"`, each variant is stored as its own top-level
+key, `rownd_app_variant:<scope>:<variant>` (URL-encoded, value `true`), and no
+original is written, including the SDK-visible copy in dual-write. Core merges
+top-level keys, so variant recording and other writers of the original cannot
+undo each other. Every reader in this version merges these keys with the variants
+in `original_rownd_user`. Public keys join the account-wide list. A tenant's first
+recording also stores the list that tenant inherits (the account-wide list, or
+nothing with `resolveConfig`), so later account-wide changes stay out of it, as with
+the original storage. Merged variants are listed in key order rather than
+recording order. The keys are internal: they are hidden from profile `meta`,
+rejected in client writes (even for schema-writable fields), copied to the
+SDK-visible record in dual-write, published with the canonical presentation and
+consolidated by canonical account linking. Canonical mode keeps writing
+`rownd_app_variants`.
+
+Earlier versions do not read these keys. Upgrade every instance first, then set
+`appVariantStorage: "keys"`. Switching back to `"original"` stops new keys but
+keeps existing ones, which earlier versions show as public `meta` and do not count
+as memberships. Before rolling back to an earlier version, fold the keys into the
+originals and delete them, or accept that each affected user records the variant
+again at their next sign-in to it.
+
 ### Moving to canonical mode with dual-write
 
 `metadataMode: "dual-write"` is a transition mode. Reads are exactly the
@@ -445,7 +475,7 @@ The mirrored record uses the same shape as the offline publication: profile
 values, `rownd_profile_authoritative_fields`, email selectors and the
 presentation parts of `original_rownd_user` (`data`, `state`, `auth_level`,
 `verified_data`, `groups`, `attributes`). App variants stay in
-`original_rownd_user.attributes`. Pending verification, migration state and the
+`original_rownd_user.attributes`, plus any `rownd_app_variant:*` keys. Pending verification, migration state and the
 canonical-only `rownd_profile_authority:*` / `rownd_app_variants` keys are never
 mirrored. Successful, non-concurrent plugin writes keep published presentations
 in sync.
@@ -550,6 +580,20 @@ updates, the canonical Passwordless method acts as the EmailVerification
 subject. For third-party-only accounts, the initiating third-party method acts
 as the subject because the new Passwordless recipe user does not exist until
 proof succeeds.
+
+In compatibility and dual-write modes, saving the current, already verified
+email (for example a profile form that sends every field) completes nothing new.
+It clears that tenant's pending email change and publishes only the email
+selectors or `original_rownd_user` email fields that differ; when nothing differs
+it writes nothing. Before writing it reads the internal record again and leaves
+any of those keys another request changed meanwhile, such as a completed email
+change. If the internal record holds no original yet, the original the profile
+currently presents is the base, so the Rownd user ID stays the same. In dual-write
+it also rewrites current values when the SDK-visible copy is behind, so a save
+repeated after a failed mirror repairs it. Standard OAuth `email` claims keep
+preferring the stored verified email. Starting a change to a different email
+writes only the pending verification (with the email metadata version and, for
+older mapped accounts, the selectors it adopts from the SDK-visible record).
 
 Email changes for established accounts require a database-checked native
 SuperTokens session created within the last ten minutes by default. Normal

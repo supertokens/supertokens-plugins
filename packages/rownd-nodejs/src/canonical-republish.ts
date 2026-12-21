@@ -19,6 +19,8 @@ import {
   getRawUserMetadata,
   inspectLinkedUserMetadata,
   isCanonicalReservedMetadataKey,
+  isAppVariantKey,
+  parseAppVariantKey,
   isDualWriteMetadataMode,
   isIdentityField,
   isInternalMetadataField,
@@ -422,6 +424,7 @@ export async function mergeDonorMetadataIntoCanonicalOwner(input: {
     if (key === ROWND_APP_VARIANTS_KEY) return isJsonRecord(value);
     if (isCanonicalReservedMetadataKey(key)) return false;
     if (key === "original_rownd_user") return isJsonRecord(value);
+    if (isAppVariantKey(key)) return value === true;
     return !isInternalMetadataField(key, config);
   });
   if (donorEntries.length === 0) return { status: "UNCHANGED" };
@@ -430,15 +433,29 @@ export async function mergeDonorMetadataIntoCanonicalOwner(input: {
   const authoritativeFields = new Set(getAuthoritativeProfileFields(primaryMetadata, config));
   const patch: JsonRecord = {};
 
+  // The donor's overlay goes first, so its scopes absorb the donor's recorded keys.
+  donorEntries.sort(([a], [b]) => Number(b === ROWND_APP_VARIANTS_KEY) - Number(a === ROWND_APP_VARIANTS_KEY));
   for (const [key, value] of donorEntries) {
     if (key === ROWND_APP_VARIANTS_KEY) {
-      const mergedVariants = mergeAppVariantOverlays(primaryMetadata[ROWND_APP_VARIANTS_KEY], value);
+      const mergedVariants = mergeAppVariantOverlays(patch[ROWND_APP_VARIANTS_KEY] ?? primaryMetadata[ROWND_APP_VARIANTS_KEY], value);
       if (mergedVariants !== undefined && !isDeepStrictEqual(mergedVariants, primaryMetadata[ROWND_APP_VARIANTS_KEY])) {
         patch[ROWND_APP_VARIANTS_KEY] = mergedVariants;
       }
       continue;
     }
     if (authoritativeFields.has(key)) continue;
+    const recorded = parseAppVariantKey(key);
+    const overlay = { ...(patch[ROWND_APP_VARIANTS_KEY] ?? primaryMetadata[ROWND_APP_VARIANTS_KEY]) as JsonRecord };
+    if (recorded && Object.prototype.hasOwnProperty.call(overlay, recorded.scope)) {
+      // The owner's overlay replaces recorded keys for its scope, so the donor's joins the overlay.
+      const variants = getStringList(overlay[recorded.scope]);
+      if (!variants.includes(recorded.appVariantId)) {
+        patch[ROWND_APP_VARIANTS_KEY] = { ...overlay, [recorded.scope]: [...variants, recorded.appVariantId] };
+      }
+      // Tenants without a list of their own still read the account-wide keys.
+      if (primaryMetadata[key] !== true) patch[key] = true;
+      continue;
+    }
     if (key === "original_rownd_user") {
       const donorOriginal = getCanonicalPresentationMetadata({ original_rownd_user: value as RowndUser }).original_rownd_user;
       if (!isJsonRecord(donorOriginal)) continue;

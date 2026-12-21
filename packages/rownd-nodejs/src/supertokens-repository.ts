@@ -94,6 +94,10 @@ import {
   getRowndProfileData,
   getAuthoritativeProfileFields,
   ROWND_APP_VARIANTS_KEY,
+  appVariantKey,
+  isAppVariantKey,
+  isDualWriteMetadataMode,
+  withRecordedAppVariants,
 } from "./rownd-compatibility";
 import {
   assertAllowedBypassRedirectPath,
@@ -112,6 +116,7 @@ import {
   createDerivedUserContext,
   createUncachedUserContext,
   type JsonRecord,
+  type JsonValue,
 } from "./utils";
 
 type BypassDisplayContext = "browser" | "mobile_app" | "customer_web_view";
@@ -1360,9 +1365,12 @@ export async function recordRowndAppVariantForUser(
   )
     ? metadata.original_rownd_user
     : {};
-  const attributes: JsonRecord = isJsonRecord(originalRowndUser.attributes)
+  const storedAttributes: JsonRecord = isJsonRecord(originalRowndUser.attributes)
     ? originalRowndUser.attributes
     : {};
+  // Variants recorded as separate keys may sit on any record the view merges.
+  const attributes = withRecordedAppVariants(storedAttributes,
+    { ...inspection?.combinedMetadata, ...metadata });
   // Only static tenant configs can fall back to the legacy account-wide list.
   const tenantKey =
     tenantId !== undefined && tenantId !== PUBLIC_TENANT_ID
@@ -1381,10 +1389,13 @@ export async function recordRowndAppVariantForUser(
     : attributes["rownd:app_variants"];
   const appVariants = getStringList(hasOwn(overlay, scope) ? overlay[scope] : legacyVariants);
 
+  const recordsKeys = !canonical && pluginConfig.appVariantStorage === "keys";
   if (appVariants.includes(appVariantId)) {
     // A repair-only failure must not block a sign-in that had nothing to write.
     try {
-      await mirrorAppVariantWrite(inspection, metadataUserId, metadata, operationContext);
+      // With keys, variant recording never writes an original, not even the SDK record's copy.
+      await mirrorAppVariantWrite(inspection, metadataUserId, metadata, operationContext, false, !recordsKeys);
+      await mirrorAppVariantKeys(inspection, metadataUserId, metadata, operationContext);
     } catch {
       logDebugMessage("Rownd app variant mirror replay failed");
     }
@@ -1398,6 +1409,19 @@ export async function recordRowndAppVariantForUser(
       { [ROWND_APP_VARIANTS_KEY]: { ...overlay, [scope]: updatedVariants } },
       operationContext,
     );
+  } else if (recordsKeys) {
+    // A tenant's first keys copy the list it inherits, as the legacy writer does.
+    const recorded = tenantKey !== undefined && !hasTenantVariants && !pluginConfig.resolveConfig
+      ? updatedVariants : [appVariantId];
+    const result = await UserMetadata.updateUserMetadata(
+      metadataUserId,
+      Object.fromEntries(recorded.map((variant) => [appVariantKey(scope, variant), true])),
+      operationContext,
+    );
+    // The repair loop mirrors keys held on the primary; keys on other records are copied after it.
+    await mirrorAppVariantWrite(inspection, metadataUserId, result.metadata as RowndMetadata, operationContext,
+      metadataUserId === inspection?.primaryUserId, false);
+    await mirrorAppVariantKeys(inspection, metadataUserId, result.metadata as RowndMetadata, operationContext);
   } else {
     const updatedOriginalRowndUser = {
       ...originalRowndUser,
@@ -1408,7 +1432,7 @@ export async function recordRowndAppVariantForUser(
         ? originalRowndUser.verified_data
         : {},
       attributes: {
-        ...attributes,
+        ...storedAttributes,
         ...(tenantKey !== undefined
           ? {
             "rownd:app_variants_by_tenant": {
@@ -1440,10 +1464,11 @@ async function mirrorAppVariantWrite(
   writtenMetadata: RowndMetadata,
   userContext: JsonRecord,
   sdkMetadataPredatesWrite = false,
+  mirrorsOriginal = true,
 ) {
   const sdkUserId = inspection?.user?.id;
   if (!inspection || !sdkUserId) return;
-  const originalRowndUser = writtenMetadata.original_rownd_user;
+  const originalRowndUser = mirrorsOriginal ? writtenMetadata.original_rownd_user : undefined;
   await mirrorCompatibilityPresentationWrite({
     sdkUserId,
     primaryUserId: inspection.primaryUserId,
@@ -1457,6 +1482,27 @@ async function mirrorAppVariantWrite(
     sdkMetadataPredatesWrite,
     userContext,
   });
+}
+
+// Canonical mode reads the SDK record alone, so it needs every recorded variant key.
+async function mirrorAppVariantKeys(
+  inspection: Awaited<ReturnType<typeof inspectLinkedUserMetadata>> | undefined,
+  writtenUserId: string,
+  writtenMetadata: RowndMetadata,
+  userContext: JsonRecord,
+) {
+  const sdkUserId = inspection?.user?.id;
+  if (!inspection || !sdkUserId || !isDualWriteMetadataMode()) return;
+  const sdkMetadata = sdkUserId === writtenUserId ? writtenMetadata
+    : sdkUserId === inspection.primaryUserId ? inspection.primaryMetadata
+      : inspection.linkedMetadata.find(({ userId }) => userId === sdkUserId)?.metadata ?? {};
+  const primaryMetadata = writtenUserId === inspection.primaryUserId ? writtenMetadata : inspection.primaryMetadata;
+  const missing = Object.fromEntries(Object.keys({ ...inspection.combinedMetadata, ...writtenMetadata })
+    .filter((key) => isAppVariantKey(key) && (writtenMetadata[key] ?? inspection.combinedMetadata[key]) === true &&
+      sdkMetadata[key] !== true && (sdkUserId === inspection.primaryUserId || primaryMetadata[key] !== true))
+    .map((key) => [key, true]));
+  if (Object.keys(missing).length === 0) return;
+  await UserMetadata.updateUserMetadata(sdkUserId, missing, userContext);
 }
 
 function getAppVariantOverlay(metadata: RowndMetadata): JsonRecord {
@@ -1903,9 +1949,10 @@ export function assembleUserProfile(
     meta.last_active = null;
     meta.last_sign_in_method = null;
   }
-  const attributes = {
-    ...((originalRowndUser?.attributes || {}) as JsonRecord),
-  };
+  const attributes = withRecordedAppVariants(
+    { ...((originalRowndUser?.attributes || {}) as JsonRecord) },
+    metadata,
+  );
   const variantsByTenant = isRecord(attributes["rownd:app_variants_by_tenant"])
     ? attributes["rownd:app_variants_by_tenant"]
     : {};
@@ -2195,14 +2242,18 @@ export async function startPendingEmailVerification(input: {
     typeof currentEmail === "string" &&
     normalizeEmail(currentEmail) === normalizedEmail
   ) {
-    for (const pendingVerification of pendingEmailVerifications) {
-      await revokePendingEmailVerificationTokens(
-        user,
-        pendingVerification,
-        input.recipeUserId,
-        input.userContext,
-      );
-    }
+    const canonical = getConfigForUserContext(input.userContext)?.metadataMode === "canonical";
+    const revokePendingTokens = async () => {
+      for (const pendingVerification of pendingEmailVerifications) {
+        await revokePendingEmailVerificationTokens(
+          user,
+          pendingVerification,
+          input.recipeUserId,
+          input.userContext,
+        );
+      }
+    };
+    if (canonical) await revokePendingTokens();
 
     const currentPasswordlessMethod = user.loginMethods.find(
       (method) =>
@@ -2213,7 +2264,6 @@ export async function startPendingEmailVerification(input: {
         normalizeEmail(method.email) === normalizedEmail,
     );
     if (pendingEmailVerifications.length > 0 || currentPasswordlessMethod) {
-      const canonical = getConfigForUserContext(input.userContext)?.metadataMode === "canonical";
       if (canonical && currentPasswordlessMethod) {
         await publishVerifiedEmailPresentationMetadata(
           user.id,
@@ -2223,24 +2273,29 @@ export async function startPendingEmailVerification(input: {
           input.userContext,
         );
       }
+      const remainingVerifications = pendingVerifications.filter(
+        (pendingVerification) =>
+          pendingVerification.field !== "email" ||
+            (pendingVerification.tenantId ?? PUBLIC_TENANT_ID) !== input.tenantId,
+      );
       const updatedMetadata = !canonical && currentPasswordlessMethod
-        ? buildVerifiedEmailMetadata(
+        ? await buildSameVerifiedEmailPatch({
+          userId: user.id,
           metadata,
-          input.userId,
-          normalizedEmail,
-          currentPasswordlessMethod.recipeUserId.getAsString(),
-          input.tenantId,
-        )
-        : {
-          ...(canonical ? {} : metadata),
-          rownd_pending_verification: pendingVerifications.filter(
-            (pendingVerification) =>
-              pendingVerification.field !== "email" ||
-                (pendingVerification.tenantId ?? PUBLIC_TENANT_ID) !==
-                  input.tenantId,
-          ),
-        };
-      await updatePrimaryUserMetadata(input.userId, updatedMetadata, input.userContext);
+          email: normalizedEmail,
+          recipeUserId: currentPasswordlessMethod.recipeUserId.getAsString(),
+          tenantId: input.tenantId,
+          userContext: input.userContext,
+        })
+        : isDeepStrictEqual(remainingVerifications, pendingVerifications) ? {}
+          : { rownd_pending_verification: remainingVerifications };
+      // Only now, so a save that leaves a concurrent change alone does not revoke its link.
+      if (!canonical && Object.prototype.hasOwnProperty.call(updatedMetadata, "rownd_pending_verification")) {
+        await revokePendingTokens();
+      }
+      if (Object.keys(updatedMetadata).length > 0) {
+        await updatePrimaryUserMetadata(input.userId, updatedMetadata, input.userContext);
+      }
     }
 
     return getUserById(input.userId, input.tenantId, input.userContext);
@@ -2281,7 +2336,6 @@ export async function startPendingEmailVerification(input: {
   await updatePrimaryUserMetadata(
     input.userId,
     {
-      ...(getConfigForUserContext(input.userContext)?.metadataMode === "canonical" ? {} : metadata),
       rownd_pending_verification: [
         ...pendingVerifications.filter(
           (pendingVerification) =>
@@ -4013,6 +4067,67 @@ async function publishVerifiedEmailPresentationMetadata(
     rownd_email_recipe_user_ids: updated.rownd_email_recipe_user_ids,
     rownd_email_metadata_version: 1,
   } as JSONObject, userContext);
+}
+
+/**
+ * Saving the current, already verified email publishes only what differs. Each
+ * write of `original_rownd_user` replaces the whole object, so it is skipped when
+ * unchanged and otherwise rebuilt from a fresh read. Without an original on the
+ * primary, the view's selected original is the base, keeping its Rownd identity.
+ */
+async function buildSameVerifiedEmailPatch(input: {
+  userId: string;
+  metadata: RowndMetadata;
+  email: string;
+  recipeUserId: string;
+  tenantId: string;
+  userContext?: JsonRecord;
+}) {
+  const uncached = createUncachedUserContext(input.userContext ?? {});
+  const build = async (metadata: RowndMetadata) => buildVerifiedEmailMetadata(
+    metadata, input.userId, input.email, input.recipeUserId, input.tenantId,
+    metadata.original_rownd_user === undefined
+      ? (await inspectLinkedUserMetadata(input.userId, uncached)).combinedMetadata.original_rownd_user
+      : undefined,
+  );
+  const keys = ["rownd_email_recipe_user_id", "rownd_email_recipe_user_ids", "rownd_pending_verification", "original_rownd_user"] as const;
+  const updated = await build(input.metadata);
+  // Unversioned selectors are published, so the primary takes over email selection.
+  const changed = keys.filter((key) => !isDeepStrictEqual(updated[key], input.metadata[key]) ||
+    (key !== "original_rownd_user" && input.metadata.rownd_email_metadata_version === undefined));
+  const stale = isDualWriteMetadataMode(getConfigForUserContext(input.userContext)) &&
+    await sdkEmailPresentationIsStale(input.userId, input.userContext);
+  if (changed.length === 0 && !stale) return {};
+  // Another request may have changed these keys since this one decided to write them,
+  // for example by completing an email change. Its values win.
+  const fresh = await getPrimaryUserMetadata(input.userId, uncached);
+  // Email state changes together. If another request changed any of it since this one
+  // decided (for example by completing an email change), that request's state wins.
+  const emailState = [...keys, "rownd_email_metadata_version"] as const;
+  if (emailState.some((key) => !isDeepStrictEqual(fresh[key], input.metadata[key]))) return {};
+  const rebuilt = await build(fresh);
+  const patch: JsonRecord = Object.fromEntries(changed.map((key) => [key, rebuilt[key] as JsonValue]));
+  // Rewriting current values mirrors them again after an earlier mirror failed.
+  if (stale && fresh.original_rownd_user !== undefined) {
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(patch, key) && fresh[key] !== undefined) patch[key] = fresh[key] as JsonValue;
+    }
+  }
+  return patch;
+}
+
+// The email state compatibility presents and the copy on the SDK record that canonical mode will read.
+async function sdkEmailPresentationIsStale(userId: string, userContext?: JsonRecord) {
+  const inspection = await inspectLinkedUserMetadata(userId, userContext);
+  const sdkUserId = inspection.user?.id;
+  if (!sdkUserId || sdkUserId === inspection.primaryUserId) return false;
+  const sdk = inspection.linkedMetadata.find(({ userId: id }) => id === sdkUserId)?.metadata ?? {};
+  const primary = inspection.primaryMetadata;
+  const emailOf = (metadata: RowndMetadata) => [metadata.original_rownd_user?.data?.email,
+    metadata.original_rownd_user?.verified_data?.email];
+  return ["rownd_email_metadata_version", "rownd_email_recipe_user_id", "rownd_email_recipe_user_ids"]
+    .some((key) => primary[key] !== undefined && !isDeepStrictEqual(primary[key], sdk[key])) ||
+    (primary.original_rownd_user !== undefined && !isDeepStrictEqual(emailOf(primary), emailOf(sdk)));
 }
 
 function buildVerifiedEmailMetadata(

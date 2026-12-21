@@ -93,6 +93,77 @@ const IDENTITY_USER_DATA_FIELDS = new Set([
 export const ROWND_PROFILE_AUTHORITY_PREFIX = "rownd_profile_authority:";
 export const ROWND_APP_VARIANTS_KEY = "rownd_app_variants";
 
+const ROWND_APP_VARIANT_PREFIX = "rownd_app_variant:";
+
+/**
+ * One top-level key per recorded app variant. Core merges top-level keys, so
+ * recording a variant this way never rewrites `original_rownd_user` and cannot
+ * lose, or be lost to, a concurrent write of the original.
+ */
+export function appVariantKey(scope: string, appVariantId: string) {
+  return `${ROWND_APP_VARIANT_PREFIX}${encodeURIComponent(scope)}:${encodeURIComponent(appVariantId)}`;
+}
+
+export function isAppVariantKey(key: string) {
+  return key.startsWith(ROWND_APP_VARIANT_PREFIX);
+}
+
+/** Variants recorded with {@link appVariantKey} for one scope (a tenant ID, or "public"). */
+export function getRecordedAppVariants(metadata: JsonRecord, scope: string): string[] {
+  const variants: string[] = [];
+  for (const [key, value] of Object.entries(metadata)) {
+    const parsed = value === true ? parseAppVariantKey(key) : undefined;
+    if (parsed?.scope === scope) variants.push(parsed.appVariantId);
+  }
+  return variants.sort();
+}
+
+export function parseAppVariantKey(key: string) {
+  if (!isAppVariantKey(key)) return undefined;
+  const parts = key.slice(ROWND_APP_VARIANT_PREFIX.length).split(":");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return undefined;
+  try {
+    return { scope: decodeURIComponent(parts[0]), appVariantId: decodeURIComponent(parts[1]) };
+  } catch {
+    return undefined;
+  }
+}
+
+export function unionAppVariants(...lists: unknown[]): string[] {
+  return [...new Set(lists.flatMap((list) => getStringList(list)))];
+}
+
+/**
+ * Folds variants recorded with {@link appVariantKey} into `original_rownd_user`
+ * attributes, in the shape the legacy writer would have produced: public keys
+ * join the account-wide list, and a tenant's keys form or extend its own list.
+ */
+export function withRecordedAppVariants(attributes: JsonRecord, metadata: JsonRecord): JsonRecord {
+  const scopes = new Set<string>();
+  for (const key of Object.keys(metadata)) {
+    const parsed = metadata[key] === true ? parseAppVariantKey(key) : undefined;
+    if (parsed) scopes.add(parsed.scope);
+  }
+  if (scopes.size === 0) return attributes;
+  const folded: JsonRecord = { ...attributes };
+  if (scopes.has(PUBLIC_TENANT_ID)) {
+    folded["rownd:app_variants"] = unionAppVariants(attributes["rownd:app_variants"],
+      getRecordedAppVariants(metadata, PUBLIC_TENANT_ID));
+  }
+  const byTenant: JsonRecord = isJsonRecord(attributes["rownd:app_variants_by_tenant"])
+    ? { ...attributes["rownd:app_variants_by_tenant"] } : {};
+  let tenantScoped = false;
+  for (const scope of scopes) {
+    if (scope === PUBLIC_TENANT_ID) continue;
+    tenantScoped = true;
+    // The recorder copies the account-wide list into the tenant's first keys, as the
+    // legacy writer copies it into the tenant list, so later account-wide changes stay out.
+    byTenant[scope] = unionAppVariants(byTenant[scope], getRecordedAppVariants(metadata, scope));
+  }
+  if (tenantScoped) folded["rownd:app_variants_by_tenant"] = byTenant;
+  return folded;
+}
+
 export function isCanonicalReservedMetadataKey(key: string) {
   return key === ROWND_APP_VARIANTS_KEY || key.startsWith(ROWND_PROFILE_AUTHORITY_PREFIX);
 }
@@ -668,6 +739,10 @@ function buildCompatibilityMirror(input: CompatibilityMirrorInput, source: Mirro
       const value = getOwnValue(primaryMetadata, key);
       if (value !== null) mirror[key] = value ?? null;
     }
+    // Recorded variant keys only ever appear, so they are copied and never deleted.
+    for (const [key, value] of Object.entries(primaryMetadata)) {
+      if (isAppVariantKey(key) && value === true) mirror[key] = true;
+    }
   }
   if (sdkMetadata) {
     for (const [key, value] of Object.entries(mirror)) {
@@ -788,7 +863,7 @@ export function isIdentityField(field: string) {
 
 export function isInternalMetadataField(field: string, config = getPluginConfig()) {
   return INTERNAL_METADATA_FIELDS.has(field) || isReservedMetadataField(field, config) ||
-    isSignInMethodOperationalMetadataKey(field);
+    isSignInMethodOperationalMetadataKey(field) || isAppVariantKey(field);
 }
 
 export function getAuthoritativeProfileFields(metadata: JsonRecord, config = getPluginConfig()): string[] {
@@ -1993,7 +2068,7 @@ export function canUpdateUserDataField(
   field: string,
   pluginConfig: RowndPluginNormalisedConfig | undefined = getPluginConfig(),
 ) {
-  if (isSignInMethodOperationalMetadataKey(field)) return false;
+  if (isSignInMethodOperationalMetadataKey(field) || isAppVariantKey(field)) return false;
   // Dual-write rejects what canonical would, so no new owner becomes unpublishable.
   if ((pluginConfig?.metadataMode === "canonical" || isDualWriteMetadataMode(pluginConfig)) &&
       (INTERNAL_METADATA_FIELDS.has(field) || isCanonicalReservedMetadataKey(field))) {
