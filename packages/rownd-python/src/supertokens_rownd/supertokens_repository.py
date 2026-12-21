@@ -2181,7 +2181,7 @@ async def record_rownd_app_variant_for_user(
     attributes = as_json_dict(original.get("attributes"))
     # Variants recorded as separate keys may sit on any record the view merges.
     folded = rownd_compatibility.with_recorded_app_variants(attributes, {
-        **(cast(JsonDict, inspection["combined_metadata"]) if inspection is not None else {}), **metadata,
+        **(as_json_dict(inspection.get("combined_metadata")) if inspection is not None else {}), **metadata,
     })
     by_tenant = as_json_dict(folded.get("rownd:app_variants_by_tenant"))
     overlay = as_json_dict(metadata.get(ROWND_APP_VARIANTS_KEY)) if canonical else {}
@@ -2225,7 +2225,7 @@ async def record_rownd_app_variant_for_user(
         sdk = written if user.id == metadata_user_id else as_json_dict(inspection["sdk_metadata"])
         primary_id = inspection["primary_user_id"]
         primary = written if metadata_user_id == primary_id else as_json_dict(inspection["primary_metadata"])
-        recorded = {**cast(JsonDict, inspection["combined_metadata"]), **written}
+        recorded = {**as_json_dict(inspection.get("combined_metadata")), **written}
         # The mirror's repair loop copies keys held on the primary; this copies the rest.
         missing = {
             key: True for key, value in recorded.items()
