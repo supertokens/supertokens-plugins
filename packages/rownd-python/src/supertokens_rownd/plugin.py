@@ -710,6 +710,8 @@ def init(
         raise ValueError("disable_rownd_user_migration must be a boolean in plugin config")
     if config.metadata_mode not in ("compatibility", "canonical", "dual-write"):
         raise ValueError("metadata_mode must be compatibility, canonical, or dual-write")
+    if config.app_variant_storage not in ("original", "keys"):
+        raise ValueError("app_variant_storage must be original or keys")
     if bool(config.rownd_app_key) != bool(config.rownd_app_secret):
         raise ValueError("rownd_app_key and rownd_app_secret must be configured together")
     if (not config.disable_rownd_user_migration and config.rownd_client is None

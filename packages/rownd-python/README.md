@@ -872,7 +872,44 @@ Before reverting from canonical to compatibility, resynchronize legacy records,
 folding per-field markers into `rownd_profile_authoritative_fields` and scoped
 variant overlays into the corresponding `original_rownd_user` attributes.
 
+### Recording app variants without rewriting the original
+
+By default, compatibility and dual-write modes record a newly seen app variant by
+rewriting the whole `original_rownd_user` object. Core has no conditional update,
+so a sign-in that read the record before another writer replaced the original
+(another sign-in, an email writer, or an offline publication) can overwrite that
+change, and the other writer can drop the variant.
+
+With `app_variant_storage="keys"`, each variant is stored as its own top-level
+key, `rownd_app_variant:<scope>:<variant>` (URL-encoded as JavaScript's
+`encodeURIComponent` does, value `true`), and no original is written, including
+the SDK-visible copy in dual-write. Every reader in this version merges these keys
+with the variants in `original_rownd_user`. A tenant's first recording also
+stores the list that tenant inherits, so later account-wide changes stay out of
+it, as with the original storage. Merged variants are listed in key order. The
+keys are internal: hidden from profile `meta`, rejected in client writes (even for
+schema-writable fields), copied to the SDK-visible record in dual-write, published
+with the canonical presentation and consolidated by canonical account linking.
+Canonical mode keeps writing `rownd_app_variants`. The Node plugin uses the same keys.
+
+Earlier versions do not read these keys. Upgrade every instance first, then set
+`app_variant_storage="keys"`. Switching back to `"original"` stops new keys but keeps
+existing ones, which earlier versions show as public `meta` and do not count as
+memberships. Before rolling back to an earlier version, fold the keys into the
+originals and delete them, or accept that each affected user records the variant
+again at their next sign-in to it.
+
 ### Email Changes
+
+In compatibility and dual-write modes, saving the current, already verified email
+(for example a profile form that sends every field) writes only the email selectors
+and pending state that differ, and nothing when nothing differs. Before writing it
+reads the internal record again and writes nothing if another request changed its
+email state meanwhile, such as a completed email change. In dual-write it also
+rewrites the current selectors when the SDK-visible copy is behind, so a save
+repeated after a failed mirror repairs it. Starting a change to a different email
+writes only the pending verification (with the email metadata version and, for
+older mapped accounts, the selectors it adopts from the SDK-visible record).
 
 Email credential retirement has three startup-static modes:
 

@@ -14,6 +14,7 @@ from . import rownd_compatibility as compatibility
 from . import supertokens_repository as repository
 from .admin_orphan import ORPHAN_KEY
 from .admin_planning import OWNER_PLAN_KEY, AdministrativePolicyError, read_owner_plan
+from .config import as_json_dict
 from .constants import PRESENTATION_EMAIL_STATE_FIELDS, ROWND_APP_VARIANTS_KEY, ROWND_PROFILE_AUTHORITY_PREFIX
 from .types import JsonDict, RowndPluginConfig
 from .utils import clear_supertokens_core_call_cache
@@ -420,6 +421,7 @@ async def merge_donor_metadata_into_canonical_owner(
         key: value for key, value in donor_metadata.items()
         if (
             isinstance(value, dict) if key in {ROWND_APP_VARIANTS_KEY, "original_rownd_user"} else
+            value is True if compatibility.is_app_variant_key(key) else
             not compatibility.is_internal_metadata_field(key, canonical=True)
         )
     }
@@ -428,14 +430,26 @@ async def merge_donor_metadata_into_canonical_owner(
     primary = await repository.get_raw_user_metadata(primary_user_id, user_context)
     authority = set(compatibility.get_authoritative_profile_fields(primary, canonical=True))
     patch: JsonDict = {}
-    for key, value in entries.items():
+    # The donor's overlay goes first, so its scopes absorb the donor's recorded keys.
+    for key, value in sorted(entries.items(), key=lambda entry: entry[0] != ROWND_APP_VARIANTS_KEY):
         current = primary.get(key)
         if key == ROWND_APP_VARIANTS_KEY:
-            merged = _merge_app_variant_overlays(current, value)
+            merged = _merge_app_variant_overlays(patch.get(key, current), value)
             if merged is not None and not repository.json_values_equal(merged, current):
                 patch[key] = merged
             continue
         if key in authority:
+            continue
+        recorded = compatibility.parse_app_variant_key(key)
+        overlay = as_json_dict(patch.get(ROWND_APP_VARIANTS_KEY, primary.get(ROWND_APP_VARIANTS_KEY)))
+        if recorded is not None and recorded[0] in overlay:
+            # The owner's overlay replaces recorded keys for its scope, so the donor's joins the overlay.
+            variants = compatibility.get_string_list(overlay[recorded[0]])
+            if recorded[1] not in variants:
+                patch[ROWND_APP_VARIANTS_KEY] = {**overlay, recorded[0]: [*variants, recorded[1]]}
+            # Tenants without a list of their own still read the account-wide keys.
+            if primary.get(key) is not True:
+                patch[key] = True
             continue
         if key == "original_rownd_user":
             value = compatibility.canonical_original_rownd_user(cast(JsonDict, value))

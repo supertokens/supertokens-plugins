@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -1358,3 +1359,393 @@ async def test_republish_rereads_only_the_primary_and_only_after_a_dual_write_pu
     assert published_reads == [*unchanged_reads, INTERNAL]
     install_unpublished_owner(core)
     assert await metadata_reads("canonical") == ("PUBLISHED", unchanged_reads)
+
+
+def variant_settings(mode, storage="original"):
+    return replace(settings(mode, app_variant_storage=storage), sub_brands={"blue": {}, "green": {}, "red": {}})
+
+
+async def publish_owner(core, original_on_sdk=False, tenant_lists=True):
+    original = original_profile()
+    if not tenant_lists:
+        original["attributes"].pop("rownd:app_variants_by_tenant")
+    core.store[INTERNAL] = {"first_name": "Live", "rownd_migration_complete": True}
+    core.store[SDK] = {}
+    core.store[SDK if original_on_sdk else INTERNAL]["original_rownd_user"] = original
+    core.store[SDK].update(compatibility.get_canonical_presentation_metadata(await repo.get_user_metadata(SDK)))
+    core.writes.clear()
+    core.reads.clear()
+
+
+VARIANT_WRITES = [
+    pytest.param("public", "green", True, id="account-wide"),
+    pytest.param("private", "blue", True, id="tenant-with-list"),
+    pytest.param("private", "red", False, id="tenant-without-list"),
+]
+
+
+@pytest.mark.parametrize("original_on_sdk", [False, True])
+@pytest.mark.parametrize(("tenant", "variant", "tenant_lists"), VARIANT_WRITES)
+async def test_recorded_variant_keys_present_what_original_storage_presents(
+    core, original_on_sdk, tenant, variant, tenant_lists,
+):
+    async def record(storage):
+        await publish_owner(core, original_on_sdk, tenant_lists)
+        await repo.record_rownd_app_variant_for_user(
+            variant_settings("dual-write", storage), SDK, variant, user_snapshot=core.user, tenant_id=tenant,
+        )
+        return await presentations(core, "compatibility")
+
+    oracle = await record("original")
+    assert await record("keys") == oracle
+    assert not any("original_rownd_user" in patch for _, patch in core.writes)
+    assert await presentations(core, "canonical") == oracle
+    # An instance still storing originals reads the keys and records nothing new.
+    core.writes.clear()
+    await repo.record_rownd_app_variant_for_user(
+        variant_settings("dual-write"), SDK, variant, user_snapshot=core.user, tenant_id=tenant,
+    )
+    assert not any("original_rownd_user" in patch for _, patch in core.writes)
+
+
+async def test_recorded_variant_keys_keep_a_tenant_list_fixed(core):
+    async def record(storage):
+        await publish_owner(core, tenant_lists=False)
+        config = variant_settings("dual-write", storage)
+        await repo.record_rownd_app_variant_for_user(config, SDK, "green", user_snapshot=core.user, tenant_id="private")
+        await repo.record_rownd_app_variant_for_user(config, SDK, "red", user_snapshot=core.user)
+        return await presentations(core, "compatibility")
+
+    oracle = await record("original")
+    assert await record("keys") == oracle
+
+
+def variants_presented(profiles):
+    return [cast(JsonDict, profile["attributes"]).get("rownd:app_variants") for profile in profiles.values()]
+
+
+async def test_recorded_variant_keeps_an_original_published_meanwhile(core, monkeypatch):
+    await publish_owner(core)
+    newer = {**original_profile(first_name="Published"), "attributes": {"rownd:app_variants": ["blue"]}}
+
+    async def publish(selector):
+        if selector == INTERNAL and core.store[INTERNAL]["original_rownd_user"] is not newer:
+            for record in (INTERNAL, SDK):
+                core.store[record]["original_rownd_user"] = newer
+
+    hook_writes(monkeypatch, publish)
+    await repo.record_rownd_app_variant_for_user(
+        variant_settings("dual-write", "keys"), SDK, "green", user_snapshot=core.user,
+    )
+    assert core.store[INTERNAL]["original_rownd_user"] == newer
+    # A later writer that read the original before the variant existed cannot drop it.
+    core.store[INTERNAL]["original_rownd_user"] = original_profile()
+    profiles = (await presentations(core, "compatibility"))["profiles"]
+    assert variants_presented(profiles)[0] == ["blue", "green"]
+
+
+async def test_recorded_variants_written_at_once_are_both_kept(core, monkeypatch):
+    await publish_owner(core)
+    config = variant_settings("dual-write", "keys")
+    reached, released = asyncio.Event(), asyncio.Event()
+
+    async def hold_first(selector):
+        if selector == INTERNAL and not reached.is_set():
+            reached.set()
+            await released.wait()
+
+    hook_writes(monkeypatch, hold_first)
+    first = asyncio.create_task(repo.record_rownd_app_variant_for_user(
+        config, SDK, "blue", user_snapshot=core.user, tenant_id="private",
+    ))
+    try:
+        await asyncio.wait_for(reached.wait(), 5)
+        await repo.record_rownd_app_variant_for_user(config, SDK, "green", user_snapshot=core.user)
+    finally:
+        released.set()
+        await first
+    profiles = (await presentations(core, "compatibility"))["profiles"]
+    assert variants_presented(profiles) == [["blue", "green"], ["green", "blue"]]
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
+
+
+async def test_key_mode_never_writes_an_original(core):
+    await publish_owner(core)
+    core.store[SDK]["original_rownd_user"] = original_profile(first_name="Newer on SDK")
+    config = variant_settings("dual-write", "keys")
+    for _ in range(2):
+        await repo.record_rownd_app_variant_for_user(config, SDK, "green", user_snapshot=core.user)
+    key = compatibility.app_variant_key("public", "green")
+    assert core.writes == [(INTERNAL, {key: True}), (SDK, {key: True})]
+
+
+async def test_recorded_variant_keys_are_internal(core):
+    await publish_owner(core)
+    await repo.record_rownd_app_variant_for_user(
+        variant_settings("dual-write", "keys"), SDK, "green", user_snapshot=core.user,
+    )
+    key = compatibility.app_variant_key("public", "green")
+    for mode in ("compatibility", "canonical"):
+        for profile in (await presentations(core, mode))["profiles"].values():
+            assert key not in cast(JsonDict, profile["meta"])
+    config = replace(settings("compatibility"), schema={key: {"type": "string"}})
+    assert not compatibility.can_update_user_data_field(config, key)
+    with pytest.raises(ValueError, match="app_variant_storage must be original or keys"):
+        init(metadata_mode="dual-write", app_variant_storage=cast(Any, "attributes"), disable_rownd_user_migration=True)
+
+
+async def test_malformed_variant_keys_are_ignored(core):
+    await publish_owner(core)
+    before = await presentations(core, "compatibility")
+    for key in ("rownd_app_variant:private", "rownd_app_variant:private:", "rownd_app_variant:%E0%A4:x",
+                "rownd_app_variant:%zz:x", "rownd_app_variant:a:b:c"):
+        core.store[INTERNAL][key] = True
+    core.store[INTERNAL][compatibility.app_variant_key("third", "green")] = "yes"
+    assert await presentations(core, "compatibility") == before
+
+
+def test_variant_keys_match_the_node_encoding():
+    assert compatibility.app_variant_key("tenant:a b", "v/1!'()*~") == "rownd_app_variant:tenant%3Aa%20b:v%2F1!'()*~"
+    assert compatibility.parse_app_variant_key("rownd_app_variant:tenant%3Aa%20b:v%2F1!'()*~") == ("tenant:a b", "v/1!'()*~")
+
+
+async def test_canonical_linking_adds_a_donor_key_to_the_owner_overlay(core):
+    core.store[SDK] = {VARIANTS: {"public": ["blue"]}}
+    with bind_request_config(settings("canonical")):
+        await merge_donor_metadata_into_canonical_owner(SDK, {
+            compatibility.app_variant_key("public", "green"): True,
+            compatibility.app_variant_key("other", "red"): True,
+            compatibility.app_variant_key("third", "green"): True,
+            VARIANTS: {"third": ["blue"]},
+        }, {})
+    assert core.writes == [(SDK, {
+        VARIANTS: {"third": ["blue", "green"], "public": ["blue", "green"]},
+        # Tenants without a list of their own still read the account-wide keys.
+        compatibility.app_variant_key("public", "green"): True,
+        compatibility.app_variant_key("third", "green"): True,
+        compatibility.app_variant_key("other", "red"): True,
+    })]
+
+
+def same_email_session():
+    return cast(Any, SimpleNamespace(
+        get_user_id=lambda _: SDK, get_tenant_id=lambda _: "public", get_handle=lambda _: "session",
+        get_recipe_user_id=lambda _: RecipeUserId(INTERNAL),
+    ))
+
+
+async def publish_single_email_owner(core):
+    core.user.login_methods.pop()
+    await publish_owner(core)
+
+
+async def save_current_email(mode="dual-write"):
+    config = settings(mode)
+    with bind_request_config(config):
+        await repo.start_pending_email_verification(config, same_email_session(), "old@example.org", {})
+
+
+@pytest.mark.parametrize("mode", ["compatibility", "dual-write"])
+async def test_same_email_save_writes_nothing_once_published(core, mode):
+    await publish_single_email_owner(core)
+    await save_current_email(mode)
+    core.writes.clear()
+    await save_current_email(mode)
+    assert core.writes == []
+
+
+async def test_same_email_save_does_not_write_back_a_concurrent_edit(core, monkeypatch):
+    await publish_single_email_owner(core)
+    read = repo.get_raw_user_metadata
+    reads = 0
+
+    async def read_then_edit(selector, context=None):
+        nonlocal reads
+        result = await read(selector, context)
+        reads += selector == INTERNAL
+        # Lands right after the save's own read of the primary.
+        if selector == INTERNAL and reads == 2:
+            core.store[INTERNAL]["first_name"] = "Concurrent edit"
+        return result
+
+    monkeypatch.setattr(repo, "get_raw_user_metadata", read_then_edit)
+    await save_current_email()
+    # The unversioned owner gets its selectors published, without the stale profile value.
+    assert core.store[INTERNAL]["rownd_email_recipe_user_ids"] == {"public": INTERNAL}
+    assert core.store[INTERNAL]["first_name"] == "Concurrent edit"
+
+
+@pytest.mark.parametrize("changed", [{"other": "y"}, None], ids=["changed", "deleted"])
+async def test_same_email_save_does_not_restore_a_selector_changed_before_its_primary_read(core, monkeypatch, changed):
+    await publish_single_email_owner(core)
+    core.store[INTERNAL].update(rownd_email_metadata_version=1, rownd_email_recipe_user_ids={"other": "x"})
+    read = repo.get_raw_user_metadata
+    reads = 0
+
+    async def change_between_reads(selector, context=None):
+        nonlocal reads
+        reads += selector == INTERNAL
+        # Another tenant's change completes between the view read and the save's primary read.
+        if selector == INTERNAL and reads == 2:
+            if changed is None:
+                core.store[INTERNAL].pop("rownd_email_recipe_user_ids")
+            else:
+                core.store[INTERNAL]["rownd_email_recipe_user_ids"] = changed
+        return await read(selector, context)
+
+    monkeypatch.setattr(repo, "get_raw_user_metadata", change_between_reads)
+    await save_current_email("compatibility")
+    assert core.store[INTERNAL].get("rownd_email_recipe_user_ids", {}).get("other") == (changed or {}).get("other")
+
+
+async def test_same_email_save_keeps_a_same_tenant_change_completed_before_its_primary_read(core, monkeypatch):
+    await publish_single_email_owner(core)
+    core.store[INTERNAL].update(rownd_email_metadata_version=1, rownd_email_recipe_user_ids={"public": INTERNAL})
+    read = repo.get_raw_user_metadata
+    reads = 0
+
+    async def complete_change(selector, context=None):
+        nonlocal reads
+        reads += selector == INTERNAL
+        if selector == INTERNAL and reads == 2:
+            core.store[INTERNAL]["rownd_email_recipe_user_ids"] = {"public": LINKED}
+        return await read(selector, context)
+
+    monkeypatch.setattr(repo, "get_raw_user_metadata", complete_change)
+    await save_current_email("compatibility")
+    assert core.store[INTERNAL]["rownd_email_recipe_user_ids"] == {"public": LINKED}
+
+
+async def test_same_email_save_leaves_a_concurrently_replaced_pending_change_usable(core, monkeypatch):
+    await publish_single_email_owner(core)
+    await save_current_email()
+    pending = {"id": "p", "field": "email", "value": "x@example.org", "tenantId": "public", "status": "PENDING",
+               "created_at": "2026-01-01T00:00:00Z"}
+    core.store[INTERNAL]["rownd_pending_verification"] = [pending]
+    revoke = AsyncMock()
+    monkeypatch.setattr(repo, "revoke_pending_email_verification_tokens", revoke)
+    read = repo.get_raw_user_metadata
+    reads = 0
+
+    async def replace_pending(selector, context=None):
+        nonlocal reads
+        result = await read(selector, context)
+        reads += selector == INTERNAL
+        if selector == INTERNAL and reads == 2:
+            core.store[INTERNAL]["rownd_pending_verification"] = [{**pending, "id": "newer"}]
+        return result
+
+    monkeypatch.setattr(repo, "get_raw_user_metadata", replace_pending)
+    await save_current_email()
+    assert core.store[INTERNAL]["rownd_pending_verification"][0]["id"] == "newer"
+    revoke.assert_not_awaited()
+
+
+async def test_restoring_an_older_snapshot_keeps_recorded_variant_keys(core):
+    await publish_owner(core)
+    snapshot = deepcopy(core.store[INTERNAL])
+    key = compatibility.app_variant_key("public", "green")
+    core.store[INTERNAL][key] = True
+    core.store[INTERNAL]["first_name"] = "Later"
+    await repo.replace_primary_user_metadata(SDK, snapshot, {})
+    assert core.store[INTERNAL][key] is True
+    assert core.store[INTERNAL]["first_name"] == "Live"
+
+
+def test_recorded_variants_sort_like_node():
+    metadata: JsonDict = {compatibility.app_variant_key("public", variant): True for variant in ("\U0001F600", "\uE000")}
+    assert compatibility.get_recorded_app_variants(metadata, "public") == ["\U0001F600", "\uE000"]
+
+
+async def test_same_email_save_lets_a_concurrent_email_change_win(core, monkeypatch):
+    await publish_single_email_owner(core)
+    core.store[INTERNAL]["rownd_pending_verification"] = [
+        {"id": "p", "field": "email", "value": "x@example.org", "tenantId": "public", "status": "PENDING"},
+    ]
+    monkeypatch.setattr(repo, "revoke_pending_email_verification_tokens", AsyncMock())
+    read = repo.get_raw_user_metadata
+    reads = 0
+
+    async def read_then_change(selector, context=None):
+        nonlocal reads
+        result = await read(selector, context)
+        if selector == INTERNAL:
+            reads += 1
+            if reads == 2:
+                core.store[INTERNAL].update(rownd_email_metadata_version=1, rownd_email_recipe_user_ids={"other": "x"})
+        return result
+
+    monkeypatch.setattr(repo, "get_raw_user_metadata", read_then_change)
+    await save_current_email("compatibility")
+    assert core.store[INTERNAL]["rownd_email_recipe_user_ids"] == {"other": "x"}
+
+
+async def test_same_email_save_repairs_a_failed_mirror(core, monkeypatch):
+    await publish_single_email_owner(core)
+
+    async def fail_mirror(selector):
+        if selector == SDK:
+            raise RuntimeError("mirror unavailable")
+
+    with monkeypatch.context() as failing:
+        hook_writes(failing, fail_mirror)
+        with pytest.raises(RuntimeError, match="mirror unavailable"):
+            await save_current_email()
+    await save_current_email()
+    assert core.store[SDK]["rownd_email_recipe_user_ids"] == core.store[INTERNAL]["rownd_email_recipe_user_ids"]
+    core.writes.clear()
+    await save_current_email()
+    assert core.writes == []
+
+
+async def test_different_email_start_writes_only_pending_state(core, monkeypatch):
+    await publish_single_email_owner(core)
+    monkeypatch.setattr(repo, "assert_email_available_for_user", AsyncMock())
+    verification = repo.emailverification_asyncio
+    monkeypatch.setattr(verification, "revoke_email_verification_tokens", AsyncMock())
+    monkeypatch.setattr(verification, "unverify_email", AsyncMock())
+    monkeypatch.setattr(verification, "send_email_verification_email", AsyncMock(return_value=SimpleNamespace(status="OK")))
+    config = settings("compatibility")
+    with bind_request_config(config):
+        await repo.start_pending_email_verification(config, same_email_session(), "next@example.org", {})
+    assert [(selector, sorted(patch)) for selector, patch in core.writes] == [
+        (INTERNAL, ["rownd_email_metadata_version", "rownd_pending_verification"]),
+    ]
+
+
+async def test_recorded_variant_keys_and_an_edit_converge_when_mirrors_land_out_of_order(core, monkeypatch):
+    await install_published_owner(core, *BOTH)
+    config = variant_settings("dual-write", "keys")
+
+    def record(variant, tenant="public"):
+        return repo.record_rownd_app_variant_for_user(config, SDK, variant, user_snapshot=core.user, tenant_id=tenant)
+
+    async def newer():
+        await edit({"first_name": "B"})
+        await record("blue", "private")
+
+    await overlap(monkeypatch, lambda: record("green"), newer)
+    sdk = core.store[SDK]
+    assert sdk["first_name"] == "B"
+    assert sdk[compatibility.app_variant_key("public", "green")] is True
+    assert sdk[compatibility.app_variant_key("private", "blue")] is True
+    assert not any("original_rownd_user" in patch for selector, patch in core.writes if selector == SDK)
+    await assert_converged(core)
+
+
+async def test_next_profile_edit_re_mirrors_a_variant_key_a_failed_mirror_missed(core, monkeypatch):
+    await install_published_owner(core, *BOTH)
+
+    async def fail_mirror(selector):
+        if selector == SDK:
+            raise RuntimeError("mirror unavailable")
+
+    with monkeypatch.context() as failing:
+        hook_writes(failing, fail_mirror)
+        with pytest.raises(RuntimeError, match="mirror unavailable"):
+            await repo.record_rownd_app_variant_for_user(
+                variant_settings("dual-write", "keys"), SDK, "green", user_snapshot=core.user,
+            )
+    await edit({"first_name": "B"})
+    assert core.store[SDK][compatibility.app_variant_key("public", "green")] is True
+    assert await presentations(core, "canonical") == await presentations(core, "compatibility")
