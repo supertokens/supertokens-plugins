@@ -2242,14 +2242,18 @@ export async function startPendingEmailVerification(input: {
     typeof currentEmail === "string" &&
     normalizeEmail(currentEmail) === normalizedEmail
   ) {
-    for (const pendingVerification of pendingEmailVerifications) {
-      await revokePendingEmailVerificationTokens(
-        user,
-        pendingVerification,
-        input.recipeUserId,
-        input.userContext,
-      );
-    }
+    const canonical = getConfigForUserContext(input.userContext)?.metadataMode === "canonical";
+    const revokePendingTokens = async () => {
+      for (const pendingVerification of pendingEmailVerifications) {
+        await revokePendingEmailVerificationTokens(
+          user,
+          pendingVerification,
+          input.recipeUserId,
+          input.userContext,
+        );
+      }
+    };
+    if (canonical) await revokePendingTokens();
 
     const currentPasswordlessMethod = user.loginMethods.find(
       (method) =>
@@ -2260,7 +2264,6 @@ export async function startPendingEmailVerification(input: {
         normalizeEmail(method.email) === normalizedEmail,
     );
     if (pendingEmailVerifications.length > 0 || currentPasswordlessMethod) {
-      const canonical = getConfigForUserContext(input.userContext)?.metadataMode === "canonical";
       if (canonical && currentPasswordlessMethod) {
         await publishVerifiedEmailPresentationMetadata(
           user.id,
@@ -2286,6 +2289,10 @@ export async function startPendingEmailVerification(input: {
         })
         : isDeepStrictEqual(remainingVerifications, pendingVerifications) ? {}
           : { rownd_pending_verification: remainingVerifications };
+      // Only now, so a save that leaves a concurrent change alone does not revoke its link.
+      if (!canonical && Object.prototype.hasOwnProperty.call(updatedMetadata, "rownd_pending_verification")) {
+        await revokePendingTokens();
+      }
       if (Object.keys(updatedMetadata).length > 0) {
         await updatePrimaryUserMetadata(input.userId, updatedMetadata, input.userContext);
       }

@@ -592,7 +592,8 @@ currently presents is the base, so the Rownd user ID stays the same. In dual-wri
 it also rewrites current values when the SDK-visible copy is behind, so a save
 repeated after a failed mirror repairs it. Standard OAuth `email` claims keep
 preferring the stored verified email. Starting a change to a different email
-writes only the pending verification.
+writes only the pending verification (with the email metadata version and, for
+older mapped accounts, the selectors it adopts from the SDK-visible record).
 
 Email changes for established accounts require a database-checked native
 SuperTokens session created within the last ten minutes by default. Normal

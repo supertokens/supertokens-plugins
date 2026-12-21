@@ -452,6 +452,8 @@ export async function mergeDonorMetadataIntoCanonicalOwner(input: {
       if (!variants.includes(recorded.appVariantId)) {
         patch[ROWND_APP_VARIANTS_KEY] = { ...overlay, [recorded.scope]: [...variants, recorded.appVariantId] };
       }
+      // Tenants without a list of their own still read the account-wide keys.
+      if (primaryMetadata[key] !== true) patch[key] = true;
       continue;
     }
     if (key === "original_rownd_user") {

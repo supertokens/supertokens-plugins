@@ -21,6 +21,7 @@ import {
   updatePrimaryUserMetadata,
   updateUserPresentationMetadata,
   type RowndMetadata,
+  type RowndPendingVerification,
   type SuperTokensUser,
 } from "./rownd-compatibility";
 import {
@@ -1039,7 +1040,8 @@ describe("dual-write metadata transition mode", () => {
         donorMetadata: { [appVariantKey("public", "green")]: true, [appVariantKey("other", "red")]: true,
           [appVariantKey("third", "green")]: true, rownd_app_variants: { third: ["blue"] } } });
       expect(puts).toEqual([{ id: internalId, patch: {
-        rownd_app_variants: { public: ["blue", "green"], third: ["blue", "green"] }, [appVariantKey("other", "red")]: true } }]);
+        rownd_app_variants: { public: ["blue", "green"], third: ["blue", "green"] },
+        [appVariantKey("public", "green")]: true, [appVariantKey("other", "red")]: true, [appVariantKey("third", "green")]: true } }]);
     });
 
     it("copies keys held on other records to the SDK record on replay", async () => {
@@ -1181,6 +1183,28 @@ describe("dual-write metadata transition mode", () => {
       configure("dual-write");
       await saveCurrentEmail(externalId);
       await expectEqualPresentation();
+    });
+
+    it("leaves a concurrently replaced pending change usable", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      configure("compatibility");
+      await saveCurrentEmail(externalId);
+      const pending = { id: "p", field: "email", value: "x@example.com", tenantId: "public", status: "PENDING",
+        created_at: "2026-01-01T00:00:00Z" } as RowndPendingVerification;
+      store.set(internalId, { ...store.get(internalId), rownd_pending_verification: [pending] });
+      const read = vi.mocked(UserMetadata.getUserMetadata).getMockImplementation()!;
+      let reads = 0;
+      vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (...args) => {
+        const result = await read(...args);
+        if (args[0] === internalId && ++reads === 2) {
+          store.set(internalId, { ...store.get(internalId), rownd_pending_verification: [{ ...pending, id: "newer" }] });
+        }
+        return result;
+      });
+      vi.mocked(EmailVerification.revokeEmailVerificationTokens).mockClear();
+      await saveCurrentEmail(externalId);
+      expect(store.get(internalId)?.rownd_pending_verification).toMatchObject([{ id: "newer" }]);
+      expect(EmailVerification.revokeEmailVerificationTokens).not.toHaveBeenCalled();
     });
 
     it("mirrors again when an earlier mirror of the same save failed", async () => {
