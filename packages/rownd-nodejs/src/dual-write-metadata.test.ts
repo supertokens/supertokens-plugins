@@ -11,6 +11,7 @@ import {
   buildConfiguredSessionClaims,
   buildRowndOAuthPayload,
   buildRowndSessionClaimPayload,
+  appVariantKey,
   canUpdateUserDataField,
   getCanonicalPresentationMetadata,
   getPrimaryUserMetadata,
@@ -28,7 +29,8 @@ import {
   startPendingEmailVerification,
   updateUserMetadata,
 } from "./supertokens-repository";
-import type { RowndMetadataMode, RowndPluginConfig } from "./types";
+import { mergeDonorMetadataIntoCanonicalOwner } from "./canonical-republish";
+import type { RowndAppVariantStorage, RowndMetadataMode, RowndPluginConfig } from "./types";
 import type { JsonRecord } from "./utils";
 
 const internalId = "internal-owner";
@@ -47,8 +49,8 @@ type Store = Map<string, RowndMetadata>;
 type Fixture = { mapped: boolean; source: "internal" | "alias" | "recipe" | "wrong-source"; linked: boolean };
 type Writer = { name: string; run: (sdkId: string, context: JsonRecord) => Promise<unknown>; linkedOnly?: boolean };
 
-function configure(metadataMode: RowndMetadataMode) {
-  init({ disableRowndUserMigration: true, metadataMode, schema, subBrands: { blue: {}, green: {} } });
+function configure(metadataMode: RowndMetadataMode, appVariantStorage?: RowndAppVariantStorage) {
+  init({ disableRowndUserMigration: true, metadataMode, appVariantStorage, schema, subBrands: { blue: {}, green: {}, red: {} } });
 }
 
 function method(id: string, email: string, tenantIds: string[], timeJoined: number, recipeId = "passwordless") {
@@ -587,6 +589,37 @@ describe("dual-write metadata transition mode", () => {
       await pending;
     }
 
+    it("converges recorded variant keys and a profile edit whose mirrors land out of order", async () => {
+      await publishedOwner(both);
+      configure("dual-write", "keys");
+      const record = (variant: string, tenant: string) => recordRowndAppVariantForUser(externalId, variant, {}, tenant);
+      await overlap(() => record("green", "public"), async () => {
+        await edit({ first_name: "B" });
+        await record("blue", "other");
+      });
+      expect(store.get(externalId)).toMatchObject({ first_name: "B",
+        [appVariantKey("public", "green")]: true, [appVariantKey("other", "blue")]: true });
+      for (const { id, patch } of puts) {
+        if (id === externalId) expect(patch).not.toHaveProperty("original_rownd_user");
+      }
+      expectConverged();
+      await expectEqualPresentation();
+    });
+
+    it("re-mirrors a recorded key the SDK record lost to a failed mirror on the next profile edit", async () => {
+      await publishedOwner(both);
+      configure("dual-write", "keys");
+      beforePut = async (id) => {
+        if (id === externalId) throw new Error("mirror unavailable");
+      };
+      await expect(recordRowndAppVariantForUser(externalId, "green", {}, "public")).rejects.toThrow("mirror unavailable");
+      beforePut = undefined;
+      configure("dual-write", "keys");
+      await edit({ first_name: "B" });
+      expect(store.get(externalId)?.[appVariantKey("public", "green")]).toBe(true);
+      await expectEqualPresentation();
+    });
+
     function expectConverged() {
       const primary = store.get(internalId)!;
       const sdk = store.get(externalId)!;
@@ -867,6 +900,360 @@ describe("dual-write metadata transition mode", () => {
       expect(await projections("compatibility")).toEqual(before);
       await expectEqualPresentation();
     });
+  });
+
+  describe("app variants recorded as separate keys", () => {
+    const variantWriters = [
+      { name: "account-wide", run: (id: string) => recordRowndAppVariantForUser(id, "green", {}, "public") },
+      { name: "tenant with a list", run: (id: string) => recordRowndAppVariantForUser(id, "blue", {}, "other") },
+      { name: "tenant without a list", unscoped: true, run: (id: string) => recordRowndAppVariantForUser(id, "green", {}, "other") },
+    ];
+    const withoutTenantLists = (records: Store) => {
+      for (const metadata of records.values()) {
+        const attributes = metadata.original_rownd_user?.attributes;
+        if (attributes) delete attributes["rownd:app_variants_by_tenant"];
+      }
+      return records;
+    };
+
+    it.each(fixtures.flatMap((entry) => variantWriters.map((writer) => ({ ...entry, writer: writer.name }))))(
+      "presents what original storage presents: $writer (mapped=$mapped, linked=$linked, source=$source)", async (entry) => {
+        const writer = variantWriters.find(({ name }) => name === entry.writer)!;
+        const seeded = () => writer.unscoped ? withoutTenantLists(seed(entry)) : seed(entry);
+        install(entry, seeded());
+        await publish();
+        const published = structuredClone(store);
+        configure("compatibility");
+        await writer.run(user.id);
+        const oracle = await projections("compatibility");
+
+        for (const mode of ["compatibility", "dual-write"] as const) {
+          install(entry, structuredClone(published));
+          puts = [];
+          configure(mode, "keys");
+          await writer.run(user.id);
+          for (const { patch } of puts) expect(patch).not.toHaveProperty("original_rownd_user");
+          expect(await projections("compatibility")).toEqual(oracle);
+          if (mode === "dual-write") expect(await projections("canonical")).toEqual(oracle);
+          // An instance still storing originals reads the keys and records nothing new.
+          puts = [];
+          configure(mode, "original");
+          await writer.run(user.id);
+          expect(puts.filter(({ patch }) => Object.prototype.hasOwnProperty.call(patch, "original_rownd_user"))).toEqual([]);
+        }
+      },
+    );
+
+    const presentedVariants = async () =>
+      (await projections("compatibility")).profiles[0]!.attributes?.["rownd:app_variants"];
+
+    it("keeps an original another writer publishes while the variant write is in flight", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      await publish();
+      configure("dual-write", "keys");
+      const newer = { ...originalFor(externalId, "Published first"),
+        attributes: { "rownd:app_variants": ["blue"] } };
+      beforePut = async (id) => {
+        if (id !== internalId) return;
+        beforePut = undefined;
+        // The other writer publishes its original to both records itself.
+        for (const record of [internalId, externalId]) store.set(record, { ...store.get(record), original_rownd_user: newer });
+      };
+      await recordRowndAppVariantForUser(externalId, "green", {}, "public");
+      expect(store.get(internalId)?.original_rownd_user).toEqual(newer);
+      expect(await presentedVariants()).toEqual(["blue", "green"]);
+      await expectEqualPresentation();
+    });
+
+    it("keeps a recorded variant when a later writer replaces the original from an older read", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      await publish();
+      const older = structuredClone(store.get(internalId)!.original_rownd_user!);
+      configure("dual-write", "keys");
+      await recordRowndAppVariantForUser(externalId, "green", {}, "public");
+      store.set(internalId, { ...store.get(internalId), original_rownd_user: older });
+      expect(await presentedVariants()).toEqual(["blue", "green"]);
+    });
+
+    it("keeps both variants when two sign-ins record different variants at once", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      await publish();
+      configure("dual-write", "keys");
+      let release!: () => void;
+      let reached!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      const held = new Promise<void>((resolve) => { reached = resolve; });
+      beforePut = async (id, patch) => {
+        if (id !== internalId || !Object.prototype.hasOwnProperty.call(patch, appVariantKey("other", "blue"))) return;
+        reached();
+        await released;
+      };
+      const first = recordRowndAppVariantForUser(externalId, "blue", {}, "other");
+      await Promise.race([held, first.then(() => { throw new Error("the first write missed the barrier"); })]);
+      await recordRowndAppVariantForUser(externalId, "green", {}, "public");
+      release();
+      await first;
+      beforePut = undefined;
+      const profiles = (await projections("compatibility")).profiles;
+      expect(profiles.map((profile) => profile.attributes?.["rownd:app_variants"])).toEqual([["blue", "green"], ["green", "blue"]]);
+      await expectEqualPresentation();
+    });
+
+    it("never writes an original, not even the SDK record's copy", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      await publish();
+      // The SDK record lags the primary, which a key-mode sign-in must not "repair".
+      store.set(externalId, { ...store.get(externalId), original_rownd_user: originalFor(externalId, "Newer on SDK") });
+      configure("dual-write", "keys");
+      puts = [];
+      await recordRowndAppVariantForUser(externalId, "green", {}, "public");
+      await recordRowndAppVariantForUser(externalId, "green", {}, "public");
+      expect(puts.map(({ id, patch }) => ({ id, keys: Object.keys(patch) }))).toEqual([
+        { id: internalId, keys: [appVariantKey("public", "green")] },
+        { id: externalId, keys: [appVariantKey("public", "green")] },
+      ]);
+    });
+
+    it("keeps a tenant's list fixed when the account-wide list later grows", async () => {
+      const fixture: Fixture = { mapped: true, linked: false, source: "internal" };
+      const recordBoth = async (storage: RowndAppVariantStorage) => {
+        install(fixture, withoutTenantLists(seed(fixture)));
+        await publish();
+        configure("dual-write", storage);
+        await recordRowndAppVariantForUser(externalId, "green", {}, "other");
+        await recordRowndAppVariantForUser(externalId, "red", {}, "public");
+        return projections("compatibility");
+      };
+      const oracle = await recordBoth("original");
+      expect(oracle.profiles.map((profile) => profile.attributes?.["rownd:app_variants"]))
+        .toEqual([["blue", "red"], ["blue", "green"]]);
+      expect(await recordBoth("keys")).toEqual(oracle);
+    });
+
+    it("adds a donor's recorded key to the owner's canonical overlay for that scope", async () => {
+      install({ mapped: false, linked: false, source: "internal" });
+      store.set(internalId, { ...store.get(internalId), rownd_app_variants: { public: ["blue"] } });
+      configure("canonical");
+      puts = [];
+      await mergeDonorMetadataIntoCanonicalOwner({ primaryUserId: internalId, userContext: {},
+        donorMetadata: { [appVariantKey("public", "green")]: true, [appVariantKey("other", "red")]: true,
+          [appVariantKey("third", "green")]: true, rownd_app_variants: { third: ["blue"] } } });
+      expect(puts).toEqual([{ id: internalId, patch: {
+        rownd_app_variants: { public: ["blue", "green"], third: ["blue", "green"] }, [appVariantKey("other", "red")]: true } }]);
+    });
+
+    it("copies keys held on other records to the SDK record on replay", async () => {
+      install({ mapped: true, linked: true, source: "alias" });
+      await publish();
+      store.set("linked-recipe", { ...store.get("linked-recipe"), [appVariantKey("public", "green")]: true });
+      configure("dual-write", "keys");
+      puts = [];
+      await recordRowndAppVariantForUser(externalId, "green", {}, "public");
+      expect(puts).toEqual([{ id: externalId, patch: { [appVariantKey("public", "green")]: true } }]);
+      await expectEqualPresentation();
+    });
+
+    it("ignores malformed keys", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      await publish();
+      const before = await projections("compatibility");
+      for (const key of ["rownd_app_variant:other", "rownd_app_variant:other:", "rownd_app_variant:%E0%A4:x", "rownd_app_variant:a:b:c"]) {
+        store.set(internalId, { ...store.get(internalId), [key]: true });
+      }
+      store.set(internalId, { ...store.get(internalId), [appVariantKey("third", "green")]: "yes" });
+      const after = await projections("compatibility");
+      expect(after.profiles.map((profile) => profile.attributes)).toEqual(before.profiles.map((profile) => profile.attributes));
+    });
+
+    it("rejects the key prefix even for a schema-writable field", () => {
+      const key = appVariantKey("public", "green");
+      init({ disableRowndUserMigration: true, schema: { ...schema, [key]: { display_name: "Key", type: "string", user_visible: true } } });
+      expect(canUpdateUserDataField(key)).toBe(false);
+    });
+
+    it("rejects an unknown storage setting", () => {
+      expect(() => init({ disableRowndUserMigration: true, appVariantStorage: "attributes" as RowndAppVariantStorage }))
+        .toThrow("appVariantStorage must be original or keys in plugin config");
+    });
+
+    it("hides recorded variant keys from profile meta and client writes", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      await publish();
+      configure("dual-write", "keys");
+      await recordRowndAppVariantForUser(externalId, "green", {}, "public");
+      const key = appVariantKey("public", "green");
+      for (const mode of ["compatibility", "canonical"] as const) {
+        expect((await projections(mode)).profiles[0]!.meta).not.toHaveProperty(key);
+      }
+      configure("compatibility");
+      expect(canUpdateUserDataField(key)).toBe(false);
+    });
+
+    it("folds recorded keys into the overlay when canonical mode records a variant", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      await publish();
+      configure("dual-write", "keys");
+      await recordRowndAppVariantForUser(externalId, "green", {}, "public");
+      configure("canonical");
+      puts = [];
+      await recordRowndAppVariantForUser(externalId, "blue", {}, "other");
+      expect(puts).toEqual([{ id: externalId, patch: { rownd_app_variants: { other: ["green", "blue"] } } }]);
+    });
+  });
+
+  describe("saving the current verified email", () => {
+    const saveCurrentEmail = (id: string) => startPendingEmailVerification({
+      userId: id, recipeUserId: SuperTokens.convertToRecipeUserId(internalId), email: "owner@example.com",
+      tenantId: "public", pendingVerificationId: "pending-id", initiatingSessionHandle: "handle", userContext: {},
+    });
+
+    it.each(["compatibility", "dual-write"] as const)("writes nothing once the email is published (%s)", async (mode) => {
+      install({ mapped: true, linked: false, source: "internal" });
+      configure(mode);
+      await saveCurrentEmail(externalId);
+      puts = [];
+      await saveCurrentEmail(externalId);
+      expect(puts).toEqual([]);
+    });
+
+    it("lets a concurrent email change win when the original must be republished", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      configure("compatibility");
+      const read = vi.mocked(UserMetadata.getUserMetadata).getMockImplementation()!;
+      let reads = 0;
+      vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (...args) => {
+        const result = await read(...args);
+        // Just before the fresh read, another request completes a change to a new email.
+        if (args[0] === internalId && ++reads === 2) {
+          const primary = store.get(internalId)!;
+          store.set(internalId, { ...primary, rownd_email_recipe_user_ids: { public: "linked-recipe" },
+            rownd_email_recipe_user_id: "linked-recipe",
+            original_rownd_user: { ...primary.original_rownd_user!,
+              data: { ...primary.original_rownd_user!.data, email: "linked@example.com" },
+              verified_data: { ...primary.original_rownd_user!.verified_data, email: "linked@example.com" } } });
+        }
+        return result;
+      });
+      await saveCurrentEmail(externalId);
+      expect(store.get(internalId)).toMatchObject({ rownd_email_recipe_user_ids: { public: "linked-recipe" },
+        original_rownd_user: { data: { email: "linked@example.com" }, verified_data: { email: "linked@example.com" } } });
+    });
+
+    it("leaves the original alone when another tenant's email change completes meanwhile", async () => {
+      install({ mapped: true, linked: true, source: "internal" });
+      configure("compatibility");
+      const primary = store.get(internalId)!;
+      // The shared original already shows the other tenant's newer email; this save would restore the old one.
+      store.set(internalId, { ...primary, rownd_email_metadata_version: 1,
+        rownd_email_recipe_user_ids: { public: internalId, other: "other-recipe" },
+        original_rownd_user: { ...primary.original_rownd_user!,
+          data: { ...primary.original_rownd_user!.data, email: "other@example.com" },
+          verified_data: { ...primary.original_rownd_user!.verified_data, email: "other@example.com" } } });
+      const read = vi.mocked(UserMetadata.getUserMetadata).getMockImplementation()!;
+      let reads = 0;
+      vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (...args) => {
+        const result = await read(...args);
+        // Completing this tenant's change moves only its selector; the original already matches.
+        if (args[0] === internalId && ++reads === 2) {
+          store.set(internalId, { ...store.get(internalId),
+            rownd_email_recipe_user_ids: { public: "linked-recipe", other: "other-recipe" } });
+        }
+        return result;
+      });
+      await saveCurrentEmail(externalId);
+      expect(store.get(internalId)?.original_rownd_user?.verified_data).toMatchObject({ email: "other@example.com" });
+    });
+
+    it("repairs a failed mirror even when the retry also clears pending state", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      await publish();
+      configure("dual-write");
+      beforePut = async (id) => {
+        if (id === externalId) throw new Error("mirror unavailable");
+      };
+      await expect(saveCurrentEmail(externalId)).rejects.toThrow("mirror unavailable");
+      beforePut = undefined;
+      configure("dual-write");
+      await startPendingEmailVerification({
+        userId: externalId, recipeUserId: SuperTokens.convertToRecipeUserId(internalId), email: "next@example.com",
+        tenantId: "public", pendingVerificationId: "next-id", initiatingSessionHandle: "handle", userContext: {},
+      });
+      configure("dual-write");
+      await saveCurrentEmail(externalId);
+      await expectEqualPresentation();
+    });
+
+    it("mirrors again when an earlier mirror of the same save failed", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      await publish();
+      configure("dual-write");
+      beforePut = async (id) => {
+        if (id === externalId) throw new Error("mirror unavailable");
+      };
+      await expect(saveCurrentEmail(externalId)).rejects.toThrow("mirror unavailable");
+      beforePut = undefined;
+      configure("dual-write");
+      await saveCurrentEmail(externalId);
+      await expectEqualPresentation();
+      puts = [];
+      await saveCurrentEmail(externalId);
+      expect(puts).toEqual([]);
+    });
+
+    it("starts a different email change without writing the rest of the record", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      configure("compatibility");
+      puts = [];
+      await startPendingEmailVerification({
+        userId: externalId, recipeUserId: SuperTokens.convertToRecipeUserId(internalId), email: "next@example.com",
+        tenantId: "public", pendingVerificationId: "pending-id", initiatingSessionHandle: "handle", userContext: {},
+      });
+      expect(puts.map(({ id, patch }) => ({ id, keys: Object.keys(patch).sort() }))).toEqual([
+        { id: internalId, keys: ["rownd_email_metadata_version", "rownd_pending_verification"] },
+      ]);
+    });
+
+    it("does not write back keys another request changed meanwhile", async () => {
+      install({ mapped: true, linked: false, source: "internal" });
+      configure("compatibility");
+      await saveCurrentEmail(externalId);
+      const read = vi.mocked(UserMetadata.getUserMetadata).getMockImplementation()!;
+      let edited = false;
+      vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (...args) => {
+        const result = await read(...args);
+        if (args[0] === internalId && !edited) {
+          edited = true;
+          const primary = store.get(internalId)!;
+          store.set(internalId, { ...primary, first_name: "Concurrent edit",
+            original_rownd_user: { ...primary.original_rownd_user!,
+              data: { ...primary.original_rownd_user!.data, email: "changed@example.com" },
+              verified_data: { ...primary.original_rownd_user!.verified_data, email: "changed@example.com" } } });
+        }
+        return result;
+      });
+      await saveCurrentEmail(externalId);
+      expect(store.get(internalId)).toMatchObject({ first_name: "Concurrent edit",
+        original_rownd_user: { data: { email: "changed@example.com" }, verified_data: { email: "changed@example.com" } } });
+      configure("compatibility");
+      expect((await projections("compatibility")).oauth).toMatchObject({ email: "changed@example.com" });
+    });
+
+    it.each(fixtures.filter(({ source }) => source !== "internal"))(
+      "keeps the selected original's identity and presentation (mapped=$mapped, linked=$linked, source=$source)", async (entry) => {
+        install(entry);
+        configure("compatibility");
+        const before = await projections("compatibility");
+        await saveCurrentEmail(user.id);
+        const after = await projections("compatibility");
+        for (const [index, profile] of after.profiles.entries()) {
+          const prior = before.profiles[index]!;
+          expect(profile.rownd_user).toBe(prior.rownd_user);
+          expect({ ...profile, data: { ...profile.data, email: undefined }, verified_data: {} })
+            .toEqual({ ...prior, data: { ...prior.data, email: undefined }, verified_data: {} });
+        }
+        expect(after.oauth).toMatchObject({ email: "owner@example.com", email_verified: true });
+      },
+    );
   });
 
   it.each(["rownd_app_variants", "rownd_profile_authority:first_name", "original_rownd_user"])(

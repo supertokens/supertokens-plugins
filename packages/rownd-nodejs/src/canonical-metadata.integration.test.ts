@@ -46,6 +46,7 @@ import {
   inspectUserPresentationMetadata,
   ROWND_APP_VARIANTS_KEY,
   ROWND_PROFILE_AUTHORITY_PREFIX,
+  appVariantKey,
   updateUserPresentationMetadata,
   type RowndCompatUserResponse,
   type RowndMetadata,
@@ -154,9 +155,10 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
   // "keys-only" validates Rownd tokens without API credentials, like a JWKS-only deployment.
   type Migration = "credentials" | "keys-only";
 
-  function configure(metadataMode?: RowndPluginConfig["metadataMode"], migration?: Migration) {
+  function configure(metadataMode?: RowndPluginConfig["metadataMode"], migration?: Migration,
+    appVariantStorage?: RowndPluginConfig["appVariantStorage"]) {
     const plugin = init({
-      disableRowndUserMigration: migration === undefined, metadataMode, schema,
+      disableRowndUserMigration: migration === undefined, metadataMode, appVariantStorage, schema,
       ...(migration ? { rowndJwtAudience: "app:test-app" } : {}),
       ...(migration === "credentials" ? { rowndAppKey: "disposable-key", rowndAppSecret: "disposable-secret" } : {}),
       appConfig: { signInMethods: [{ method: "email" }, { method: "anonymous" }] },
@@ -964,6 +966,58 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
       ]);
       await expectConverged();
     }
+  });
+
+  it("keeps a concurrently published original and the recorded variant on real Core", async () => {
+    initialize("dual-write");
+    configure("dual-write", undefined, "keys");
+    const fixture = await seed(true);
+    const original = fixture.original.original_rownd_user!;
+    const stored = { ...original, data: { ...original.data, email: fixture.email },
+      verified_data: { ...original.verified_data, email: fixture.email }, attributes: { "rownd:app_variants": ["existing"] } };
+    await UserMetadata.updateUserMetadata(fixture.internalId, { original_rownd_user: stored, rownd_migration_complete: true });
+    await UserMetadata.updateUserMetadata(fixture.sdkId, getCanonicalPresentationMetadata({ original_rownd_user: stored }));
+
+    // Another writer replaces the original while the variant write is on its way to Core.
+    const published = { ...stored, data: { ...stored.data, first_name: "Published" } };
+    const realUpdate = UserMetadata.updateUserMetadata.bind(UserMetadata);
+    let publishedFirst = false;
+    const spy = vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(async (id, patch, context) => {
+      if (id === fixture.internalId && !publishedFirst) {
+        publishedFirst = true;
+        await realUpdate(id, { original_rownd_user: published });
+      }
+      return realUpdate(id, patch, context);
+    });
+    try {
+      await recordRowndAppVariantForUser(fixture.sdkId, "added", {}, "public");
+    } finally {
+      spy.mockRestore();
+    }
+    expect((await UserMetadata.getUserMetadata(fixture.internalId)).metadata.original_rownd_user).toEqual(published);
+    // A later writer that read the original before the variant existed cannot drop it.
+    await UserMetadata.updateUserMetadata(fixture.internalId, { original_rownd_user: stored });
+    const compatibility = await presentation(fixture.sdkId, "compatibility", "public");
+    expect(compatibility.profile.attributes?.["rownd:app_variants"]).toEqual(["existing", "added"]);
+    expect(compatibility.profile.meta).not.toHaveProperty(appVariantKey("public", "added"));
+    // The SDK record got the key too, so canonical mode presents the variant.
+    expect((await UserMetadata.getUserMetadata(fixture.sdkId)).metadata[appVariantKey("public", "added")]).toBe(true);
+    expect((await presentation(fixture.sdkId, "canonical", "public")).profile.attributes?.["rownd:app_variants"])
+      .toEqual(["existing", "added"]);
+  });
+
+  it("publishes nothing when the current verified email is saved again on real Core", async () => {
+    initialize("dual-write");
+    const fixture = await seed(true);
+    const session = await Session.createNewSessionWithoutRequestResponse("public", fixture.recipeUserId, {}, {}, true);
+    await profileRequest(session.getAccessToken(), "PUT", { data: { email: fixture.email, first_name: "First" } });
+    const start = coreCalls.length;
+    await profileRequest(session.getAccessToken(), "PUT", { data: { email: fixture.email, first_name: "Second" } });
+    // Only the profile edit and its mirror write; the email save has nothing to publish.
+    const puts = coreCalls.slice(start).filter(({ method }) => method.toUpperCase() === "PUT");
+    expect(puts.map(({ body }) => Object.keys((body as { metadataUpdate: object }).metadataUpdate).sort())).toEqual([
+      ["first_name", "rownd_profile_authoritative_fields"], ["first_name", "rownd_profile_authoritative_fields"],
+    ]);
   });
 
   async function consumePasswordlessCodeWithVariant(email: string, appVariantId: string, tenantId = "public") {
