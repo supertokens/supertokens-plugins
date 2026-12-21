@@ -87,7 +87,7 @@ describe.each([false, true])("OAuth userinfo scopes (mapped=%s)", (mapped) => {
     });
     vi.spyOn(SuperTokens, "getUserIdMapping").mockImplementation(async (input) => {
       events.push("mapping");
-      return mapped && input.userId === externalId && input.userIdType === "EXTERNAL"
+      return mapped && input.userId === externalId && input.userIdType === "ANY"
         ? { status: "OK", superTokensUserId: internalId, externalUserId: externalId, externalUserIdInfo: undefined }
         : { status: "UNKNOWN_MAPPING_ERROR" };
     });
@@ -219,7 +219,7 @@ describe.each([false, true])("OAuth userinfo scopes (mapped=%s)", (mapped) => {
     expect(h.payload()).toEqual({ sub: userId, custom: "original", ...claims, ...tokenClaims });
     expect(events.slice(0, 5)).toEqual(["verify", "user", "config", "original", "callback"]);
     expect(SuperTokens.getUser).toHaveBeenCalledTimes(1);
-    expect(SuperTokens.getUserIdMapping).toHaveBeenCalledTimes(2);
+    expect(SuperTokens.getUserIdMapping).toHaveBeenCalledTimes(1);
     expect(vi.mocked(UserMetadata.getUserMetadata).mock.calls.map(([id]) => id).sort())
       .toEqual(mapped ? [internalId, externalId].sort() : [internalId]);
   });

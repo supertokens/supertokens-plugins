@@ -650,6 +650,11 @@ the existing PUT. No separate email-change operation endpoint or authentication
 receipt is required. This is session-creation age, not proof of a fresh interactive
 credential challenge (including at an external identity provider).
 
+In canonical mode, ordinary profile, field and metadata PUTs return the user
+resolved for the write and the metadata at that write's commit. A response may
+omit a concurrent edit. Independent fields are still merged in storage; use a
+subsequent GET for the latest profile.
+
 Both profile PUT routes accept optional `context.rowndExpectedUserId`. It is only
 a refusal precondition: the supplied primary/mapped ID and current authenticated
 owner resolve to the same internal primary, or the request returns HTTP 409 with

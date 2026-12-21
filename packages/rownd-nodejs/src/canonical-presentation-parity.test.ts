@@ -105,7 +105,7 @@ describe("offline canonical publication preserves compatibility projections", ()
     ]);
     const getUser = vi.spyOn(SuperTokens, "getUser").mockResolvedValue(user);
     const getMapping = vi.spyOn(SuperTokens, "getUserIdMapping").mockImplementation(async ({ userIdType }) =>
-      mapped && userIdType === "EXTERNAL"
+      mapped && userIdType === "ANY"
         ? { status: "OK", superTokensUserId: ownerId, externalUserId: externalId, externalUserIdInfo: undefined }
         : { status: "UNKNOWN_MAPPING_ERROR" });
     const getMetadata = vi.spyOn(UserMetadata, "getUserMetadata").mockImplementation(async (id) => ({

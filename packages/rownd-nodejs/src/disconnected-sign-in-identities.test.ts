@@ -64,7 +64,8 @@ describe("owner-scoped disconnected sign-in policy", () => {
     records = new Map();
     mappings = new Map();
     vi.spyOn(SuperTokens, "getUserIdMapping").mockImplementation(async ({ userId, userIdType }) => {
-      const match = [...mappings].find(([id, alias]) => userIdType === "EXTERNAL" ? userId === alias : userId === id);
+      const match = (userIdType !== "EXTERNAL" && [...mappings].find(([id]) => userId === id)) ||
+        (userIdType !== "SUPERTOKENS" && [...mappings].find(([, alias]) => userId === alias));
       return match ? { status: "OK", superTokensUserId: match[0], externalUserId: match[1], externalUserIdInfo: undefined } : { status: "UNKNOWN_MAPPING_ERROR" };
     });
     vi.spyOn(SuperTokens, "getUser").mockImplementation(async (id) => {

@@ -47,7 +47,7 @@ describe("metadata alias references", () => {
     );
     vi.spyOn(SuperTokens, "getUserIdMapping").mockImplementation(
       async ({ userId, userIdType }) =>
-        userId === (userIdType === "EXTERNAL" ? "canonical" : owner)
+        ((userIdType !== "SUPERTOKENS" && userId === "canonical") || (userIdType !== "EXTERNAL" && userId === owner))
           ? {
               status: "OK",
               superTokensUserId: owner,

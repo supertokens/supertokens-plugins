@@ -21,6 +21,7 @@ import AccountLinkingRaw from "supertokens-node/lib/build/recipe/accountlinking/
 import EmailVerificationRaw from "supertokens-node/lib/build/recipe/emailverification/recipe";
 import MultitenancyRaw from "supertokens-node/lib/build/recipe/multitenancy/recipe";
 import { init } from "./plugin";
+import { setRowndClient, setRowndTokenValidator } from "./rownd-repository";
 import { updateUserMetadata } from "./supertokens-repository";
 import { buildConfiguredSessionClaims, getAuthoritativeProfileFields, getCanonicalPresentationMetadata,
   ROWND_APP_VARIANTS_KEY, ROWND_PROFILE_AUTHORITY_PREFIX, type RowndCompatUserResponse, type RowndMetadata } from "./rownd-compatibility";
@@ -111,7 +112,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
     jwk = { ...await exportJWK(keys.publicKey), kid: "d-budget-test", alg: "RS256", use: "sig" };
   });
 
-  function initSDK(disableCoreCallCache = false, metadataMode?: "compatibility" | "dual-write" | "canonical") {
+  function initSDK(disableCoreCallCache = false, metadataMode?: "compatibility" | "dual-write" | "canonical", migration = false) {
     resetSDK();
     SuperTokens.init({
       telemetry: false,
@@ -144,7 +145,8 @@ describe("complete protected route Core budgets (installed SDK)", () => {
           } : original,
         }] } })] : [])],
       experimental: { plugins: [init({
-        disableRowndUserMigration: true, metadataMode,
+        disableRowndUserMigration: !migration, metadataMode,
+        ...(migration ? { rowndAppKey: "test", rowndAppSecret: "test", rowndJwtAudience: "app:test" } : {}),
         ...(magicLinks ? { compactMagicLinks: true, clientDomains: { mobile: "https://stardust.rownd-hub.supertokens.com" } } : {}),
         subBrands: { existing: { variant: { id: "existing" } }, added: { variant: { id: "added" } } },
       })] },
@@ -230,7 +232,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
           return reply({ status: "OK", session: session(payload), accessToken: await token(payload) });
         }
         case "POST /recipe/session/remove": {
-          if (!metadataWriteFailureId || !Array.isArray(body.sessionHandles)) return reject();
+          if (!signInRecipe || !Array.isArray(body.sessionHandles)) return reject();
           return reply({ status: "OK", sessionHandlesRevoked: body.sessionHandles });
         }
         case "GET /user/id":
@@ -272,15 +274,15 @@ describe("complete protected route Core budgets (installed SDK)", () => {
         case "GET /recipe/userid/map": {
           const id = url.searchParams.get("userId");
           const type = url.searchParams.get("userIdType");
-          if (![internalId, sdkId()].includes(id!) || !["SUPERTOKENS", "EXTERNAL"].includes(type!)) return reject();
-          return reply(mapped && ((id === internalId && type === "SUPERTOKENS") ||
-            (id === externalId && type === "EXTERNAL"))
+          if (![internalId, sdkId()].includes(id!) || !["SUPERTOKENS", "EXTERNAL", "ANY"].includes(type!)) return reject();
+          return reply(mapped && ((id === internalId && type !== "EXTERNAL") ||
+            (id === externalId && type !== "SUPERTOKENS"))
             ? { status: "OK", superTokensUserId: internalId, externalUserId: externalId }
             : { status: "UNKNOWN_MAPPING_ERROR" });
         }
         case "GET /recipe/user/metadata": {
           const id = url.searchParams.get("userId")!;
-          if (![internalId, externalId].includes(id)) return reject();
+          if (![internalId, externalId].includes(id) && !/^rownd-provider-revocations-[a-f0-9]{64}$/.test(id)) return reject();
           if (metadataFailure) {
             res.statusCode = 500;
             return reply({ message: "Metadata unavailable" });
@@ -328,6 +330,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
   });
 
   afterEach(async () => {
+    setRowndClient(undefined);
     vi.restoreAllMocks();
     await close(appServer);
     await close(coreServer);
@@ -407,13 +410,11 @@ describe("complete protected route Core budgets (installed SDK)", () => {
     const writes = steady().slice(start);
     expect(writes.map(({ method, path }) => `${method} ${path}`)).toEqual([
       "POST /recipe/session/verify", "GET /user/id", "PUT /recipe/user/metadata",
-      "GET /user/id", "GET /recipe/user/metadata",
     ]);
     expect(writes[2]?.body).toMatchObject({ userId: sdkId(), metadataUpdate: {
       [field]: value, [`${ROWND_PROFILE_AUTHORITY_PREFIX}${field}`]: true,
     } });
     expect(writes[2]?.body.metadataUpdate).not.toHaveProperty("rownd_profile_authoritative_fields");
-    expect(writes[4]?.params.get("userId")).toBe(sdkId());
   }
 
   function expectPrivateAuthority(record: Json) {
@@ -421,13 +422,16 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       key === "rownd_profile_authoritative_fields")).toBe(false);
   }
 
+  // Warm totals including the identity index, existing/added:
+  // passwordless 20/22 -> 17/20 canonical, 23/29 -> 20/25 compatibility;
+  // third party 13/15 -> 12/14 canonical, 22/28 -> 19/24 compatibility.
   it.each([
-    { mode: "compatibility", recipe: "passwordless", variant: "existing", userReads: 2, mappings: 6, metadataReads: 7 },
-    { mode: "compatibility", recipe: "passwordless", variant: "added", userReads: 3, mappings: 8, metadataReads: 9 },
-    { mode: "compatibility", recipe: "thirdparty", variant: "existing", userReads: 2, mappings: 4, metadataReads: 5 },
-    { mode: "compatibility", recipe: "thirdparty", variant: "added", userReads: 3, mappings: 6, metadataReads: 7 },
-    { mode: "canonical", recipe: "passwordless", variant: "existing", userReads: 2, mappings: 4, metadataReads: 6 },
-    { mode: "canonical", recipe: "passwordless", variant: "added", userReads: 2, mappings: 4, metadataReads: 7 },
+    { mode: "compatibility", recipe: "passwordless", variant: "existing", userReads: 2, mappings: 3, metadataReads: 7 },
+    { mode: "compatibility", recipe: "passwordless", variant: "added", userReads: 3, mappings: 4, metadataReads: 9 },
+    { mode: "compatibility", recipe: "thirdparty", variant: "existing", userReads: 2, mappings: 2, metadataReads: 5 },
+    { mode: "compatibility", recipe: "thirdparty", variant: "added", userReads: 3, mappings: 3, metadataReads: 7 },
+    { mode: "canonical", recipe: "passwordless", variant: "existing", userReads: 2, mappings: 2, metadataReads: 5 },
+    { mode: "canonical", recipe: "passwordless", variant: "added", userReads: 2, mappings: 2, metadataReads: 7 },
     { mode: "canonical", recipe: "thirdparty", variant: "existing", userReads: 1, mappings: 0, metadataReads: 2 },
     { mode: "canonical", recipe: "thirdparty", variant: "added", userReads: 1, mappings: 0, metadataReads: 3 },
   ] as const)("budgets $recipe sign-in with $variant variant in $mode mode", async ({ mode, recipe, variant, userReads, mappings, metadataReads }) => {
@@ -459,7 +463,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       userDataInJWT: { rownd_session_authentication: "authenticated" },
     });
     expect(calls.slice(authIndex + 1, createIndex).filter(({ path }) => path === "/recipe/userid/map")
-      .map(({ params }) => params.get("userIdType"))).toEqual(canonical ? [] : ["SUPERTOKENS", "EXTERNAL"]);
+      .map(({ params }) => params.get("userIdType"))).toEqual(canonical ? [] : ["ANY"]);
     const variants = write ? ["existing", "added"] : ["existing"];
     expect(metadata.get(sdkId())).toMatchObject({ original_rownd_user: { attributes: {
       "rownd:app_variants": canonical ? ["existing"] : variants, other: "retained",
@@ -469,7 +473,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
 
     expect(countCoreCalls(calls)).toEqual({
       "GET /public/recipe/multitenancy/tenant/v2": 1,
-      "GET /public/users/by-accountinfo": passwordless ? 2 : canonical ? 4 : 5,
+      "GET /public/users/by-accountinfo": passwordless ? 2 : canonical ? 3 : 4,
       "GET /recipe/user/email/verify": 1,
       "GET /user/id": userReads,
       "GET /recipe/user/metadata": metadataReads,
@@ -480,6 +484,54 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       ...(passwordless ? { "GET /public/recipe/signinup/codes": 1 } : {}),
       ...(write ? { "PUT /recipe/user/metadata": 1 } : {}),
     });
+  });
+
+  it("checks live disconnect policy after a canonical variant write", async () => {
+    mapped = true;
+    signInRecipe = "passwordless";
+    initSDK(false, "canonical");
+    const update = UserMetadata.updateUserMetadata.bind(UserMetadata);
+    vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementationOnce(async (...args) => {
+      const result = await update(...args);
+      metadata.set(sdkId(), { ...metadata.get(sdkId()), rownd_disconnected_sign_in_identity_invalid: true });
+      return result;
+    });
+    const response = await signIn("passwordless", "added");
+    expect(await response.json()).toMatchObject({ status: "SIGN_IN_UP_NOT_ALLOWED", reason: "DISCONNECT_POLICY_INVALID" });
+    expect(response.headers.get("st-access-token")).toBeNull();
+    expect(response.headers.get("st-refresh-token")).toBeNull();
+    expect(countCoreCalls()["POST /recipe/session/remove"]).toBe(1);
+  });
+
+  it.each([
+    { mode: "canonical", publish: false, before: 18, after: 15 },
+    { mode: "canonical", publish: true, before: 19, after: 19 },
+    { mode: "compatibility", publish: false, before: 20, after: 17 },
+    { mode: "dual-write", publish: false, before: 25, after: 21 },
+  ] as const)("validates credentialed $mode mapping ($before -> $after, publish=$publish)", async ({ mode, publish, after }) => {
+    mapped = true;
+    signInRecipe = "passwordless";
+    initSDK(false, mode, true);
+    const profile = { state: "enabled", auth_level: "verified", data: { user_id: externalId, email }, verified_data: { email } };
+    const validateToken = async () => ({ user_id: externalId });
+    setRowndClient({ validateToken, fetchUserInfo: async () => profile });
+    setRowndTokenValidator(validateToken);
+    metadata.set(internalId, { rownd_migration_complete: true, original_rownd_user: profile });
+    metadata.set(externalId, { original_rownd_user: profile, ...(!publish && { rownd_migration_canonical_target: internalId }) });
+    const response = await fetch(`${appUrl}/auth/plugin/rownd/migrate`, {
+      method: "POST", headers: { Authorization: "Bearer budget", rid: "session", "fdi-version": "1.18", "st-auth-mode": "header" },
+    });
+    expect(await response.json()).toEqual({ status: "OK" });
+    expect(response.headers.get("st-access-token")).not.toBeNull();
+    const calls = steady();
+    const session = calls.findIndex(({ path }) => path === "/public/recipe/session");
+    const mappingChecks = (phase: Attempt[]) => phase.filter(({ path, params }) =>
+      path === "/recipe/userid/map" && params.get("userIdType") !== "ANY")
+      .map(({ params }) => [params.get("userId"), params.get("userIdType")]);
+    const proof = [[externalId, "EXTERNAL"], [internalId, "SUPERTOKENS"]];
+    expect(mappingChecks(calls.slice(0, session))).toEqual([...proof, ...proof, ...(publish ? proof : [])]);
+    expect(mappingChecks(calls.slice(session + 1))).toEqual(proof);
+    expect(calls).toHaveLength(after);
   });
 
   async function signIn(recipe: "passwordless" | "thirdparty", variant: string) {
@@ -525,8 +577,8 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       expect(compact.link.searchParams.get("d")).toBe("m");
       expect(full.counts).toEqual({
         "GET /public/recipe/multitenancy/tenant/v2": 1,
-        "GET /public/users/by-accountinfo": 2,
-        "GET /recipe/userid/map": 2,
+        "GET /public/users/by-accountinfo": 1,
+        "GET /recipe/userid/map": 1,
         "GET /recipe/user/metadata": 2,
         "POST /public/recipe/signinup/code": 1,
       });
@@ -601,7 +653,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       expect(dualWrite.counts).toEqual({ ...compatibilityReads,
         ...(repairReads ? {
           "GET /user/id": compatibilityReads["GET /user/id"]! + 1,
-          "GET /recipe/userid/map": compatibilityReads["GET /recipe/userid/map"]! + 2,
+          "GET /recipe/userid/map": compatibilityReads["GET /recipe/userid/map"]! + 1,
           "GET /recipe/user/metadata": compatibilityReads["GET /recipe/user/metadata"]! + 2,
         } : {}),
         ...(compatibilityPuts + Number(mirrored) ? { "PUT /recipe/user/metadata": compatibilityPuts + Number(mirrored) } : {}) });
@@ -668,9 +720,8 @@ describe("complete protected route Core budgets (installed SDK)", () => {
     expect(steady().slice(0, 3).map(({ path }) => path)).toEqual(["/recipe/session/verify", "/user/id", "/user/id"]);
     expect(countCoreCalls()).toEqual({
       "POST /recipe/session/verify": 1,
-      "GET /user/id": 3,
-      "GET /recipe/user/metadata": mode === "canonical" ? 1 : 3,
-      ...(mode === "compatibility" ? { "GET /recipe/userid/map": 4 } : {}),
+      "GET /user/id": mode === "canonical" ? 2 : 3,
+      ...(mode === "compatibility" ? { "GET /recipe/userid/map": 2, "GET /recipe/user/metadata": 3 } : {}),
       "PUT /recipe/user/metadata": 1,
     });
   });
@@ -804,8 +855,8 @@ describe("complete protected route Core budgets (installed SDK)", () => {
         expect((await metadataJson(read)).meta.custom).toEqual(custom ?? undefined);
       }
       expect(calls().mapping).toBe(0);
-      expect(calls()).toEqual({ user: 18, mapping: 0, metadataGet: 12, metadataPut: 6, verify: 12 });
-      expect(steady()).toHaveLength(48);
+      expect(calls()).toEqual({ user: 12, mapping: 0, metadataGet: 6, metadataPut: 6, verify: 12 });
+      expect(steady()).toHaveLength(36);
       expect(steady().filter(({ path }) => path === "/recipe/user/metadata")
         .every(({ params, body, method }) => (method === "PUT" ? body.userId : params.get("userId")) === sdkId())).toBe(true);
       expect(bootstrap()).toEqual({ cdi: 1, signingKeys: 1 });
@@ -832,16 +883,17 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       ]);
       beforeMetadataWrite = undefined;
       expect(responses.map(({ status }) => status)).toEqual([200, 200]);
-      for (const response of responses) {
-        const body = await profileJson(response);
+      // Each response reflects its own commit; only a subsequent read must see both.
+      const profiles = await Promise.all(responses.map(profileJson));
+      expect(profiles[0]!.data).not.toHaveProperty("first_name");
+      expect(profiles[1]!.data.last_name).toBe("Concurrent edit");
+      for (const body of profiles) {
         expect(body.data.user_id).toBe(sdkId());
-        expect(body.data).not.toHaveProperty("first_name");
-        expect(body.data.last_name).toBe("Concurrent edit");
         expectPrivateAuthority(body.data);
         expectPrivateAuthority(body.meta);
       }
-      expect(calls()).toEqual({ user: 4, mapping: 0, metadataGet: 2, metadataPut: 2, verify: 2 });
-      expect(steady()).toHaveLength(10);
+      expect(calls()).toEqual({ user: 2, mapping: 0, metadataGet: 0, metadataPut: 2, verify: 2 });
+      expect(steady()).toHaveLength(6);
       const writes = steady().filter(({ method }) => method === "PUT");
       expect(writes.map(({ body }) => body.metadataUpdate)).toEqual(expect.arrayContaining([
         { first_name: null, [`${ROWND_PROFILE_AUTHORITY_PREFIX}first_name`]: true },
@@ -885,7 +937,7 @@ describe("complete protected route Core budgets (installed SDK)", () => {
     expect((await profileJson(await request("user"))).data.first_name).toBe("Remote edit");
     setPluginConfig(compatibilityConfig);
     expect((await profileJson(await request("user"))).data.first_name).toBe("Profile");
-    expect(calls().mapping).toBe(4);
+    expect(calls().mapping).toBe(2);
     expect(bootstrap()).toEqual({ cdi: 1, signingKeys: 1 });
   });
 
@@ -906,22 +958,22 @@ describe("complete protected route Core budgets (installed SDK)", () => {
     } else {
       expect(body).toEqual({ status: "OK", value: "Profile" });
     }
-    expect(calls()).toEqual({ user: 1, mapping: 2, metadataGet: mapped ? 2 : 1, metadataPut: 0, verify: 1 });
-    expect(steady()).toHaveLength(mapped ? 6 : 5);
-    expect(steady().slice(0, 4).map(({ method, path: corePath }) => `${method} ${corePath}`)).toEqual([
-      "POST /recipe/session/verify", "GET /user/id", "GET /recipe/userid/map", "GET /recipe/userid/map",
+    expect(calls()).toEqual({ user: 1, mapping: 1, metadataGet: mapped ? 2 : 1, metadataPut: 0, verify: 1 });
+    expect(steady()).toHaveLength(mapped ? 5 : 4);
+    expect(steady().slice(0, 3).map(({ method, path: corePath }) => `${method} ${corePath}`)).toEqual([
+      "POST /recipe/session/verify", "GET /user/id", "GET /recipe/userid/map",
     ]);
     expect(steady().filter(({ path: corePath }) => corePath === "/recipe/userid/map")
-      .map(({ params }) => params.get("userIdType"))).toEqual(["SUPERTOKENS", "EXTERNAL"]);
-    expect(steady().slice(4).map(({ params }) => params.get("userId")).sort())
+      .map(({ params }) => params.get("userIdType"))).toEqual(["ANY"]);
+    expect(steady().slice(3).map(({ params }) => params.get("userId")).sort())
       .toEqual((mapped ? [internalId, externalId] : [internalId]).sort());
     expect(bootstrap()).toEqual({ cdi: 1, signingKeys: 1 });
 
     const warm = await request(path);
     expect(warm.status).toBe(200);
     expect(await warm.json()).toEqual(body);
-    expect(calls()).toEqual({ user: 2, mapping: 4, metadataGet: mapped ? 4 : 2, metadataPut: 0, verify: 2 });
-    expect(steady()).toHaveLength(mapped ? 12 : 10);
+    expect(calls()).toEqual({ user: 2, mapping: 2, metadataGet: mapped ? 4 : 2, metadataPut: 0, verify: 2 });
+    expect(steady()).toHaveLength(mapped ? 10 : 8);
     expect(bootstrap()).toEqual({ cdi: 1, signingKeys: 1 });
   });
 
@@ -956,8 +1008,8 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ status: "OK", id: sdkId(),
         meta: { first_name: "Profile", preference: "preserved", ...storedActivity } });
-      expect(calls()).toEqual({ user: 1, mapping: 2, metadataGet: mapped ? 2 : 1, metadataPut: 0, verify: 1 });
-      expect(steady()).toHaveLength(mapped ? 6 : 5);
+      expect(calls()).toEqual({ user: 1, mapping: 1, metadataGet: mapped ? 2 : 1, metadataPut: 0, verify: 1 });
+      expect(steady()).toHaveLength(mapped ? 5 : 4);
       expect(steady().every(({ method }) => method !== "PUT")).toBe(true);
       expect(metadata.get(internalId)).toMatchObject(storedActivity);
     },
@@ -976,8 +1028,8 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       expect(body).toMatchObject({ status: "OK", id: sdkId(), meta: storedActivity });
       if (custom === null) expect(body.meta).not.toHaveProperty("custom");
       else expect(body.meta.custom).toEqual(custom);
-      expect(calls()).toEqual({ user: 2, mapping: 4, metadataGet: mapped ? 3 : 2, metadataPut: 1, verify: 1 });
-      expect(steady()).toHaveLength(mapped ? 11 : 10);
+      expect(calls()).toEqual({ user: 2, mapping: 2, metadataGet: mapped ? 3 : 2, metadataPut: 1, verify: 1 });
+      expect(steady()).toHaveLength(mapped ? 9 : 8);
       expect(steady().filter(({ method }) => method === "PUT")).toHaveLength(1);
       expect(metadata.get(internalId)?.custom).toEqual(custom === null ? undefined : custom);
     },
@@ -998,8 +1050,8 @@ describe("complete protected route Core budgets (installed SDK)", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ status: "OK", data: { user_id: sdkId(), first_name: "Profile" },
       meta: { last_sign_in: null, last_active: null, last_sign_in_method: null } });
-    expect(calls()).toEqual({ user: 1, mapping: 2, metadataGet: mapped ? 2 : 1, metadataPut: 0, verify: 1 });
-    expect(steady()).toHaveLength(mapped ? 6 : 5);
+    expect(calls()).toEqual({ user: 1, mapping: 1, metadataGet: mapped ? 2 : 1, metadataPut: 0, verify: 1 });
+    expect(steady()).toHaveLength(mapped ? 5 : 4);
   });
 
   it.each(["compatibility", "canonical"] as const)("preserves the full profile response selector in %s mode", async (mode) => {
@@ -1025,11 +1077,12 @@ describe("complete protected route Core budgets (installed SDK)", () => {
     });
 
     expect(steady().filter(({ path }) => path === "/user/id").map(({ params }) => params.get("userId")))
-      .toEqual([internalId, internalId, internalId, internalId, internalId, externalId]);
+      .toEqual(canonical ? [internalId, internalId, internalId, internalId]
+        : [internalId, internalId, internalId, internalId, internalId, externalId]);
     const writeId = canonical ? externalId : internalId;
     expect(steady().filter(({ method }) => method === "PUT").map(({ body }) => body.userId)).toEqual([writeId, writeId]);
-    expect(calls()).toEqual({ user: 6, mapping: canonical ? 0 : 12, metadataGet: canonical ? 4 : 10, metadataPut: 2, verify: 4 });
-    expect(steady()).toHaveLength(canonical ? 16 : 34);
+    expect(calls()).toEqual({ user: canonical ? 4 : 6, mapping: canonical ? 0 : 6, metadataGet: canonical ? 2 : 10, metadataPut: 2, verify: 4 });
+    expect(steady()).toHaveLength(canonical ? 12 : 28);
   });
 
   it.each([false, true].flatMap((isMapped) => [false, true].map((disableCache) => ({ isMapped, disableCache }))))(
@@ -1042,16 +1095,16 @@ describe("complete protected route Core budgets (installed SDK)", () => {
       expect(await response.json()).toMatchObject({ status: "OK", rownd_user: sdkId(),
         data: { user_id: sdkId(), first_name: "After", email: "owner@example.com" },
         meta: { last_sign_in: null, last_active: null, last_sign_in_method: null } });
-      expect(calls()).toEqual({ user: 2, mapping: 4, metadataGet: mapped ? 3 : 2, metadataPut: 1, verify: 1 });
-      expect(steady()).toHaveLength(mapped ? 11 : 10);
+      expect(calls()).toEqual({ user: 2, mapping: 2, metadataGet: mapped ? 3 : 2, metadataPut: 1, verify: 1 });
+      expect(steady()).toHaveLength(mapped ? 9 : 8);
       const writeIndex = steady().findIndex(({ method }) => method === "PUT");
-      expect(writeIndex).toBe(5);
+      expect(writeIndex).toBe(4);
       expect(steady().slice(0, writeIndex + 1).map(({ method, path }) => `${method} ${path}`)).toEqual([
-        "POST /recipe/session/verify", "GET /user/id", "GET /recipe/userid/map", "GET /recipe/userid/map",
+        "POST /recipe/session/verify", "GET /user/id", "GET /recipe/userid/map",
         "GET /recipe/user/metadata", "PUT /recipe/user/metadata",
       ]);
-      expect(steady().slice(writeIndex + 1, writeIndex + 4).map(({ path }) => path)).toEqual([
-        "/user/id", "/recipe/userid/map", "/recipe/userid/map",
+      expect(steady().slice(writeIndex + 1, writeIndex + 3).map(({ path }) => path)).toEqual([
+        "/user/id", "/recipe/userid/map",
       ]);
       expect(steady().slice(writeIndex + 1).map(({ method }) => method).every((method) => method === "GET")).toBe(true);
       expect(metadata.get(internalId)?.first_name).toBe("After");

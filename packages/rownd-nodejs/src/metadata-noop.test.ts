@@ -41,7 +41,7 @@ describe("public metadata no-op updates", () => {
       id === ownerId || (mapped && id === externalId) || (linked && id === "linked")
         ? user() : undefined);
     vi.spyOn(SuperTokens, "getUserIdMapping").mockImplementation(async ({ userId, userIdType }) =>
-      mapped && userId === (userIdType === "EXTERNAL" ? externalId : ownerId)
+      mapped && ((userIdType !== "SUPERTOKENS" && userId === externalId) || (userIdType !== "EXTERNAL" && userId === ownerId))
         ? { status: "OK", superTokensUserId: ownerId, externalUserId: externalId, externalUserIdInfo: undefined }
         : { status: "UNKNOWN_MAPPING_ERROR" });
     vi.spyOn(UserMetadata, "getUserMetadata").mockImplementation(async (id) => ({
@@ -70,7 +70,7 @@ describe("public metadata no-op updates", () => {
     });
     expect(SuperTokens.getUser).toHaveBeenCalledTimes(1);
     expect(SuperTokens.getUser).toHaveBeenCalledWith(ownerId, context);
-    expect(SuperTokens.getUserIdMapping).toHaveBeenCalledTimes(2);
+    expect(SuperTokens.getUserIdMapping).toHaveBeenCalledTimes(1);
     expect(UserMetadata.getUserMetadata).toHaveBeenCalledTimes(1);
     expect(UserMetadata.getUserMetadata).toHaveBeenCalledWith(ownerId, context);
     expect(UserMetadata.updateUserMetadata).not.toHaveBeenCalled();

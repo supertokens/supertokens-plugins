@@ -42,7 +42,7 @@ describe("mapped profile metadata", () => {
     vi.spyOn(SuperTokens, "getUser").mockImplementation(async (id) =>
       [ownerId, externalId, "passwordless", "other-passwordless"].includes(id) ? user() : undefined);
     vi.spyOn(SuperTokens, "getUserIdMapping").mockImplementation(async ({ userId, userIdType }) =>
-      mapped && userId === (userIdType === "EXTERNAL" ? externalId : ownerId)
+      mapped && ((userIdType !== "SUPERTOKENS" && userId === externalId) || (userIdType !== "EXTERNAL" && userId === ownerId))
         ? { status: "OK", superTokensUserId: ownerId, externalUserId: externalId }
         : { status: "UNKNOWN_MAPPING_ERROR" });
     vi.spyOn(UserMetadata, "getUserMetadata").mockImplementation(async (id) => ({
