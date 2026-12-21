@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from contextlib import nullcontext, suppress
@@ -1539,6 +1540,18 @@ async def inspect_user_presentation_metadata(
             "linked_metadata": [], "sdk_metadata": metadata}
 
 
+_logger = logging.getLogger(__name__)
+_MAX_MIRROR_WRITES = 3
+
+
+async def reread_user_metadata(user_id: str, user_context: Optional[UserContext]) -> JsonDict:
+    """Re-read a record another request may have changed since this one last read it."""
+    # The SDK clears its cache before a PUT, so a parallel read can fill it while the PUT is in flight.
+    if user_context is not None:
+        clear_supertokens_core_call_cache(user_context)
+    return await get_raw_user_metadata(user_id, user_context)
+
+
 async def mirror_compatibility_presentation_write(
     sdk_user_id: str,
     primary_user_id: str,
@@ -1550,62 +1563,120 @@ async def mirror_compatibility_presentation_write(
     updates_email_state: bool = False,
     original_rownd_user: object = None,
     sdk_metadata: Optional[JsonDict] = None,
+    sdk_metadata_predates_write: bool = False,
 ) -> None:
+    """Apply a compatibility write's presentation effect to the SDK-visible record.
+
+    Core has no conditional update, so overlapping mirrors can land out of order.
+    Whoever writes the SDK record therefore re-reads the primary afterwards and
+    repairs what it left stale, and whoever writes the primary never skips its
+    mirror based on an SDK snapshot older than that write.
+    """
     mirrors_authority = sdk_user_id != primary_user_id
     mirrors_write = sdk_user_id != written_user_id
     if not mirrors_authority and not mirrors_write:
         return
 
-    mirror: JsonDict = {}
-    if mirrors_write:
-        mirror.update({
-            key: value for key, value in (profile_fields or {}).items()
-            if rownd_compatibility.can_update_meta_field(key, value, "dual-write")
-        })
+    # Profile keys to mirror even when they are not authoritative on the primary.
+    keys = set(profile_fields or {})
+
+    def written_keys(primary: JsonDict, sdk: Optional[JsonDict]) -> JsonDict:
+        mirror: JsonDict = {}
+        authoritative = set(rownd_compatibility.get_authoritative_profile_fields(primary))
+        for key in keys:
+            if not rownd_compatibility.can_update_meta_field(key, primary.get(key), "dual-write"):
+                continue
+            value = primary.get(key)
+            if key in authoritative:
+                # Core cannot store a top-level null; leave it to the offline copy's refusal.
+                if key not in primary or value is not None:
+                    mirror[key] = value
+            # Without authority the view falls back to the linked copy of an absent key and
+            # fills missing object members from it, so neither may be dropped here.
+            elif value is not None:
+                sdk_value = sdk.get(key) if sdk is not None else None
+                mirror[key] = (
+                    merge_missing_values(value, sdk_value)
+                    if isinstance(value, dict) and isinstance(sdk_value, dict) else value
+                )
         if updates_email_state:
-            mirror.update({key: primary_metadata.get(key) for key in PRESENTATION_EMAIL_STATE_FIELDS})
-        if isinstance(original_rownd_user, dict):
-            if sdk_metadata is None:
-                sdk_metadata = await get_raw_user_metadata(sdk_user_id, user_context)
-            sdk_selected = get_original_rownd_user_id(sdk_metadata) == sdk_user_id
-            written_selected = (
-                get_original_rownd_user_id({"original_rownd_user": original_rownd_user}) == sdk_user_id
-            )
+            mirror.update({key: primary.get(key) for key in PRESENTATION_EMAIL_STATE_FIELDS})
+        return mirror
+
+    def build_mirror(
+        primary: JsonDict, original: object, sdk: Optional[JsonDict], sdk_original_record: Optional[JsonDict],
+    ) -> JsonDict:
+        mirror = written_keys(primary, sdk)
+        if mirrors_write and isinstance(original, dict) and sdk_original_record is not None:
+            sdk_selected = get_original_rownd_user_id(sdk_original_record) == sdk_user_id
+            written_selected = get_original_rownd_user_id({"original_rownd_user": original}) == sdk_user_id
             # A selected original shadows an unselected one, as in compatibility reads.
             if written_selected or not sdk_selected:
                 sdk_original = (
-                    as_json_dict(sdk_metadata.get("original_rownd_user"))
+                    as_json_dict(sdk_original_record.get("original_rownd_user"))
                     if sdk_selected or not written_selected else {}
                 )
                 mirror["original_rownd_user"] = rownd_compatibility.canonical_original_rownd_user(
-                    merge_missing_values(original_rownd_user, sdk_original)
+                    merge_missing_values(original, sdk_original)
                 )
-    if mirrors_authority:
-        # A write that already needs a PUT can include authority without another read.
-        if not mirror and sdk_metadata is None:
-            sdk_metadata = await get_raw_user_metadata(sdk_user_id, user_context)
-        mirror["rownd_profile_authoritative_fields"] = primary_metadata.get(
-            "rownd_profile_authoritative_fields"
-        )
-        # The view takes authoritative values from the primary alone, and a write can
-        # establish authority without carrying the value (e.g. dropped activity keys).
-        for key in rownd_compatibility.get_authoritative_profile_fields(primary_metadata):
-            if key in mirror or rownd_compatibility.is_canonical_reserved_metadata_key(key):
-                continue
-            if key not in primary_metadata:
-                mirror[key] = None
-                continue
-            value = primary_metadata[key]
-            # Core cannot store a top-level null; leave it to the offline copy's refusal.
-            if value is not None:
-                mirror[key] = value
-    if sdk_metadata is not None:
-        mirror = {
+        if mirrors_authority:
+            mirror["rownd_profile_authoritative_fields"] = primary.get("rownd_profile_authoritative_fields")
+            # The view takes authoritative values from the primary alone, and a write can
+            # establish authority without carrying the value (e.g. dropped activity keys).
+            for key in rownd_compatibility.get_authoritative_profile_fields(primary):
+                if rownd_compatibility.is_canonical_reserved_metadata_key(key):
+                    continue
+                if key not in primary or primary[key] is not None:
+                    mirror[key] = primary.get(key)
+        if sdk is None:
+            return mirror
+        return {
             key: value for key, value in mirror.items()
-            if (key in sdk_metadata if value is None else not json_values_equal(value, sdk_metadata.get(key)))
+            if (key in sdk if value is None else not json_values_equal(value, sdk.get(key)))
         }
-    if mirror:
-        await usermetadata_asyncio.update_user_metadata(sdk_user_id, mirror, user_context)
+
+    # A write that already needs a PUT can include authority without another read.
+    if sdk_metadata is None and (
+        isinstance(original_rownd_user, dict) or not written_keys(primary_metadata, None)
+    ):
+        sdk_metadata = await get_raw_user_metadata(sdk_user_id, user_context)
+    mirror = build_mirror(primary_metadata, original_rownd_user, sdk_metadata, sdk_metadata)
+    if not mirror and sdk_metadata_predates_write:
+        sdk_metadata = await reread_user_metadata(sdk_user_id, user_context)
+        mirror = build_mirror(primary_metadata, original_rownd_user, sdk_metadata, sdk_metadata)
+    if not mirror:
+        return
+
+    original = original_rownd_user
+    for _ in range(_MAX_MIRROR_WRITES):
+        written = await usermetadata_asyncio.update_user_metadata(sdk_user_id, mirror, user_context)
+        if not mirrors_authority:
+            return
+        # Keep checking every key written here, even if the primary stops claiming authority over it.
+        keys.update(mirror)
+        primary = await reread_user_metadata(primary_user_id, user_context)
+        if isinstance(original, dict):
+            # An original written to a linked record cannot be checked against the primary.
+            original = primary.get("original_rownd_user") if written_user_id == primary_user_id else None
+        # Repairs merge with the original found before this mirror, because merging with the
+        # one it wrote could restore members the primary has since dropped.
+        if "original_rownd_user" not in mirror:
+            sdk_metadata = written.metadata
+        mirror = build_mirror(primary, original, written.metadata, sdk_metadata)
+        if "original_rownd_user" in mirror:
+            # Sign-ins can add variants directly to the SDK record's original; keep them.
+            current = await reread_user_metadata(sdk_user_id, user_context)
+            if not json_values_equal(
+                current.get("original_rownd_user"), written.metadata.get("original_rownd_user")
+            ):
+                sdk_metadata = current
+            mirror = build_mirror(primary, original, current, sdk_metadata)
+        if not mirror:
+            return
+    _logger.warning(
+        "RowndMigrationPlugin: dual-write mirror kept racing other writes; "
+        "owner is left for a later write or the final canonical check."
+    )
 
 
 async def update_canonical_presentation_metadata(
@@ -1683,6 +1754,7 @@ async def update_primary_user_metadata(
             updates_email_state=updates_email_state,
             original_rownd_user=updates.get("original_rownd_user"),
             sdk_metadata=alias if user.id == mapping.external_user_id else None,
+            sdk_metadata_predates_write=True,
         )
     return user.id if user else user_id
 
@@ -2051,7 +2123,7 @@ async def record_rownd_app_variant_for_user(
     )
     app_variants = rownd_compatibility.get_string_list(overlay.get(tenant_id, legacy))
 
-    async def mirror_variant(written: JsonDict) -> None:
+    async def mirror_variant(written: JsonDict, *, sdk_metadata_predates_write: bool = False) -> None:
         if config.metadata_mode != "dual-write" or inspection is None:
             return
         user = cast(Optional[User], inspection["user"])
@@ -2065,6 +2137,7 @@ async def record_rownd_app_variant_for_user(
             metadata_user_id, operation_context,
             original_rownd_user=written_original if isinstance(written_original.get("data"), dict) else None,
             sdk_metadata=written if user.id == metadata_user_id else inspection["sdk_metadata"],
+            sdk_metadata_predates_write=sdk_metadata_predates_write,
         )
 
     if app_variant_id in app_variants:
@@ -2098,7 +2171,10 @@ async def record_rownd_app_variant_for_user(
         operation_context,
     )
     if config.metadata_mode == "dual-write":
-        await mirror_variant(result.metadata)
+        await mirror_variant(
+            result.metadata,
+            sdk_metadata_predates_write=inspection is not None and metadata_user_id == inspection["primary_user_id"],
+        )
 
 
 _BULK_IMPORT_TOTAL_TIMEOUT_SECONDS = 15.0
@@ -4574,15 +4650,28 @@ async def complete_pending_email_verification(
                 for key in ("original_rownd_user", *PRESENTATION_EMAIL_STATE_FIELDS)
             }
         # Unchanged top-level nulls are values, not metadata-patch deletion requests.
-        await update_primary_user_metadata(
-            user_id,
-            {
-                key: value
-                for key, value in updated_metadata.items()
-                if key not in target_metadata or not json_values_equal(value, target_metadata[key])
-            },
-            user_context,
-        )
+        try:
+            await update_primary_user_metadata(
+                user_id,
+                {
+                    key: value
+                    for key, value in updated_metadata.items()
+                    if key not in target_metadata or not json_values_equal(value, target_metadata[key])
+                },
+                user_context,
+            )
+        except Exception:
+            # The mirror can fail after the primary was written. Rolling back the credential
+            # would then leave the records selecting a deleted method, so roll back only
+            # when a fresh read confirms the primary is unchanged.
+            if previous_presentation is not None:
+                completion_phase = "COMMITTING"
+                with suppress(Exception):
+                    if json_values_equal(
+                        await reread_user_metadata(primary_metadata_user_id, user_context), target_metadata
+                    ):
+                        completion_phase = "PREPARING"
+            raise
         if canonical:
             previous_presentation = await publish_verified_email_presentation_metadata(
                 user_id, normalized_email, canonical_email_recipe_user_id, tenant_id, user_context,

@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import DEFAULT, AsyncMock
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -866,7 +866,8 @@ async def _start_email_change(
 @pytest.mark.parametrize(("mode", "interruption"), [
     ("canonical", None), ("dual-write", None), ("canonical", "session"),
     ("dual-write", "session"), ("canonical", "publication"), ("dual-write", "json-types"),
-    ("dual-write", "reconcile-json-types"),
+    ("dual-write", "reconcile-json-types"), ("dual-write", "mirror-check"),
+    ("dual-write", "mirror-put"), ("dual-write", "primary-put"),
 ])
 async def test_mapped_email_change_publishes_to_sdk_record(core_url, rownd_client, mode, interruption, monkeypatch):
     from test_disconnect_policy_integration import _email_sign_in
@@ -879,7 +880,9 @@ async def test_mapped_email_change_publishes_to_sdk_record(core_url, rownd_clien
             email_verification_links=verification_links, raise_server_exceptions=True,
             plugin_config={
                 "metadata_mode": mode, "disable_rownd_user_migration": True,
-                "email_change": {"retirement_mode": "observe" if interruption in {"session", "json-types"} else "enforce"},
+                "email_change": {"retirement_mode": "observe" if interruption in {
+                    "session", "json-types", "mirror-check", "mirror-put", "primary-put",
+                } else "enforce"},
                 "connected_sign_in_methods": {"enabled": mode == "canonical"},
             },
         )
@@ -920,6 +923,23 @@ async def test_mapped_email_change_publishes_to_sdk_record(core_url, rownd_clien
         if interruption == "publication":
             publish = AsyncMock(side_effect=RuntimeError("test publication failure"))
             fault.setattr(repository, "publish_verified_email_presentation_metadata", publish)
+        if interruption == "mirror-check":
+            reread = repository.reread_user_metadata
+            fault.setattr(repository, "reread_user_metadata", AsyncMock(
+                side_effect=[RuntimeError("test mirror check failure"), *[DEFAULT] * 10], wraps=reread,
+            ))
+        if interruption in {"mirror-put", "primary-put"}:
+            put = repository.usermetadata_asyncio.update_user_metadata
+            failed = False
+
+            async def fail_once(selector, patch, user_context=None):
+                nonlocal failed
+                if not failed and selector == (sdk if interruption == "mirror-put" else native):
+                    failed = True
+                    raise RuntimeError("test metadata write failure")
+                return await put(selector, patch, user_context)
+
+            fault.setattr(repository.usermetadata_asyncio, "update_user_metadata", fail_once)
         if interruption == "json-types":
             build = repository.build_verified_email_metadata
             fault.setattr(repository, "build_verified_email_metadata", lambda *args, **kwargs: {
@@ -978,6 +998,30 @@ async def test_mapped_email_change_publishes_to_sdk_record(core_url, rownd_clien
         assert current is not None and old_email not in current.emails
         relogin = await _email_sign_in(client, new_email)
         assert relogin.json()["status"] == "OK", relogin.text
+        return
+    if interruption in {"mirror-check", "mirror-put", "primary-put"}:
+        assert verified.json()["status"] == "GENERAL_ERROR", verified.text
+        assert interruption == "primary-put" or not verified.headers.get("st-access-token")
+        current = await get_user(sdk)
+        assert current is not None
+        methods = {method.recipe_user_id.get_as_string(): method.email for method in current.login_methods}
+        primary = (await metadata.get_user_metadata(native)).metadata
+        stored = (await metadata.get_user_metadata(sdk)).metadata
+        # Neither record may select a method the failure removed.
+        selected = [methods[record["rownd_email_recipe_user_ids"]["public"]] for record in (primary, stored)]
+        assert primary["rownd_pending_verification"] == []
+        if interruption == "primary-put":
+            assert list(methods.values()) == [old_email]
+            assert selected == [old_email, old_email]
+            return
+        assert set(methods.values()) == {old_email, new_email}
+        assert selected == [new_email, new_email if interruption == "mirror-check" else old_email]
+        relogin = await _email_sign_in(client, new_email)
+        assert relogin.json()["status"] == "OK", relogin.text
+        # Any later email write mirrors the selectors again.
+        await repository.update_primary_user_metadata(sdk, {"rownd_pending_verification": []}, {})
+        repaired = (await metadata.get_user_metadata(sdk)).metadata
+        assert repaired["rownd_email_recipe_user_ids"] == primary["rownd_email_recipe_user_ids"]
         return
     if interruption == "session":
         assert verified.json()["status"] == "GENERAL_ERROR", verified.text
