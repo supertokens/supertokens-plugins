@@ -85,7 +85,7 @@ from supertokens_python.recipe.thirdparty.provider import Provider, RedirectUriI
 from supertokens_python.recipe.thirdparty.types import RawUserInfoFromProvider, UserInfo
 from supertokens_python.types import RecipeUserId, User
 from supertokens_python.types.auth_utils import LinkingToSessionUserFailedError
-from supertokens_python.types.base import UserContext
+from supertokens_python.types.base import AccountInfoInput, UserContext
 from supertokens_python.types.recipe import BaseAPIInterface, BaseRecipeInterface
 from supertokens_python.types.response import GeneralErrorResponse
 from supertokens_python.utils import get_timestamp_ms
@@ -1402,6 +1402,7 @@ def _passwordless_api_override(config: RowndPluginConfig):
                 user_snapshot = getattr(result, "user", None)
                 user_id = getattr(user_snapshot, "id", None)
                 returned_session = getattr(result, "session", None)
+                validated_sdk_metadata = None
                 if request_config.email_change.get("retirement_mode", "enforce") in {"guard", "enforce"}:
                     marker = context.get("rowndPasswordlessConsumePostcheck")
                     marker_valid = (
@@ -1450,6 +1451,12 @@ def _passwordless_api_override(config: RowndPluginConfig):
                             if marker_valid and checked_marker.email is not None:
                                 # Recheck after session creation: a concurrent promotion may
                                 # have committed between the recipe check and token minting.
+                                issuance = (
+                                    get_operation(context, PASSWORDLESS_ISSUANCE, PasswordlessIssuance)
+                                    if request_config.metadata_mode == "canonical" and app_variant_id else None
+                                )
+                                if issuance:
+                                    issuance.inspections = None
                                 authorization = (
                                     await supertokens_repository.authorize_passwordless_email(
                                         tenant_id,
@@ -1460,6 +1467,10 @@ def _passwordless_api_override(config: RowndPluginConfig):
                                     )
                                 )
                                 marker_valid = authorization.allowed
+                                if marker_valid and issuance and issuance.inspections:
+                                    validated = issuance.inspections.get(checked_user_id)
+                                    if validated:
+                                        validated_sdk_metadata = validated["sdk_metadata"]
                         except Exception:
                             marker_valid = False
                     if not marker_valid:
@@ -1514,6 +1525,7 @@ def _passwordless_api_override(config: RowndPluginConfig):
                     await record_rownd_app_variant_for_user(
                         request_config, user_id, app_variant_id, context,
                         user_snapshot=user_snapshot, tenant_id=tenant_id,
+                        validated_sdk_metadata=validated_sdk_metadata,
                     )
                     if returned_session is not None:
                         async def inspect_policy(presence: PolicyPresence) -> None:
@@ -2578,6 +2590,21 @@ def _accountlinking_function_override(config: RowndPluginConfig):
         original_link = original.link_accounts
         original_delete = original.delete_user
         original_get_user = original.get_user
+        original_list = original.list_users_by_account_info
+
+        async def list_users_by_account_info(
+            tenant_id: str, account_info: AccountInfoInput, do_union_of_account_info: bool, user_context: UserContext,
+        ):
+            # Match the SDK preflight cache key only for a single provider subject.
+            provider = account_info.third_party
+            operation = get_operation(user_context, THIRD_PARTY_AUTHENTICATION, ThirdPartyOperation)
+            if (
+                provider and account_info.email is None and account_info.phone_number is None and account_info.webauthn is None
+                and operation and operation.checked_identity == (tenant_id, provider.id, provider.user_id)
+                and not reconnect_authorization(user_context)
+            ):
+                do_union_of_account_info = True
+            return await original_list(tenant_id, account_info, do_union_of_account_info, user_context)
 
         async def get_user_snapshot(user_id: str, user_context: UserContext):
             user = await original_get_user(user_id, user_context)
@@ -2684,6 +2711,7 @@ def _accountlinking_function_override(config: RowndPluginConfig):
         original.link_accounts = link_accounts
         original.delete_user = delete_user
         original.get_user = get_user_snapshot
+        original.list_users_by_account_info = list_users_by_account_info
         return original
 
     return override

@@ -21,6 +21,7 @@ from supertokens_python.recipe.session.recipe import SessionRecipe
 from supertokens_python.recipe.session.recipe_implementation import RecipeImplementation
 from supertokens_python.recipe.thirdparty import asyncio as thirdparty
 from supertokens_python.recipe.thirdparty.interfaces import ManuallyCreateOrUpdateUserOkResult
+from supertokens_python.recipe.thirdparty.recipe import ThirdPartyRecipe
 from supertokens_python.recipe.thirdparty.types import ThirdPartyInfo
 from supertokens_python.recipe.usermetadata import asyncio as metadata
 from supertokens_python.types.base import AccountInfoInput
@@ -371,6 +372,27 @@ async def test_standalone_reconnect_candidate(connected_account, standalone):
         users = await _subject_users(subject)
         assert [user.id for user in users] == [alias]
         assert "standalone" not in (await metadata.get_user_metadata(alias)).metadata
+
+
+async def test_reconnect_refuses_subject_claimed_by_another_primary_after_preflight(connected_account, monkeypatch):
+    client, _, alias, email, _, _, _ = connected_account
+    marker, headers = await _disconnect_and_sign_in(client, alias, email)
+    implementation = ThirdPartyRecipe.get_instance().recipe_implementation
+    sign_in_up = implementation.sign_in_up
+    subject = _subject(alias)
+    claimed = []
+
+    async def claim_before_sign_in(**kwargs):
+        other = await thirdparty.manually_create_or_update_user("public", "google", subject, kwargs["email"], True)
+        assert isinstance(other, ManuallyCreateOrUpdateUserOkResult)
+        assert (await linking.create_primary_user(other.recipe_user_id)).status == "OK"
+        claimed.append(other.user.id)
+        return await sign_in_up(**kwargs)
+
+    monkeypatch.setattr(implementation, "sign_in_up", claim_before_sign_in)
+    _denied(_google(client, headers, marker=marker), "SIGN_IN_METHOD_RECONNECT_CONFLICT")
+    assert len(claimed) == 1 and claimed[0] != alias
+    assert [user.id for user in await _subject_users(subject)] == claimed
 
 
 async def test_reconnect_cannot_link_to_another_primary_with_the_provider_email(connected_account):

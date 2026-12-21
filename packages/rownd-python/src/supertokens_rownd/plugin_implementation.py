@@ -43,6 +43,7 @@ from .migration_authority import (
     assert_source_not_superseded_in_phase,
     has_authenticated_source,
 )
+from .profile_read import ProfileReadOperation
 from .rownd_repository import (
     RowndAPIError,
     RowndAPIErrorReason,
@@ -921,7 +922,9 @@ async def handle_get_user_meta(
 ) -> BaseResponse:
     session = require_session(session)
     user_id = session.get_user_id(user_context)
-    inspection = await repository.inspect_user_presentation_metadata(user_id, user_context)
+    inspection = await repository.inspect_user_presentation_metadata(
+        user_id, user_context, operation=ProfileReadOperation(),
+    )
     metadata = cast(JsonDict, inspection["combined_metadata"])
     return utils.json_response(
         response,

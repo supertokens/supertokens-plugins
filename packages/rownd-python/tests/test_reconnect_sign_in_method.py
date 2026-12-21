@@ -184,7 +184,9 @@ async def test_link_hooks_grant_only_the_authorized_primary_and_recipe(authoriza
     assert isinstance(await link(info, authorization.user, authorization.session, "public", context), ShouldNotAutomaticallyLink)
     original = AsyncMock()
     functions = plugin._accountlinking_function_override(authorization.config)(
-        cast(Any, SimpleNamespace(link_accounts=original, delete_user=AsyncMock(), get_user=AsyncMock())),
+        cast(Any, SimpleNamespace(
+            link_accounts=original, delete_user=AsyncMock(), get_user=AsyncMock(), list_users_by_account_info=AsyncMock(),
+        )),
     )
     for user_id, recipe_id in (("other", "candidate"), ("alias", "other")):
         with pytest.raises(DisconnectedSignInMethodError):

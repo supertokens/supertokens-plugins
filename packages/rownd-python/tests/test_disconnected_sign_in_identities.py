@@ -302,7 +302,7 @@ async def test_phone_passwordless_cannot_link_detached_anchor_with_policy(store,
     rows, _, _ = store
     rows[OWNER] = {NODE_INTENT_KEY: NODE_INTENT}
     original_link = AsyncMock()
-    original = SimpleNamespace(link_accounts=original_link, delete_user=None, get_user=None)
+    original = SimpleNamespace(link_accounts=original_link, delete_user=None, get_user=None, list_users_by_account_info=None)
     wrapped = plugin._accountlinking_function_override(RowndPluginConfig())(cast(Any, original))
     with pytest.raises(DisconnectedSignInMethodError) as error:
         await wrapped.link_accounts(
