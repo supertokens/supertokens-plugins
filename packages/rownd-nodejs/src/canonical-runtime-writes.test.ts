@@ -106,7 +106,7 @@ describe("canonical presentation runtime writes", () => {
       return [ownerId, sdkId, ...methods.map((entry) => entry.recipeUserId.getAsString())].includes(id) ? user() : undefined;
     });
     vi.spyOn(SuperTokens, "getUserIdMapping").mockImplementation(async ({ userId, userIdType }) =>
-      mapped && userId === (userIdType === "EXTERNAL" ? sdkId : ownerId)
+      mapped && ((userIdType !== "SUPERTOKENS" && userId === sdkId) || (userIdType !== "EXTERNAL" && userId === ownerId))
         ? { status: "OK", superTokensUserId: ownerId, externalUserId: sdkId, externalUserIdInfo: undefined }
         : { status: "UNKNOWN_MAPPING_ERROR" });
     vi.spyOn(UserMetadata, "getUserMetadata").mockImplementation(async (id) => ({
@@ -287,6 +287,22 @@ describe("canonical presentation runtime writes", () => {
         preserved: "Canonical", "rownd:app_variants": scope === (tenant ?? "public") ? ["existing", "added"] : ["existing"],
       });
     }
+  });
+
+  it("does not restore membership removed after passwordless validation", async () => {
+    const validatedSdkMetadata = canonical();
+    records.set(sdkId, { ...validatedSdkMetadata, [ROWND_APP_VARIANTS_KEY]: { public: [] } });
+    await recordRowndAppVariantForUser(sdkId, "existing", {}, "public", { userSnapshot: user(), validatedSdkMetadata });
+    expect(UserMetadata.getUserMetadata).not.toHaveBeenCalled();
+    expect(UserMetadata.updateUserMetadata).not.toHaveBeenCalled();
+    expect(canonical()[ROWND_APP_VARIANTS_KEY]).toEqual({ public: [] });
+  });
+
+  it("does not replace another tenant's concurrent variant with a validation snapshot", async () => {
+    const validatedSdkMetadata = canonical();
+    records.set(sdkId, { ...validatedSdkMetadata, [ROWND_APP_VARIANTS_KEY]: { other: ["concurrent"] } });
+    await recordRowndAppVariantForUser(sdkId, "added", {}, "public", { userSnapshot: user(), validatedSdkMetadata });
+    expect(canonical()[ROWND_APP_VARIANTS_KEY]).toEqual({ public: ["existing", "added"], other: ["concurrent"] });
   });
 
   it.each([undefined, "other"])("does not write an existing variant (tenant=%s)", async (tenant) => {

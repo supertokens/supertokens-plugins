@@ -28,7 +28,7 @@ import type {
 } from "./types";
 import type { JsonRecord, JsonValue } from "./utils";
 import { clearSuperTokensCoreCallCache, getStringList, isJsonRecord } from "./utils";
-import { invalidateReconciliationReads } from "./reconciliation-reads";
+import { hasReconciliationReads, invalidateReconciliationReads } from "./reconciliation-reads";
 import { readOwnerPlanCheckpoint } from "./migration-owner-plan";
 import { RowndEmailChangeError, RowndMigrationPolicyError, RowndPluginError } from "./errors";
 import { isSignInMethodOperationalMetadataKey } from "./disconnected-sign-in-identities";
@@ -356,21 +356,13 @@ async function getPrimaryUserMapping(
   userContext?: Record<string, any>,
   read: ProfileReader = (_kind, _key, load) => load(),
 ) {
-  const internalMapping = await read("mapping", JSON.stringify(["SUPERTOKENS", userId]), () => SuperTokens.getUserIdMapping({
-    userId,
-    userIdType: "SUPERTOKENS",
-    userContext,
-  }));
-  if (internalMapping.status === "OK") {
-    return internalMapping;
-  }
-
-  const externalMapping = await read("mapping", JSON.stringify(["EXTERNAL", userId]), () => SuperTokens.getUserIdMapping({
-    userId,
-    userIdType: "EXTERNAL",
-    userContext,
-  }));
-  return externalMapping.status === "OK" ? externalMapping : undefined;
+  const lookup = (userIdType: "SUPERTOKENS" | "EXTERNAL" | "ANY") =>
+    read("mapping", JSON.stringify([userIdType, userId]), () => SuperTokens.getUserIdMapping({ userId, userIdType, userContext }));
+  // Reconciliation already caches directional proofs. ANY is only for record discovery.
+  const reconciling = hasReconciliationReads();
+  const first = await lookup(reconciling ? "SUPERTOKENS" : "ANY");
+  const mapping = reconciling && first.status !== "OK" ? await lookup("EXTERNAL") : first;
+  return mapping.status === "OK" ? mapping : undefined;
 }
 
 function getMappedEmailPointerFallback(
@@ -775,7 +767,7 @@ export async function updateUserPresentationMetadata(
   // Core merges top-level keys atomically: independent edits must not replace a shared authority array.
   for (const field of profileFields) updates[`${ROWND_PROFILE_AUTHORITY_PREFIX}${field}`] = true;
   const result = await UserMetadata.updateUserMetadata(user.id, updates as JSONObject, userContext);
-  return { primaryUserId: user.id, sdkUserId: user.id, metadata: result.metadata as RowndMetadata };
+  return { user, primaryUserId: user.id, sdkUserId: user.id, metadata: result.metadata as RowndMetadata };
 }
 
 export async function updatePrimaryUserMetadata(

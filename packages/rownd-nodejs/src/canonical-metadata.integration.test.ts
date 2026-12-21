@@ -612,12 +612,12 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
   }
 
   it.each([
-    { mode: "compatibility", recipe: "passwordless", variant: "existing", userReads: 2, mappings: 6, metadataReads: 7 },
-    { mode: "compatibility", recipe: "passwordless", variant: "added", userReads: 3, mappings: 8, metadataReads: 9 },
-    { mode: "compatibility", recipe: "thirdparty", variant: "existing", userReads: 2, mappings: 4, metadataReads: 5 },
-    { mode: "compatibility", recipe: "thirdparty", variant: "added", userReads: 3, mappings: 6, metadataReads: 7 },
-    { mode: "canonical", recipe: "passwordless", variant: "existing", userReads: 2, mappings: 4, metadataReads: 6 },
-    { mode: "canonical", recipe: "passwordless", variant: "added", userReads: 2, mappings: 4, metadataReads: 7 },
+    { mode: "compatibility", recipe: "passwordless", variant: "existing", userReads: 2, mappings: 3, metadataReads: 7 },
+    { mode: "compatibility", recipe: "passwordless", variant: "added", userReads: 3, mappings: 4, metadataReads: 9 },
+    { mode: "compatibility", recipe: "thirdparty", variant: "existing", userReads: 2, mappings: 2, metadataReads: 5 },
+    { mode: "compatibility", recipe: "thirdparty", variant: "added", userReads: 3, mappings: 3, metadataReads: 7 },
+    { mode: "canonical", recipe: "passwordless", variant: "existing", userReads: 2, mappings: 2, metadataReads: 5 },
+    { mode: "canonical", recipe: "passwordless", variant: "added", userReads: 2, mappings: 2, metadataReads: 7 },
     { mode: "canonical", recipe: "thirdparty", variant: "existing", userReads: 1, mappings: 0, metadataReads: 2 },
     { mode: "canonical", recipe: "thirdparty", variant: "added", userReads: 1, mappings: 0, metadataReads: 3 },
   ] as const)("budgets $recipe sign-in with $variant variant in $mode mode", async ({ mode, recipe, variant, userReads, mappings, metadataReads }) => {
@@ -672,7 +672,7 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
     expect(createIndex).toBeGreaterThan(authIndex);
     expect(calls[createIndex]?.body).toMatchObject({ userDataInJWT: { rownd_session_authentication: "authenticated" } });
     expect(calls.slice(authIndex + 1, createIndex).filter(({ url }) => new URL(url).pathname === "/recipe/userid/map")
-      .map(({ params }) => params?.userIdType)).toEqual(canonical ? [] : ["SUPERTOKENS", "EXTERNAL"]);
+      .map(({ params }) => params?.userIdType)).toEqual(canonical ? [] : ["ANY"]);
     const stored = (await UserMetadata.getUserMetadata(sdkId)).metadata;
     const variants = write ? ["existing", "added"] : ["existing"];
     expect(stored).toMatchObject({ original_rownd_user: { attributes: {
@@ -682,7 +682,7 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
 
     expect(countCoreCalls(calls)).toEqual({
       "GET /public/recipe/multitenancy/tenant/v2": 1,
-      "GET /public/users/by-accountinfo": passwordless ? 2 : canonical ? 4 : 5,
+      "GET /public/users/by-accountinfo": passwordless ? 2 : canonical ? 3 : 4,
       "GET /recipe/user/email/verify": 1,
       "GET /user/id": userReads,
       "GET /recipe/user/metadata": metadataReads,
@@ -709,9 +709,8 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
       .toEqual(["/recipe/session/verify", "/user/id", "/user/id"]);
     expect(countCoreCalls(calls)).toEqual({
       "POST /recipe/session/verify": 1,
-      "GET /user/id": 3,
-      "GET /recipe/user/metadata": mode === "canonical" ? 1 : 3,
-      ...(mode !== "canonical" ? { "GET /recipe/userid/map": 4 } : {}),
+      "GET /user/id": mode === "canonical" ? 2 : 3,
+      ...(mode !== "canonical" ? { "GET /recipe/userid/map": 2, "GET /recipe/user/metadata": 3 } : {}),
       // Dual-write mirrors the mapped owner's edit to its SDK-visible record.
       "PUT /recipe/user/metadata": mode === "dual-write" ? 2 : 1,
     });
@@ -1165,6 +1164,8 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
     await migrate(rowndId);
     const counts = countCoreCalls(coreCalls.slice(start));
     console.info("completed-owner migration Core calls", JSON.stringify({ mode, counts }));
+    expect(Object.values(counts).reduce((sum, count) => sum + count, 0))
+      .toBe({ compatibility: 17, "dual-write": 21, canonical: 15 }[mode]);
     expect(counts).not.toHaveProperty("PUT /recipe/user/metadata");
   }, 60_000);
 

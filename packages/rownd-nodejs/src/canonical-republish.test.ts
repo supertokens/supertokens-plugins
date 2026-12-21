@@ -117,7 +117,7 @@ describe("dual-write canonical republish", () => {
     vi.spyOn(SuperTokens, "getUser").mockImplementation(async (id) =>
       [user.id, ...user.loginMethods.map((entry) => entry.recipeUserId.getAsString())].includes(id) ? user : undefined);
     vi.spyOn(SuperTokens, "getUserIdMapping").mockImplementation(async ({ userId, userIdType }) =>
-      mapped && ((userIdType === "SUPERTOKENS" && userId === internalId) || (userIdType === "EXTERNAL" && userId === externalId))
+      mapped && ((userIdType !== "EXTERNAL" && userId === internalId) || (userIdType !== "SUPERTOKENS" && userId === externalId))
         ? { status: "OK", superTokensUserId: internalId, externalUserId: externalId, externalUserIdInfo: undefined }
         : { status: "UNKNOWN_MAPPING_ERROR" });
     vi.spyOn(UserMetadata, "getUserMetadata").mockImplementation(async (id) => ({

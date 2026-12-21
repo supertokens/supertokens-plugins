@@ -735,7 +735,7 @@ describe("rownd-nodejs plugin", () => {
       const preparation = await prepareEmailForPasswordlessAuth({ email, tenantId: "public", reconcileTarget: true });
       expect(await doesRowndAccountInfoExist({ email, tenantId: "public",
         snapshot: "snapshot" in preparation ? preparation.snapshot : undefined })).toBe(true);
-      expect([list.mock.calls.length, mapping.mock.calls.length, metadata.mock.calls.length]).toEqual([1, 2, 1]);
+      expect([list.mock.calls.length, mapping.mock.calls.length, metadata.mock.calls.length]).toEqual([1, 1, 1]);
     });
     it.each(["passwordless", "verified-provider"])("avoids historical reads during normal %s consume preparation", async (kind) => {
       const email = "normal@example.com";
@@ -3019,7 +3019,7 @@ describe("rownd-nodejs plugin", () => {
       expect(SuperTokens.listUsersByAccountInfo).toHaveBeenCalledWith(
         "tenant-a",
         { email: "missing@example.com" },
-        true,
+        false,
         {},
       );
       expect(originalCreateCodePOST).not.toHaveBeenCalled();

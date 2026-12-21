@@ -253,6 +253,34 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     await checkPackedPlugin({ body, expectedUserId: f.rowndId });
   });
 
+  it("refuses reconnect if another primary claims the subject after preflight", async () => {
+    const f = await fixture();
+    const reconnect = await disconnect(f);
+    const retained = await emailSignIn(f.email);
+    const recipe = ThirdPartyRecipe.getInstanceOrThrowError().recipeInterfaceImpl;
+    const signIn = recipe.signInUp.bind(recipe);
+    let owner: string | undefined;
+    const claim = vi.spyOn(recipe, "signInUp").mockImplementationOnce(async (input) => {
+      const other = await ThirdParty.manuallyCreateOrUpdateUser("public", "google", f.subject, f.oldEmail, true);
+      if (other.status !== "OK") throw new Error("Provider seed failed");
+      expect(await AccountLinking.createPrimaryUser(other.recipeUserId)).toMatchObject({ status: "OK" });
+      owner = other.user.id;
+      return signIn(input);
+    });
+    try {
+      const response = await googleSignIn(f, retained.token, { reconnect, fdi: "3.1" });
+      expect(await response.json()).toEqual(reason("SIGN_IN_METHOD_RECONNECT_CONFLICT"));
+      expect(response.headers.has("st-access-token")).toBe(false);
+      expect(response.headers.has("st-refresh-token")).toBe(false);
+      expect(owner).toBeDefined();
+      expect(owner).not.toBe(f.rowndId);
+      const users = await SuperTokens.listUsersByAccountInfo("public", { thirdParty: { id: "google", userId: f.subject } }, false);
+      expect(users.map(({ id }) => id)).toEqual([owner]);
+    } finally {
+      claim.mockRestore();
+    }
+  });
+
   it("only reconnects marked requests for the exact subject with the owner's fresh passwordless receipt", async () => {
     const f = await fixture();
     const reconnect = await disconnect(f);

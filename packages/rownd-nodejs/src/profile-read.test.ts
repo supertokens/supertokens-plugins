@@ -40,11 +40,11 @@ describe("profile read budgets and activity contracts", () => {
     const profile = await getUserById("owner", "public", {}, { includeActivity: true, recordEvent });
     expect(profile.meta.last_active).toBe(new Date(2000).toISOString());
     expect(events[0]).toMatchObject({ profileMode: "active-sessions", profileFallbackReason: "none" });
-    expect(events[0]?.sdkCalls).toEqual({ user: 1, mapping: 2, metadata: 1, sessionList: 1, sessionDetail: count });
+    expect(events[0]?.sdkCalls).toEqual({ user: 1, mapping: 1, metadata: 1, sessionList: 1, sessionDetail: count });
     expectCountsMatchSdk(events[0]!);
   });
 
-  it.each([1, 5, 20])("defaults to four calls and null activity with %s sessions", async (count) => {
+  it.each([1, 5, 20])("defaults to three calls and null activity with %s sessions", async (count) => {
     vi.mocked(Session.getAllSessionHandlesForUser).mockResolvedValue(Array.from({ length: count }, (_, i) => String(i)));
     vi.mocked(UserMetadata.getUserMetadata).mockResolvedValue({ status: "OK", metadata: {
       last_sign_in: "stale", last_active: "stale", last_sign_in_method: "stale",
@@ -55,7 +55,7 @@ describe("profile read budgets and activity contracts", () => {
     expect(profile.meta.last_sign_in_method).toBeNull();
     expect(events[0]).toMatchObject({ profileMode: "profile", profileFallbackReason: "activity_not_requested" });
     expect(profile.meta.created).toBe(new Date(1000).toISOString());
-    expect(events[0]?.sdkCalls).toEqual({ user: 1, mapping: 2, metadata: 1, sessionList: 0, sessionDetail: 0 });
+    expect(events[0]?.sdkCalls).toEqual({ user: 1, mapping: 1, metadata: 1, sessionList: 0, sessionDetail: 0 });
     expect(Session.getAllSessionHandlesForUser).not.toHaveBeenCalled();
     expect(Session.getSessionInformation).not.toHaveBeenCalled();
     expectCountsMatchSdk(events[0]!);
@@ -65,21 +65,21 @@ describe("profile read budgets and activity contracts", () => {
     vi.mocked(SuperTokens.getUser).mockResolvedValue({ ...user, id: "alias", loginMethods: [
       ...user.loginMethods, { ...user.loginMethods[0]!, recipeUserId: SuperTokens.convertToRecipeUserId("linked") },
     ] });
-    vi.mocked(SuperTokens.getUserIdMapping).mockImplementation(async ({ userIdType }) => userIdType === "EXTERNAL"
+    vi.mocked(SuperTokens.getUserIdMapping).mockImplementation(async ({ userIdType }) => userIdType === "ANY"
       ? { status: "OK", superTokensUserId: "owner", externalUserId: "alias" } : { status: "UNKNOWN_MAPPING_ERROR" });
     vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (id) => ({ status: "OK", metadata:
       id === "owner" ? { first_name: "Canonical" } : { first_name: "Alias", custom: id } }));
     const result = await getUserById("alias", "public", {}, { recordEvent });
     expect(result.data.first_name).toBe("Canonical");
-    expect(events[0]?.sdkCalls).toEqual({ user: 1, mapping: 2, metadata: 3, sessionList: 0, sessionDetail: 0 });
+    expect(events[0]?.sdkCalls).toEqual({ user: 1, mapping: 1, metadata: 3, sessionList: 0, sessionDetail: 0 });
     expectCountsMatchSdk(events[0]!);
   });
 
-  it("does not perform the external fallback when internal mapping succeeds", async () => {
+  it("uses a single discovery lookup for an internal ID", async () => {
     vi.mocked(SuperTokens.getUserIdMapping).mockResolvedValue({ status: "OK", superTokensUserId: "owner", externalUserId: "alias" });
     await getUserById("owner", "public", {}, { recordEvent });
     expect(events[0]?.sdkCalls).toEqual({ user: 1, mapping: 1, metadata: 2, sessionList: 0, sessionDetail: 0 });
-    expect(SuperTokens.getUserIdMapping).toHaveBeenCalledWith(expect.objectContaining({ userIdType: "SUPERTOKENS" }));
+    expect(SuperTokens.getUserIdMapping).toHaveBeenCalledWith(expect.objectContaining({ userIdType: "ANY" }));
     expectCountsMatchSdk(events[0]!);
   });
 
@@ -124,7 +124,7 @@ describe("profile read budgets and activity contracts", () => {
       id === "retired" ? { rownd_migration_target: "owner", first_name: "Alias" } : {} }));
     const context = {};
     await getUserById("retired", "public", context, { recordEvent });
-    expect(events[0]?.sdkCalls).toEqual({ user: 2, mapping: 2, metadata: 2, sessionList: 0, sessionDetail: 0 });
+    expect(events[0]?.sdkCalls).toEqual({ user: 2, mapping: 1, metadata: 2, sessionList: 0, sessionDetail: 0 });
     expect(vi.mocked(UserMetadata.getUserMetadata).mock.calls.map(([id]) => id)).toEqual(["retired", "owner"]);
     vi.mocked(UserMetadata.getUserMetadata).mockResolvedValue({ status: "OK", metadata: { first_name: "Updated" } });
     expect((await getUserById("owner", "public", context, { recordEvent })).data.first_name).toBe("Updated");

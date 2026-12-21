@@ -132,6 +132,22 @@ describe("profile reads through authenticated middleware", { timeout: 30_000 }, 
     });
   }
 
+  it.each([false, true])("discovers either namespace, preferring the internal mapping on collision (reverse=%s)", async (reverse) => {
+    const create = async () => (await Passwordless.signInUp({ tenantId: "public", email: `${randomUUID()}@example.com` })).user.id;
+    const first = await create();
+    const second = await create();
+    const alias = randomUUID();
+    const internal = { superTokensUserId: first, externalUserId: alias };
+    const external = { superTokensUserId: second, externalUserId: first };
+    for (const pair of reverse ? [external, internal] : [internal, external]) {
+      expect(await SuperTokens.createUserIdMapping({ ...pair, force: true })).toMatchObject({ status: "OK" });
+    }
+    for (const [userId, expected] of [[alias, internal], [second, external], [first, internal]] as const) {
+      expect(await SuperTokens.getUserIdMapping({ userId, userIdType: "ANY" })).toMatchObject({ status: "OK", ...expected });
+    }
+    expect(await SuperTokens.getUserIdMapping({ userId: first, userIdType: "EXTERNAL" })).toMatchObject(external);
+  });
+
   it.each([1, 5, 20])("keeps legacy newest-session activity with %i active sessions", async (count) => {
     const fixture = await seed(count);
     const list = vi.spyOn(Session, "getAllSessionHandlesForUser");

@@ -46,7 +46,7 @@ describe("app variant recording", () => {
     loadMetadata.mockClear();
     vi.spyOn(SuperTokens, "getUser").mockResolvedValue(user);
     vi.spyOn(SuperTokens, "getUserIdMapping").mockImplementation(async ({ userId, userIdType }) =>
-      userId === sdkId && userIdType === "EXTERNAL"
+      userId === sdkId && userIdType === "ANY"
         ? { status: "OK", superTokensUserId: primaryId, externalUserId: sdkId }
         : { status: "UNKNOWN_MAPPING_ERROR" });
     vi.spyOn(UserMetadata, "getUserMetadata").mockImplementation(async (id, context) => {

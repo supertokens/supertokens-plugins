@@ -1327,7 +1327,7 @@ export async function recordRowndAppVariantForUser(
   appVariantId?: string,
   userContext?: JsonRecord,
   tenantId?: string,
-  options?: { userSnapshot?: SuperTokensUser },
+  options?: { userSnapshot?: SuperTokensUser; validatedSdkMetadata?: RowndMetadata },
 ) {
   if (!appVariantId) {
     return;
@@ -1345,6 +1345,10 @@ export async function recordRowndAppVariantForUser(
   let metadata: RowndMetadata;
   let inspection: Awaited<ReturnType<typeof inspectLinkedUserMetadata>> | undefined;
   if (canonical) {
+    // A validated row can prove a no-op, but must never seed a later overlay replacement.
+    const snapshot = options?.validatedSdkMetadata;
+    if (snapshot && options.userSnapshot?.id === userId && !Object.keys(snapshot).some(isSignInMethodOperationalMetadataKey) &&
+      variantState(snapshot, tenantId, pluginConfig).appVariants.includes(appVariantId)) return;
     clearSuperTokensCoreCallCache(operationContext);
     const user = options?.userSnapshot ?? await SuperTokens.getUser(userId, operationContext);
     if (!user) throw new RowndPluginError("ROWND_USER_NOT_FOUND");
@@ -1360,34 +1364,8 @@ export async function recordRowndAppVariantForUser(
       clearSuperTokensCoreCallCache(operationContext);
     }
   }
-  const originalRowndUser: JsonRecord = isJsonRecord(
-    metadata.original_rownd_user,
-  )
-    ? metadata.original_rownd_user
-    : {};
-  const storedAttributes: JsonRecord = isJsonRecord(originalRowndUser.attributes)
-    ? originalRowndUser.attributes
-    : {};
-  // Variants recorded as separate keys may sit on any record the view merges.
-  const attributes = withRecordedAppVariants(storedAttributes,
-    { ...inspection?.combinedMetadata, ...metadata });
-  // Only static tenant configs can fall back to the legacy account-wide list.
-  const tenantKey =
-    tenantId !== undefined && tenantId !== PUBLIC_TENANT_ID
-      ? tenantId
-      : undefined;
-  const variantsByTenant = isRecord(attributes["rownd:app_variants_by_tenant"])
-    ? attributes["rownd:app_variants_by_tenant"]
-    : {};
-  const hasTenantVariants =
-    tenantKey !== undefined &&
-    Object.prototype.hasOwnProperty.call(variantsByTenant, tenantKey);
-  const overlay = canonical ? getAppVariantOverlay(metadata) : {};
-  const scope = tenantKey ?? PUBLIC_TENANT_ID;
-  const legacyVariants = tenantKey !== undefined && (hasTenantVariants || pluginConfig.resolveConfig)
-    ? variantsByTenant[tenantKey]
-    : attributes["rownd:app_variants"];
-  const appVariants = getStringList(hasOwn(overlay, scope) ? overlay[scope] : legacyVariants);
+  const { originalRowndUser, storedAttributes, tenantKey, variantsByTenant, hasTenantVariants, overlay, scope, appVariants } =
+    variantState(metadata, tenantId, pluginConfig, inspection?.combinedMetadata);
 
   const recordsKeys = !canonical && pluginConfig.appVariantStorage === "keys";
   if (appVariants.includes(appVariantId)) {
@@ -1456,6 +1434,28 @@ export async function recordRowndAppVariantForUser(
     "transition",
     "app_variant_metadata_written",
   );
+}
+
+function variantState(
+  metadata: RowndMetadata,
+  tenantId: string | undefined,
+  config: NonNullable<ReturnType<typeof getConfigForUserContext>>,
+  viewMetadata?: RowndMetadata,
+) {
+  const originalRowndUser: JsonRecord = isJsonRecord(metadata.original_rownd_user) ? metadata.original_rownd_user : {};
+  const storedAttributes: JsonRecord = isJsonRecord(originalRowndUser.attributes) ? originalRowndUser.attributes : {};
+  // Variants recorded as separate keys may sit on any record the view merges.
+  const attributes = withRecordedAppVariants(storedAttributes, { ...viewMetadata, ...metadata });
+  const tenantKey = tenantId !== undefined && tenantId !== PUBLIC_TENANT_ID ? tenantId : undefined;
+  const variantsByTenant = isRecord(attributes["rownd:app_variants_by_tenant"]) ? attributes["rownd:app_variants_by_tenant"] : {};
+  const hasTenantVariants = tenantKey !== undefined && hasOwn(variantsByTenant, tenantKey);
+  const overlay = config.metadataMode === "canonical" ? getAppVariantOverlay(metadata) : {};
+  const scope = tenantKey ?? PUBLIC_TENANT_ID;
+  // Only static tenant configs can fall back to the legacy account-wide list.
+  const legacyVariants = tenantKey !== undefined && (hasTenantVariants || config.resolveConfig)
+    ? variantsByTenant[tenantKey] : attributes["rownd:app_variants"];
+  const appVariants = getStringList(hasOwn(overlay, scope) ? overlay[scope] : legacyVariants);
+  return { originalRowndUser, storedAttributes, tenantKey, variantsByTenant, hasTenantVariants, overlay, scope, appVariants };
 }
 
 async function mirrorAppVariantWrite(
@@ -2047,12 +2047,15 @@ export async function updateUserData(
   userContext?: JsonRecord,
   { preserveResponseSelector }: { preserveResponseSelector?: boolean } = {},
 ) {
-  const { sdkUserId } = await updateUserPresentationMetadata(
+  const result = await updateUserPresentationMetadata(
     userId,
     inputData,
     userContext,
   );
-  return getUserById(preserveResponseSelector ? userId : sdkUserId, tenantId, userContext);
+  const selector = preserveResponseSelector ? userId : result.sdkUserId;
+  return "user" in result
+    ? assembleUserProfile(selector, tenantId, result.user, result.metadata, getConfigForUserContext(userContext), "profile")
+    : getUserById(selector, tenantId, userContext);
 }
 
 export function addPendingEmailVerificationMarker(input: {
@@ -3683,6 +3686,7 @@ async function reconcileCommittingEmailVerification(input: {
 export async function prepareEmailForPasswordlessAuth(input: {
   email: string;
   tenantId: string;
+  creatingCode?: boolean;
   reconcileTarget: boolean;
   userContext?: Record<string, any>;
 }) {
@@ -3695,7 +3699,7 @@ export async function prepareEmailForPasswordlessAuth(input: {
   const users = await SuperTokens.listUsersByAccountInfo(
     input.tenantId,
     { email: input.email },
-    true,
+    !input.creatingCode,
     input.userContext,
   );
   const matchingPlans: Array<
@@ -3916,9 +3920,11 @@ export async function validateConsumedPasswordlessEmail(input: {
       : ({ status: "REJECT_AND_DELETE", recipeUserId } as const);
   }
 
-  const metadata = (
-    await inspectLinkedUserMetadata(owner.id, input.userContext, owner)
-  ).combinedMetadata;
+  const inspection = await inspectLinkedUserMetadata(owner.id, input.userContext, owner);
+  const metadata = inspection.combinedMetadata;
+  // Only the literal SDK row can be used as the canonical variant write source.
+  const sdkMetadata = inspection.primaryUserId === owner.id ? inspection.primaryMetadata
+    : inspection.linkedMetadata.find(({ userId }) => userId === owner.id)?.metadata;
   const committingPlans = getCommittingEmailPlansForTenant(
     metadata,
     input.tenantId,
@@ -3929,7 +3935,7 @@ export async function validateConsumedPasswordlessEmail(input: {
   const committingTarget = committingPlans[0]?.targetCanonicalRecipeUserId;
   if (committingTarget) {
     return committingTarget === recipeUserId
-      ? ({ status: "ALLOW" } as const)
+      ? ({ status: "ALLOW", sdkMetadata } as const)
       : ({ status: "REJECT" } as const);
   }
 
@@ -3942,7 +3948,7 @@ export async function validateConsumedPasswordlessEmail(input: {
   });
   return canonical.status === "SELECTED" &&
     canonical.recipeUserIds.includes(recipeUserId)
-    ? ({ status: "ALLOW" } as const)
+    ? ({ status: "ALLOW", sdkMetadata } as const)
     : ({ status: "REJECT" } as const);
 }
 
@@ -4205,12 +4211,14 @@ export async function updateUserMetadata(
       operation.read,
     )).combinedMetadata;
   } else {
-    ({ sdkUserId } = await updateUserPresentationMetadata(
+    const result = await updateUserPresentationMetadata(
       userId,
       writableMeta,
       userContext,
-    ));
-    updatedMetadata = (await inspectUserPresentationMetadata(sdkUserId, userContext)).combinedMetadata;
+    );
+    sdkUserId = result.sdkUserId;
+    updatedMetadata = "user" in result ? result.metadata
+      : (await inspectUserPresentationMetadata(sdkUserId, userContext)).combinedMetadata;
   }
 
   return {

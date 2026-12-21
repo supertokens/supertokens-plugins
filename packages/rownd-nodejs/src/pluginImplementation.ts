@@ -595,8 +595,8 @@ export function handleMigrate(deps: RowndRouteHandlerDeps) {
         await UserMetadata.updateUserMetadata(rowndUserId, {
           rownd_migration_canonical_target: internalUserId,
         }, resolved.userContext);
+        await assertMigrationMapping(internalUserId, rowndUserId, resolved.userContext);
       }
-      await assertMigrationMapping(internalUserId, rowndUserId, resolved.userContext);
       // Keep newly issued credentials off the response until the actual session
       // binding has been checked. Existing browser credentials are never cleared.
       const responseWrites: Array<() => void> = [];

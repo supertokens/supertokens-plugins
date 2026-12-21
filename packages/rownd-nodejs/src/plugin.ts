@@ -794,6 +794,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                   >;
                   try {
                     preparation = await prepareEmailForPasswordlessAuth({
+                      creatingCode: true,
                       email: input.email,
                       tenantId: input.tenantId,
                       reconcileTarget: usesExplicitAuthIntent,
@@ -1237,6 +1238,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                     return { status: "SIGN_IN_UP_NOT_ALLOWED" as const, reason: INACTIVE_PASSWORDLESS_EMAIL_REASON };
                   }
                   if (response.status === "OK") {
+                    let validatedSdkMetadata: RowndMetadata | undefined;
                     if (consumedEmail) {
                       if (issuance.session && response.session.getHandle(consumeContext) !== issuance.session.getHandle(consumeContext)) {
                         throw new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED");
@@ -1268,6 +1270,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                             reason: INACTIVE_PASSWORDLESS_EMAIL_REASON,
                           };
                         }
+                        validatedSdkMetadata = "sdkMetadata" in disposition ? disposition.sdkMetadata : undefined;
                       } catch (error) {
                         if (error instanceof DisconnectedSignInMethodError) throw error;
                         if (!issuance.session) await response.session.revokeSession(operationContext);
@@ -1286,7 +1289,7 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                       appVariantId,
                       operationContext,
                       input.tenantId,
-                      { userSnapshot: response.user },
+                      { userSnapshot: response.user, validatedSdkMetadata },
                     );
 
                     await refreshRowndSessionClaims({
@@ -1540,6 +1543,17 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
             recipeInitRequired: true,
             functions: (originalImplementation) => ({
               ...originalImplementation,
+              listUsersByAccountInfo: (input) => {
+                const { thirdParty, email, phoneNumber, webauthn } = input.accountInfo;
+                const checked = thirdPartyAuthenticationOperation(input.userContext)?.indexedIdentity;
+                // Match the SDK preflight cache key only for a single provider subject.
+                return originalImplementation.listUsersByAccountInfo(
+                  thirdParty && email === undefined && phoneNumber === undefined && webauthn === undefined &&
+                    checked?.tenantId === input.tenantId && checked.providerId === thirdParty.id &&
+                    checked.providerUserId === thirdParty.userId && !reconnectAuthorization(input.userContext)
+                    ? { ...input, doUnionOfAccountInfo: true } : input,
+                );
+              },
               deleteUser: (input) => deleteUserAndSignInMethodPolicy(input, (request) => originalImplementation.deleteUser(request)),
               linkAccounts: async (input) => {
                 const consolidateLinkedDonor = async (

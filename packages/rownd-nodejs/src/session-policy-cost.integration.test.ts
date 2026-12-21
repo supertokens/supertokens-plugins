@@ -84,7 +84,7 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
 
   const metadataModes = ["compatibility", "dual-write", "canonical"] as const;
   it.each(metadataModes.flatMap((metadataMode) => [false, true].map((enabled) => ({ metadataMode, enabled }))))(
-    "holds main's no-policy Core budget ($metadataMode, management enabled=$enabled)", async ({ metadataMode, enabled }) => {
+    "holds the no-policy Core budget ($metadataMode, management enabled=$enabled)", async ({ metadataMode, enabled }) => {
     const config = getPluginConfig()!;
     const previous = { metadataMode: config.metadataMode, connectedSignInMethods: config.connectedSignInMethods };
     Object.assign(config, { metadataMode, connectedSignInMethods: { enabled } });
@@ -115,8 +115,8 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
         await measure(async () => expect((await google(randomUUID(), `${randomUUID()}@example.com`)).body).toMatchObject({ status: "OK", createdNewRecipeUser: true })),
       ];
       // Refresh reads the recipe graph to distinguish eligible factors from a blocked SSO.
-      expect.soft(counts).toEqual([[0, 0, 0], [0, 1, 0], [1, 1, 0], [canonical ? 15 : 18, 3, 0],
-        [canonical ? 9 : 16, 3, 1], [canonical ? 9 : 15, 3, 2]]);
+      expect.soft(counts).toEqual([[0, 0, 0], [0, 1, 0], [1, 1, 0], [canonical ? 13 : 15, 3, 0],
+        [canonical ? 8 : 13, 3, 1], [canonical ? 8 : 12, 3, 2]]);
 
       const autoLinkEmail = `${randomUUID()}@example.com`;
       const autoLinkOwner = await Passwordless.signInUp({ tenantId: "public", email: autoLinkEmail });
@@ -125,7 +125,7 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
         const response = await google(randomUUID(), autoLinkEmail);
         expect(response.body).toMatchObject({ status: "OK", createdNewRecipeUser: true });
         expect(response.body.user.id).toBe(autoLinkOwner.user.id);
-      })).toEqual(canonical ? [15, 4, 2] : [26, 4, 2]);
+      })).toEqual(canonical ? [14, 4, 2] : [21, 4, 2]);
 
       for (const explicitLink of [false, true]) {
         const activeSession = await Session.createNewSessionWithoutRequestResponse("public", f.passwordless.recipeUserId);
@@ -136,7 +136,7 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
           const response = await consumeWithSession();
           expect(response.body).toMatchObject({ status: "OK", user: { id: f.ownerId } });
           refreshedToken = response.headers.get("st-access-token") ?? activeToken;
-        })).toEqual([12, 2, 0]);
+        })).toEqual([10, 2, 0]);
         expect(fetchCore.mock.calls.some(([url, options]) => options?.method === "GET" &&
           new URL(String(url)).pathname === "/recipe/session")).toBe(false);
         const retained = await Session.getSessionWithoutRequestResponse(refreshedToken);
@@ -150,7 +150,7 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
         expect.soft(await measure(async () => {
           const response = await upgrade();
           expect(response.body.status).toBe(exists ? "SIGN_IN_UP_NOT_ALLOWED" : "OK");
-        })).toEqual(exists ? [9, 3, 0] : canonical ? [9, 4, 0] : [12, 4, 0]);
+        })).toEqual(exists ? [8, 3, 0] : canonical ? [9, 4, 0] : [11, 4, 0]);
       }
 
       const rowndId = `rownd-${randomUUID()}`;
@@ -164,9 +164,9 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
       })).toEqual([1, 1, 0]);
       const mappedConsume = await emailSignIn(f.email);
       expect.soft(await measure(async () => expect((await mappedConsume()).body).toMatchObject({ status: "OK", user: { id: rowndId } })))
-        .toEqual([canonical ? 17 : 21, 3, 0]);
+        .toEqual([canonical ? 15 : 18, 3, 0]);
       expect.soft(await measure(async () => expect((await google(f.subject, f.oauthEmail)).body).toMatchObject({ status: "OK", user: { id: rowndId } })))
-        .toEqual([canonical ? 9 : 18, 3, 1]);
+        .toEqual([canonical ? 8 : 15, 3, 1]);
 
       const linkPasswordless = async () => {
         const extra = await Passwordless.signInUp({ tenantId: "public", email: `${randomUUID()}@example.com` });
@@ -197,8 +197,8 @@ describe("session policy Core read deltas", { timeout: 30000 }, () => {
       };
       console.info("mapped owner with a disconnect intent [ordinary GETs, writes, index GETs]", { metadataMode, enabled, recordCounts });
       expect(recordCounts).toEqual({
-        linking: [4, 1, 0], passwordless: [canonical ? 33 : 34, 3, 0],
-        differentSSO: [canonical ? 24 : 28, 3, 1], blockedSSO: [3, 0, 1], refresh: [1, 1, 0],
+        linking: [4, 1, 0], passwordless: [canonical ? 31 : 33, 3, 0],
+        differentSSO: [canonical ? 23 : 27, 3, 1], blockedSSO: [3, 0, 1], refresh: [1, 1, 0],
       });
     } finally {
       fetchCore.mockRestore();
