@@ -1321,16 +1321,21 @@ async def get_primary_user_mapping(
     user_context: Optional[UserContext] = None,
     *,
     operation: Optional[ProfileReadOperation] = None,
+    record_only: bool = False,
 ) -> Optional[GetUserIdMappingOkResult]:
     context = user_context if user_context is not None else {}
 
-    async def lookup(kind: Literal["SUPERTOKENS", "EXTERNAL"]):
+    async def lookup(kind: Literal["SUPERTOKENS", "EXTERNAL", "ANY"]):
         if operation is None:
             return await get_user_id_mapping(user_id, kind, context)
         return await operation.read(
             "mapping", (kind, user_id), lambda: get_user_id_mapping(user_id, kind, context)
         )
 
+    # Core prefers the internal namespace on collision. Ownership checks stay directional.
+    if record_only:
+        mapping = await lookup("ANY")
+        return mapping if isinstance(mapping, GetUserIdMappingOkResult) else None
     internal = await lookup("SUPERTOKENS")
     if isinstance(internal, GetUserIdMappingOkResult):
         return internal
@@ -1433,8 +1438,10 @@ async def get_primary_email_metadata(
     user: User,
     user_context: Optional[UserContext],
     starting_tenant: Optional[str] = None,
+    *,
+    record_only: bool = False,
 ) -> JsonDict:
-    mapping = await get_primary_user_mapping(user.id, user_context)
+    mapping = await get_primary_user_mapping(user.id, user_context, record_only=record_only)
     primary = await get_raw_user_metadata(
         mapping.supertokens_user_id if mapping else user.id, user_context
     )
@@ -1468,6 +1475,7 @@ async def inspect_linked_user_metadata(
     *,
     operation: Optional[ProfileReadOperation] = None,
     config: Optional[RowndPluginConfig] = None,
+    record_only: bool = False,
 ) -> LinkedMetadataInspection:
     async def read_user(selector: str) -> Optional[User]:
         if operation is None:
@@ -1499,10 +1507,9 @@ async def inspect_linked_user_metadata(
             "user": None, "mapping": None, "linked_metadata": [], "sdk_metadata": None,
         }
 
-    mapping = (
-        await get_primary_user_mapping(user.id, user_context)
-        if operation is None
-        else await get_primary_user_mapping(user.id, user_context, operation=operation)
+    # Profile reads only discover records. Session flows already warm directional ownership keys.
+    mapping = await get_primary_user_mapping(
+        user.id, user_context, operation=operation, record_only=record_only or operation is not None,
     )
     primary_user_id = mapping.supertokens_user_id if mapping else user.id
     linked_user_ids = sorted(
@@ -1769,7 +1776,7 @@ async def update_primary_user_metadata(
     config: Optional[RowndPluginConfig] = None,
 ) -> str:
     user = await get_user(user_id, user_context)
-    mapping = await get_primary_user_mapping(user.id, user_context) if user else None
+    mapping = await get_primary_user_mapping(user.id, user_context, record_only=profile_update) if user else None
     primary_user_id = mapping.supertokens_user_id if mapping else user.id if user else user_id
     updates = {
         key: value
@@ -1856,7 +1863,7 @@ async def update_user_metadata(
         sdk_user_id = await update_primary_user_metadata(
             user_id, writable, user_context, profile_update=True
         )
-        updated = await get_user_metadata(sdk_user_id, user_context)
+        updated = (await inspect_linked_user_metadata(sdk_user_id, user_context, record_only=True))["combined_metadata"]
     else:
         operation = ProfileReadOperation()
         user = await operation.read("user", user_id, lambda: get_user(user_id, user_context))
@@ -2134,6 +2141,34 @@ async def build_rownd_oauth_user_info(
     }
 
 
+class _VariantState(NamedTuple):
+    original: JsonDict
+    attributes: JsonDict
+    by_tenant: JsonDict
+    overlay: JsonDict
+    variants: List[str]
+    has_tenant_variants: bool
+
+
+def _variant_state(
+    config: RowndPluginConfig, metadata: JsonDict, tenant_id: str, view_metadata: Optional[JsonDict] = None,
+) -> _VariantState:
+    original = as_json_dict(metadata.get("original_rownd_user"))
+    attributes = as_json_dict(original.get("attributes"))
+    # Variants recorded as separate keys may sit on any record the view merges.
+    folded = rownd_compatibility.with_recorded_app_variants(attributes, {**(view_metadata or {}), **metadata})
+    by_tenant = as_json_dict(folded.get("rownd:app_variants_by_tenant"))
+    overlay = as_json_dict(metadata.get(ROWND_APP_VARIANTS_KEY)) if config.metadata_mode == "canonical" else {}
+    scoped = tenant_id != PUBLIC_TENANT_ID
+    has_tenant_variants = scoped and tenant_id in by_tenant
+    legacy = (
+        by_tenant.get(tenant_id) if scoped and (has_tenant_variants or config.resolve_config)
+        else folded.get("rownd:app_variants")
+    )
+    variants = rownd_compatibility.get_string_list(overlay.get(tenant_id, legacy))
+    return _VariantState(original, attributes, by_tenant, overlay, variants, has_tenant_variants)
+
+
 async def record_rownd_app_variant_for_user(
     config: RowndPluginConfig,
     user_id: str,
@@ -2142,6 +2177,7 @@ async def record_rownd_app_variant_for_user(
     *,
     user_snapshot: Optional[User] = None,
     tenant_id: str = PUBLIC_TENANT_ID,
+    validated_sdk_metadata: Optional[JsonDict] = None,
 ) -> None:
     if not app_variant_id:
         return
@@ -2150,6 +2186,13 @@ async def record_rownd_app_variant_for_user(
     canonical = config.metadata_mode == "canonical"
     inspection = None
     if canonical:
+        # A validation snapshot can prove membership, never seed an overlay replacement.
+        if (
+            validated_sdk_metadata and user_snapshot and user_snapshot.id == user_id
+            and not any(is_sign_in_method_operational_metadata_key(key) for key in validated_sdk_metadata)
+            and app_variant_id in _variant_state(config, validated_sdk_metadata, tenant_id).variants
+        ):
+            return
         user = user_snapshot or await get_user(user_id, operation_context)
         if user is None:
             raise RowndPluginError("User not found in Rownd")
@@ -2175,24 +2218,14 @@ async def record_rownd_app_variant_for_user(
             {"original_rownd_user": metadata["original_rownd_user"]}
         ).valid:
             return
-    original = as_json_dict(metadata.get("original_rownd_user"))
+    original, attributes, by_tenant, overlay, app_variants, has_tenant_variants = _variant_state(
+        config, metadata, tenant_id,
+        as_json_dict(inspection.get("combined_metadata")) if inspection is not None else None,
+    )
     if not canonical and "attributes" in original and not isinstance(original["attributes"], dict):
         return
-    attributes = as_json_dict(original.get("attributes"))
-    # Variants recorded as separate keys may sit on any record the view merges.
-    folded = rownd_compatibility.with_recorded_app_variants(attributes, {
-        **(as_json_dict(inspection.get("combined_metadata")) if inspection is not None else {}), **metadata,
-    })
-    by_tenant = as_json_dict(folded.get("rownd:app_variants_by_tenant"))
-    overlay = as_json_dict(metadata.get(ROWND_APP_VARIANTS_KEY)) if canonical else {}
     scoped = tenant_id != PUBLIC_TENANT_ID
-    has_tenant_variants = scoped and tenant_id in by_tenant
-    legacy = (
-        by_tenant.get(tenant_id) if scoped and (has_tenant_variants or config.resolve_config)
-        else folded.get("rownd:app_variants")
-    )
     records_keys = not canonical and config.app_variant_storage == "keys"
-    app_variants = rownd_compatibility.get_string_list(overlay.get(tenant_id, legacy))
 
     async def mirror_variant(
         written: JsonDict, *, sdk_metadata_predates_write: bool = False, mirrors_original: bool = True,
@@ -5443,8 +5476,9 @@ async def authorize_passwordless_email(
             EmailCredentialState.AMBIGUOUS, EmailCredentialReason.MULTIPLE_OWNERS
         )
     owner = next(iter(owners_by_id.values()))
+    record_only = consumed_recipe_user_id is None and expected_owner_user_id is None
     if get_active_rownd_config().email_change.get("retirement_mode", "enforce") == "enforce":
-        recovery_metadata = await get_primary_email_metadata(owner, user_context)
+        recovery_metadata = await get_primary_email_metadata(owner, user_context, record_only=record_only)
         for plan in get_pending_verifications(recovery_metadata):
             if (
                 plan.get("status") == "COMMITTING"
@@ -5457,7 +5491,7 @@ async def authorize_passwordless_email(
                 if refreshed_owner is None:
                     raise email_ownership_conflict()
                 owner = refreshed_owner
-    inspection = await inspect_linked_user_metadata(owner.id, user_context, owner)
+    inspection = await inspect_linked_user_metadata(owner.id, user_context, owner, record_only=record_only)
     if issuance and _has_passwordless_email(owner, tenant_id, normalized_email):
         issuance.remember_inspection(owner.id, inspection)
     inspected_user = cast(Optional[User], inspection["user"])
@@ -5476,7 +5510,7 @@ async def authorize_passwordless_email(
         )
     result = classify_email_credential(
         inspected_user,
-        await get_primary_email_metadata(inspected_user, user_context),
+        await get_primary_email_metadata(inspected_user, user_context, record_only=record_only),
         tenant_id,
         normalized_email,
         consumed_recipe_user_id,

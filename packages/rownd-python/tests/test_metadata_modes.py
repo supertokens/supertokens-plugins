@@ -627,6 +627,26 @@ async def test_canonical_variant_overlay_and_verified_email_write_separate_keys(
     assert len(core.writes) == 2
 
 
+async def test_validated_membership_does_not_restore_a_concurrently_removed_variant(core):
+    validated: JsonDict = {VARIANTS: {"public": ["blue"]}}
+    core.store[SDK] = {VARIANTS: {"public": []}}
+    await repo.record_rownd_app_variant_for_user(
+        settings("canonical"), SDK, "blue", user_snapshot=core.user, validated_sdk_metadata=validated,
+    )
+    assert not core.reads and not core.writes
+    assert core.store[SDK][VARIANTS] == {"public": []}
+
+
+async def test_validated_variant_never_replaces_a_concurrent_tenant_overlay(core):
+    config = settings("canonical")
+    validated: JsonDict = {VARIANTS: {"public": ["blue"]}}
+    core.store[SDK] = {VARIANTS: {"public": ["blue"], "other": ["green"]}}
+    await repo.record_rownd_app_variant_for_user(
+        config, SDK, "green", user_snapshot=core.user, validated_sdk_metadata=validated,
+    )
+    assert core.store[SDK][VARIANTS] == {"public": ["blue", "green"], "other": ["green"]}
+
+
 async def test_canonical_variant_scopes_do_not_inherit_public_membership_with_dynamic_config(core):
     config = settings("canonical", resolve_config=AsyncMock())
     core.store[SDK] = {

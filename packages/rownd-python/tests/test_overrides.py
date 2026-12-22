@@ -20,10 +20,12 @@ from supertokens_python.recipe.thirdparty.types import ThirdPartyInfo
 from supertokens_python.recipe.thirdparty.interfaces import SignInUpNotAllowed, SignInUpPostOkResult
 from supertokens_python.recipe.session.session_class import Session
 from supertokens_python.types import LoginMethod, RecipeUserId, User
+from supertokens_python.types.base import AccountInfoInput
 
 from supertokens_rownd import plugin
 from supertokens_rownd.authentication_operation import (
     PASSWORDLESS_LINK_CANDIDATE, THIRD_PARTY_AUTHENTICATION, PasswordlessIssuance, ThirdPartyAuthentication,
+    ThirdPartyOperation,
 )
 from supertokens_rownd.disconnected_sign_in_identities import Owner, PolicyGate
 import supertokens_rownd.config as rownd_config
@@ -3140,7 +3142,9 @@ async def test_passwordless_consume_records_app_variant_before_refresh(
         *,
         user_snapshot: User,
         tenant_id: str,
+        validated_sdk_metadata,
     ):
+        assert validated_sdk_metadata is None
         assert user_snapshot is user
         assert tenant_id == tenant
         if dynamic:
@@ -4112,11 +4116,32 @@ async def test_accountlinking_does_not_link_without_session(monkeypatch: pytest.
     assert isinstance(result, ShouldNotAutomaticallyLink)
 
 
+async def test_only_single_provider_authentication_uses_the_preflight_union_key():
+    lookup = AsyncMock(return_value=[])
+    wrapped = plugin._accountlinking_function_override(make_config())(cast(Any, SimpleNamespace(
+        link_accounts=None, delete_user=None, get_user=None, list_users_by_account_info=lookup,
+    )))
+    context = {THIRD_PARTY_AUTHENTICATION: ThirdPartyOperation(checked_identity=("public", "google", "subject"))}
+    provider = ThirdPartyInfo("subject", "google")
+    for info, operation, union in (
+        (AccountInfoInput(third_party=provider), context, True),
+        (AccountInfoInput(third_party=provider), {}, False),
+        (AccountInfoInput(third_party=ThirdPartyInfo("other", "google")), context, False),
+        (AccountInfoInput(third_party=provider), {THIRD_PARTY_AUTHENTICATION: ThirdPartyOperation()}, False),
+        (AccountInfoInput(email="user@example.com", third_party=provider), context, False),
+        (AccountInfoInput(email="user@example.com"), context, False),
+    ):
+        await wrapped.list_users_by_account_info("public", info, False, operation)
+        lookup.assert_awaited_with("public", info, union, operation)
+
+
 @pytest.mark.parametrize("inspections", [None, {}])
 async def test_passwordless_link_checks_donor_without_matching_inspection(monkeypatch, inspections):
     owner = cast(User, SimpleNamespace(id="owner"))
     result = LinkAccountsOkResult(False, owner)
-    original = cast(Any, SimpleNamespace(link_accounts=AsyncMock(return_value=result), delete_user=None, get_user=None))
+    original = cast(Any, SimpleNamespace(
+        link_accounts=AsyncMock(return_value=result), delete_user=None, get_user=None, list_users_by_account_info=None,
+    ))
     lookup = AsyncMock(return_value={"name": "Donor"})
     merge = AsyncMock()
     monkeypatch.setattr(plugin, "assert_standalone_link_candidate_has_no_policy", lookup)

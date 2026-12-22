@@ -5,16 +5,20 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from supertokens_python.asyncio import create_user_id_mapping, get_user
-from supertokens_python.interfaces import CreateUserIdMappingOkResult
+from supertokens_python.asyncio import create_user_id_mapping, get_user, get_user_id_mapping
+from supertokens_python.interfaces import CreateUserIdMappingOkResult, GetUserIdMappingOkResult
 from supertokens_python.recipe.accountlinking import asyncio as linking
+from supertokens_python.recipe.emailverification import asyncio as verification
+from supertokens_python.recipe.emailverification.interfaces import CreateEmailVerificationTokenOkResult
+from supertokens_python.recipe.passwordless import asyncio as passwordless
 from supertokens_python.recipe.session import asyncio as sessions
 from supertokens_python.recipe.thirdparty import asyncio as thirdparty
 from supertokens_python.recipe.thirdparty.interfaces import ManuallyCreateOrUpdateUserOkResult
 from supertokens_python.recipe.usermetadata import asyncio as metadata
 from supertokens_python.types import RecipeUserId
 
-from conftest import auth_headers, make_client, reset_st
+from conftest import auth_headers, make_client, reset_st, session_headers
+from test_connected_sign_in_methods_integration import _provider
 from supertokens_rownd import config as rownd_config
 from supertokens_rownd.plugin import refresh_rownd_session_claims
 from supertokens_rownd import supertokens_repository as repo
@@ -50,6 +54,95 @@ async def new_google_user():
     return result
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_record_discovery_prefers_internal_namespace_on_collision(core_url, rownd_client, reverse):
+    make_client(core_url, rownd_client)
+    first, second = (await new_google_user()).user.id, (await new_google_user()).user.id
+    alias = uuid4().hex
+    pairs = [(first, alias), (second, first)]
+    for internal, external in reversed(pairs) if reverse else pairs:
+        assert isinstance(await create_user_id_mapping(internal, external, force=True), CreateUserIdMappingOkResult)
+    for selector, expected in ((alias, pairs[0]), (second, pairs[1]), (first, pairs[0])):
+        mapping = await repo.get_primary_user_mapping(selector, record_only=True)
+        assert mapping is not None
+        assert (mapping.supertokens_user_id, mapping.external_user_id) == expected
+    other = await get_user_id_mapping(first, "EXTERNAL")
+    assert isinstance(other, GetUserIdMappingOkResult) and other.supertokens_user_id == second
+    await metadata.update_user_metadata(first, {"first_name": "First"})
+    await metadata.update_user_metadata(second, {"first_name": "Second", "second_only": True})
+    config = RowndPluginConfig()
+    profile = await repo.get_rownd_compat_user(alias, config)
+    assert isinstance(profile["data"], dict) and profile["data"]["first_name"] == "First"
+    assert isinstance(profile["meta"], dict) and "second_only" not in profile["meta"]
+    await repo.update_user_data(config, alias, {"first_name": "Edited"})
+    assert (await metadata.get_user_metadata(first)).metadata["first_name"] == "Edited"
+    assert (await metadata.get_user_metadata(second)).metadata["first_name"] == "Second"
+
+
+@pytest.mark.parametrize("mode,recipe,before,after", [
+    ("canonical", "passwordless", (44, 46), (42, 45)),
+    ("compatibility", "passwordless", (44, 49), (43, 48)),
+    ("dual-write", "passwordless", (44, 50), (43, 49)),
+    ("canonical", "thirdparty", (27, 29), (26, 28)),
+    ("compatibility", "thirdparty", (28, 33), (27, 32)),
+    ("dual-write", "thirdparty", (28, 34), (27, 33)),
+])
+async def test_mapped_sign_in_core_budgets(core_url, rownd_client, core_calls, mode, recipe, before, after):
+    subject = uuid4().hex
+    email, sdk = f"{subject}@example.com", f"mapped-{subject}"
+    client = make_client(
+        core_url, rownd_client, provider_override=_provider(subject, email), enable_email_verification=True,
+        plugin_config={"metadata_mode": mode, "sub_brands": {"existing": {}, "added": {}}},
+    )
+    is_email = recipe == "passwordless"
+    if is_email:
+        owner = await passwordless.signinup("public", email, None)
+    else:
+        owner = await thirdparty.manually_create_or_update_user("public", "google", subject, email, True)
+        assert isinstance(owner, ManuallyCreateOrUpdateUserOkResult)
+    native = owner.user.id
+    assert isinstance(await create_user_id_mapping(native, sdk, force=True), CreateUserIdMappingOkResult)
+    if is_email:
+        token = await verification.create_email_verification_token("public", RecipeUserId(sdk), email)
+        if isinstance(token, CreateEmailVerificationTokenOkResult):
+            await verification.verify_email_using_token("public", token.token)
+    for key in (native, sdk):
+        await metadata.update_user_metadata(key, {"original_rownd_user": {
+            "state": "enabled", "auth_level": "verified", "data": {"user_id": sdk, "email": email},
+            "verified_data": {"email": email}, "attributes": {"rownd:app_variants": ["existing"]},
+        }})
+    headers = {**session_headers(), "rid": recipe}
+    if is_email:
+        core_calls.clear()
+        response = client.post("/auth/signinup/code", headers=headers, json={"email": email})
+        assert response.json()["status"] == "OK"
+        assert core_calls["GET", "/public/users/by-accountinfo"] == 1
+        assert core_calls["GET", "/recipe/userid/map"] == 1
+        assert sum(core_calls.values()) == 6  # Previously 7, already one SDK account lookup.
+    for variant, baseline, budget in zip(("existing", "added"), before, after):
+        if is_email:
+            challenge = await passwordless.create_code("public", email=email)
+            body = {"preAuthSessionId": challenge.pre_auth_session_id, "linkCode": challenge.link_code}
+        else:
+            body = {"thirdPartyId": "google", "redirectURIInfo": {
+                "redirectURIOnProviderDashboard": "http://website.example.com/callback",
+                "redirectURIQueryParams": {"code": "local-code"},
+            }}
+        core_calls.clear()
+        response = client.post(
+            "/auth/signinup/code/consume" if is_email else "/auth/signinup",
+            headers=headers, params={"app_variant_id": variant}, json=body,
+        )
+        assert response.json()["status"] == "OK" and response.json()["user"]["id"] == sdk
+        assert response.headers["st-access-token"]
+        assert sum(core_calls.values()) == budget, (baseline, core_calls)
+        assert core_calls["PUT", METADATA] == (1 + int(mode == "dual-write") if variant == "added" else 0)
+    stored = (await metadata.get_user_metadata(native if mode == "compatibility" else sdk)).metadata
+    variants = (stored["rownd_app_variants"]["public"] if mode == "canonical"
+                else stored["original_rownd_user"]["attributes"]["rownd:app_variants"])
+    assert variants == ["existing", "added"]
+
+
 async def test_profile_http_core_call_budgets(core_url, rownd_client, core_calls):
     client = make_client(core_url, rownd_client)
     signed_in = await new_google_user()
@@ -70,7 +163,7 @@ async def test_profile_http_core_call_budgets(core_url, rownd_client, core_calls
         assert {field: response.json()["meta"][field] for field in stored} == dict.fromkeys(stored)
         assert core_calls["GET", METADATA] == 1
         assert core_calls["GET", "/user/id"] == 1
-        assert core_calls["GET", "/recipe/userid/map"] == 2
+        assert core_calls["GET", "/recipe/userid/map"] == 1
         assert core_calls[session_list] == core_calls[session_detail] == 0
 
     core_calls.clear()
@@ -288,6 +381,14 @@ async def test_dual_write_profile_parity_and_mirror_budget(core_url, rownd_clien
     prior = client.get(PROFILE, headers=headers)
     compat_reads = core_calls.copy()
     assert prior.status_code == 200, prior.text
+    assert sum(compat_reads.values()) == (5 if mapped else 4)
+    for path in (PROFILE + "/meta", PROFILE + "/field?field=first_name"):
+        core_calls.clear()
+        assert client.get(path, headers=headers).status_code == 200
+        assert core_calls == compat_reads
+    core_calls.clear()
+    assert client.put(PROFILE, headers=headers, json={"data": {"first_name": "Legacy"}}).status_code == 200
+    assert sum(core_calls.values()) == (9 if mapped else 8)
     client = app("dual-write")
     bad_email = client.put(PROFILE, headers=headers, json={"data": {"email": None}})
     assert bad_email.status_code == 403
@@ -304,11 +405,14 @@ async def test_dual_write_profile_parity_and_mirror_budget(core_url, rownd_clien
     response = client.put(PROFILE, headers=headers, json={"data": {"first_name": None, "last_name": "Updated"}})
     assert response.status_code == 200, response.text
     assert core_calls["PUT", METADATA] == 1 + int(mapped)
+    assert sum(core_calls.values()) == (10 if mapped else 8)
     assert (await metadata.get_user_metadata(sdk)).metadata["last_name"] == "Updated"
+    core_calls.clear()
     response_meta = client.put(
         PROFILE + "/meta", headers=headers, json={"meta": {"custom": {"enabled": True}, "last_active": None}},
     )
     assert response_meta.status_code == 200, response_meta.text
+    assert sum(core_calls.values()) == (10 if mapped else 8)
     assert (await metadata.get_user_metadata(sdk)).metadata["custom"] == {"enabled": True}
     dual = client.get(PROFILE, headers=headers)
     assert dual.json()["meta"]["custom"] == {"enabled": True}
