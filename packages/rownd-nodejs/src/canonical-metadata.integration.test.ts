@@ -1,6 +1,6 @@
 import express from "express";
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import http, { type IncomingMessage, type RequestOptions, type Server } from "node:http";
 import https from "node:https";
 import { syncBuiltinESMExports } from "node:module";
@@ -44,6 +44,7 @@ import {
   getRowndProfileData,
   inspectLinkedUserMetadata,
   inspectUserPresentationMetadata,
+  mapRowndUserToSuperTokens,
   ROWND_APP_VARIANTS_KEY,
   ROWND_PROFILE_AUTHORITY_PREFIX,
   appVariantKey,
@@ -53,7 +54,7 @@ import {
 } from "./rownd-compatibility";
 import { setRowndTokenValidator } from "./rownd-repository";
 import { signInIdentityHash } from "./disconnected-sign-in-identities";
-import { buildRowndSessionClaims, getUserById, recordRowndAppVariantForUser, updateUserData, updateUserMetadata } from "./supertokens-repository";
+import { buildRowndSessionClaims, getUserById, importUser, recordRowndAppVariantForUser, updateUserData, updateUserMetadata } from "./supertokens-repository";
 import type { RowndPluginConfig, RowndUser } from "./types";
 
 const rownd = vi.hoisted(() => ({ validateToken: vi.fn(), fetchUserInfo: vi.fn() }));
@@ -95,6 +96,10 @@ async function ensureImage(image: string) {
   const { stdout } = await command("docker", ["image", "inspect", image, "--format", "{{json .}}"], { timeout: 10_000 });
   const inspected = JSON.parse(stdout);
   console.info("canonical integration image", JSON.stringify({ requested: image, id: inspected.Id, digests: inspected.RepoDigests, architecture: inspected.Architecture }));
+}
+
+function randomPhone(prefix: string) {
+  return prefix + String(randomInt(10_000_000)).padStart(7, "0");
 }
 
 function blockNonLoopbackRequests() {
@@ -572,6 +577,38 @@ describe("canonical metadata against disposable Core 12.4.0 / PostgreSQL 16.13",
         attributes: { synthetic: "preserved", "rownd:app_variants": ["existing"] },
       },
       rownd_pending_verification: [],
+    });
+  });
+
+  it.each([
+    ["email", () => ({ email: `${randomUUID()}@Example.com` })],
+    ["Google and email", () => ({ email: `${randomUUID()}@example.com`, google_id: randomUUID() })],
+    ["email and phone", () => ({ email: `${randomUUID()}@example.com`, phone_number: randomPhone("+1555") })],
+    ["legacy Mexico phone", () => ({ phone_number: randomPhone("+521331") })],
+  ])("keeps an imported verified %s profile verified in OAuth userinfo", async (_name, contacts) => {
+    blockNonLoopbackRequests();
+    const data = { user_id: `rownd-${randomUUID()}`, ...contacts() };
+    const { user_id: _userId, ...verified_data } = data;
+    await importUser(mapRowndUserToSuperTokens({ state: "enabled", auth_level: "verified", data, verified_data }, "public"),
+      { connectionURI: coreUrl });
+    const userInfo = async () => {
+      const user = await SuperTokens.getUser(data.user_id);
+      if (!user) throw new Error("Imported user missing from disposable Core");
+      return OAuth2ProviderRaw.getInstanceOrThrowError().recipeInterfaceImpl.buildUserInfo({
+        user, accessTokenPayload: { sub: user.id }, scopes: ["email", "phone"], tenantId: "public", userContext: getUserContext(),
+      });
+    };
+    expect(await userInfo()).toMatchObject({
+      ...("email" in data ? { email: data.email, email_verified: true } : {}),
+      ...("phone_number" in data ? { phone_number: data.phone_number, phone_number_verified: true } : {}),
+    });
+
+    const stale = { email: `${randomUUID()}@example.com`, phone_number: randomPhone("+1444") };
+    await UserMetadata.updateUserMetadata(data.user_id, {
+      original_rownd_user: { state: "enabled", auth_level: "verified", data: { ...data, ...stale }, verified_data: { email: true, phone_number: true } },
+    });
+    expect(await userInfo()).toMatchObject({
+      email: stale.email, email_verified: false, phone_number: stale.phone_number, phone_number_verified: false,
     });
   });
 

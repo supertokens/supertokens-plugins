@@ -23,8 +23,9 @@ const tokenClaims = {
   "https://auth.rownd.io/is_anonymous": true,
 };
 
-const emailClaims = { email: "rownd@example.com", email_verified: true };
-const phoneClaims = { phone_number: "+15551234567", phone_number_verified: true };
+// No Core login method has these stored contacts, so the stored markers cannot verify them.
+const emailClaims = { email: "rownd@example.com", email_verified: false };
+const phoneClaims = { phone_number: "+15551234567", phone_number_verified: false };
 const profileClaims = {
   name: "Current Family",
   given_name: "Current",
