@@ -1,6 +1,6 @@
 from copy import deepcopy
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Optional, cast
 
 import pytest
 from supertokens_python.interfaces import GetUserIdMappingOkResult
@@ -8,7 +8,7 @@ from supertokens_python.recipe.accountlinking.interfaces import (
     CreatePrimaryUserRecipeUserIdAlreadyLinkedError,
 )
 from supertokens_python.recipe.thirdparty.interfaces import ManuallyCreateOrUpdateUserOkResult
-from supertokens_python.types import RecipeUserId
+from supertokens_python.types import LoginMethod, RecipeUserId, User
 
 import supertokens_rownd.supertokens_repository as impl
 from supertokens_rownd.config import (
@@ -249,6 +249,65 @@ def test_native_oauth_email_scope_does_not_borrow_verification_from_other_tenant
     assert build_standard_oauth_claims(user, ["email"], {}, "current") == {
         "email": "native@example.com", "email_verified": False,
     }
+
+
+def oauth_user(*methods: LoginMethod) -> User:
+    return User(
+        "user", True, ["public"], [m.email for m in methods if m.email],
+        [m.phone_number for m in methods if m.phone_number], [], cast(Any, []), list(methods), 1,
+    )
+
+
+def passwordless(
+    email: Optional[str] = None, phone_number: Optional[str] = None, *, verified: bool = True, tenant: str = "public",
+) -> LoginMethod:
+    return LoginMethod("passwordless", "method", [tenant], email, phone_number, None, None, 1, verified)
+
+
+@pytest.mark.parametrize("marker", [True, "stored@example.com"])
+@pytest.mark.parametrize("method", [None, passwordless("other@example.com")])
+def test_oauth_email_without_a_login_method_is_not_verified_by_stored_data(marker, method):
+    # Without data.user_id the record is not treated as migrated, so the stored email is still returned.
+    metadata: JsonDict = {"original_rownd_user": {
+        "data": {"email": "stored@example.com"}, "verified_data": {"email": marker},
+    }}
+    user = oauth_user(*([method] if method else []))
+    assert build_standard_oauth_claims(user, ["email"], metadata, "public") == {
+        "email": "stored@example.com", "email_verified": False,
+    }
+
+
+@pytest.mark.parametrize("canonical", [False, True])
+@pytest.mark.parametrize("marker", [True, "+15551234567"])
+@pytest.mark.parametrize("method", [
+    None,
+    passwordless(phone_number="+15557654321"),
+    passwordless(phone_number="+15551234567", verified=False),
+    passwordless(phone_number="+15551234567", tenant="other"),
+])
+def test_oauth_phone_is_not_verified_by_stored_data(canonical, marker, method):
+    metadata: JsonDict = {"original_rownd_user": {
+        "data": {"user_id": "rownd-user", "phone_number": "+15551234567"}, "verified_data": {"phone_number": marker},
+    }}
+    user = oauth_user(*([method] if method else []))
+    assert build_standard_oauth_claims(user, ["phone"], metadata, "public", canonical=canonical) == {
+        "phone_number": "+15551234567", "phone_number_verified": False,
+    }
+
+
+@pytest.mark.parametrize("stored,core", [
+    ("+15551234567", "+15551234567"),
+    ("+1 (555) 123-4567", "+15551234567"),
+    ("+5213312345678", "+523312345678"),
+])
+@pytest.mark.parametrize("verified_data", [{}, {"phone_number": True}])
+def test_oauth_phone_is_verified_by_the_matching_login_method(stored, core, verified_data):
+    metadata: JsonDict = {"original_rownd_user": {
+        "data": {"user_id": "rownd-user", "phone_number": stored}, "verified_data": verified_data,
+    }}
+    assert build_standard_oauth_claims(
+        oauth_user(passwordless(phone_number=core)), ["phone"], metadata, "public",
+    ) == {"phone_number": stored, "phone_number_verified": True}
 
 
 @pytest.mark.parametrize("complete", [False, True])

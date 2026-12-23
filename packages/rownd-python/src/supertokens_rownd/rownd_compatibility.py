@@ -792,9 +792,9 @@ def build_standard_oauth_claims(
     *, canonical: bool = False,
 ) -> JsonDict:
     claims: JsonDict = {}
-    original = as_json_dict(metadata.get("original_rownd_user"))
     rownd_data = get_rownd_profile_data(metadata, canonical=canonical)
-    verified_data = as_json_dict(original.get("verified_data"))
+    # Stored verified_data can be stale, and relying apps may link accounts on these
+    # claims, so only a current login method can verify the returned value.
     tenant_methods = [method for method in user.login_methods if tenant_id in method.tenant_ids]
 
     if "email" in scopes:
@@ -829,15 +829,10 @@ def build_standard_oauth_claims(
             )
         if email:
             claims["email"] = email
-            matching_methods = [
-                method for method in tenant_methods
-                if method.email and method.email.strip().lower() == email.strip().lower()
-            ]
-            # Imported Core state supersedes historical (possibly merged) profile evidence.
-            claims["email_verified"] = (
-                any(method.verified for method in matching_methods)
-                if matching_methods
-                else not migrated and is_rownd_email_verified(verified_data.get("email"), email)
+            claims["email_verified"] = any(
+                method.verified and method.email
+                and method.email.strip().lower() == email.strip().lower()
+                for method in tenant_methods
             )
 
     if "phone" in scopes:
@@ -846,13 +841,10 @@ def build_standard_oauth_claims(
         )
         if phone_number:
             claims["phone_number"] = phone_number
-            claims["phone_number_verified"] = is_oauth_claim_verified(
-                verified_data.get("phone_number"),
-                phone_number,
-                any(
-                    method.phone_number == phone_number and method.verified
-                    for method in tenant_methods
-                ),
+            core_phone = core_phone_number(phone_number)
+            claims["phone_number_verified"] = any(
+                method.verified and method.has_same_phone_number_as(core_phone)
+                for method in tenant_methods
             )
 
     if "profile" in scopes:
@@ -886,10 +878,6 @@ def pick_oauth_user_info_rownd_claims(payload: JsonDict) -> JsonDict:
         ]
         if key in payload
     }
-
-
-def is_oauth_claim_verified(value: object, expected_value: str, fallback: bool) -> bool:
-    return value is True or value == expected_value or fallback
 
 
 def is_rownd_email_verified(value: object, email: str) -> bool:
