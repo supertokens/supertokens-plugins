@@ -30,6 +30,7 @@ import type { JsonRecord, JsonValue } from "./utils";
 import { clearSuperTokensCoreCallCache, getStringList, isJsonRecord } from "./utils";
 import { hasReconciliationReads, invalidateReconciliationReads } from "./reconciliation-reads";
 import { readOwnerPlanCheckpoint } from "./migration-owner-plan";
+import { corePhoneNumber } from "./migration-phone-identity";
 import { RowndEmailChangeError, RowndMigrationPolicyError, RowndPluginError } from "./errors";
 import { isSignInMethodOperationalMetadataKey } from "./disconnected-sign-in-identities";
 import type { ProfileReader } from "./profile-read";
@@ -1268,20 +1269,15 @@ export function buildStandardOAuthClaims(
 ) {
   const claims: JsonRecord = {};
   const rowndData = getRowndProfileData(metadata, pluginConfig);
-  const verifiedData = isJsonRecord(metadata.original_rownd_user?.verified_data)
-    ? metadata.original_rownd_user.verified_data
-    : ({} as JsonRecord);
 
+  // Stored verified_data can be stale, and relying apps may link accounts on these
+  // claims, so only a current login method can verify the returned value.
   if (scopes.includes("email")) {
     const email = firstRealEmail(firstString(rowndData.email), ...user.emails);
     if (email) {
       claims.email = email;
-      claims.email_verified = isOAuthClaimVerified(
-        verifiedData.email,
-        email,
-        user.loginMethods.some(
-          (method) => method.hasSameEmailAs(email) && method.verified,
-        ),
+      claims.email_verified = user.loginMethods.some(
+        (method) => method.hasSameEmailAs(email) && method.verified,
       );
     }
   }
@@ -1291,13 +1287,9 @@ export function buildStandardOAuthClaims(
       firstString(rowndData.phone_number) ?? user.phoneNumbers[0];
     if (phoneNumber) {
       claims.phone_number = phoneNumber;
-      claims.phone_number_verified = isOAuthClaimVerified(
-        verifiedData.phone_number,
-        phoneNumber,
-        user.loginMethods.some(
-          (method) =>
-            method.hasSamePhoneNumberAs(phoneNumber) && method.verified,
-        ),
+      const corePhone = corePhoneNumber(phoneNumber);
+      claims.phone_number_verified = user.loginMethods.some(
+        (method) => method.hasSamePhoneNumberAs(corePhone) && method.verified,
       );
     }
   }
@@ -1363,14 +1355,6 @@ function firstRealEmail(...values: unknown[]) {
       !isSuperTokensFakeEmail(entry)
     );
   });
-}
-
-function isOAuthClaimVerified(
-  value: unknown,
-  expectedValue: string,
-  fallback: boolean,
-) {
-  return value === true || value === expectedValue || fallback;
 }
 
 function buildRowndOAuthSessionClaims(

@@ -219,6 +219,7 @@ Supported compatibility behavior includes:
 
 - `email` scope emits `email` and `email_verified`.
 - `phone` scope emits `phone_number` and `phone_number_verified`.
+- The verified claims are `true` only when a current login method with that same email or phone number is verified. Stored Rownd `verified_data` is not enough.
 - `profile` scope emits `name`, `given_name`, `family_name`, and `updated_at` when available.
 - Rownd session compatibility claims are added to OAuth token payloads.
 - Rownd claims from access tokens are exposed through userinfo where relevant.
