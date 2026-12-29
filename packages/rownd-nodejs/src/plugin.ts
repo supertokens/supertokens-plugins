@@ -1782,8 +1782,16 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                     session.getTenantId(input.userContext), input.userContext);
                 } catch (error) {
                   if (!(error instanceof DisconnectedSignInMethodError)) throw error;
-                  await session.revokeSession(input.userContext);
-                  logPolicyDenial(error, "refresh_session", session.getUserId(input.userContext));
+                  const ownerId = error.ownerId ?? session.getUserId(input.userContext);
+                  logPolicyDenial(error, "refresh_session", ownerId);
+                  try {
+                    await session.revokeSession(input.userContext);
+                  } catch {
+                    // The Core error can contain raw IDs, so only the policy code is logged.
+                    logSignInMethodPolicy("error", "rownd_disconnect_revocation_failed", {
+                      code: error.code, step: "refresh_session", ownerId,
+                    });
+                  }
                   throw unauthorizedPolicy(error);
                 }
                 return session;
