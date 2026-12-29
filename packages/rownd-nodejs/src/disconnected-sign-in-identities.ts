@@ -933,7 +933,8 @@ async function inspectRefresh(userId: string, recipeUserId: RecipeUserId, tenant
     inconsistency ??= indexInconsistency;
   }
   if (inconsistency) {
-    const { id: ownerId } = await lenientOwner(user.id, context);
+    // The session is already allowed, so a failed lookup for the log must not fail the refresh.
+    const ownerId = await lenientOwner(user.id, context).then(({ id }) => id, () => user.id);
     logSignInMethodPolicy("error", "rownd_disconnect_refresh_inconsistent", {
       code: inconsistency.code, step: "refresh_session", ownerId,
     });

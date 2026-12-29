@@ -160,6 +160,13 @@ describe("owner-scoped disconnected sign-in policy", () => {
     await expect(assertSignInMethodAuthenticationAllowed("survivor", recipe("survivor"), "public")).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
     expect(records.get("owner")![key]).toEqual(value);
     expect(records.get("survivor")![key]).toEqual(survivorRecord);
+
+    // Only the pinned owner's row still holds a valid record for this identity.
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    owners.set("survivor", user("survivor", [thirdparty("survivor", "apple", "separate"), thirdparty("google-new")]));
+    records.set("survivor", { [OWNER_PLAN_KEY]: plan, rownd_disconnected_sign_in_identity_bad: {} });
+    await expect(checkSignInMethodRefresh("survivor", recipe("google-new"), "public", {})).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
+    await expect(checkSignInMethodRefresh("survivor", recipe("survivor"), "public", {})).resolves.toBeUndefined();
   });
 
   it("writes a hashed top-level owner checkpoint and is idempotent after credential removal", async () => {
@@ -888,6 +895,18 @@ describe("owner-scoped disconnected sign-in policy", () => {
         arrange();
         await expectKept(code);
         await expect(assertSignInIdentityNotIndexed(input)).rejects.toMatchObject(denied);
+      });
+
+      it("keeps the session when only the owner lookup for the log fails", async () => {
+        records.set(indexId, { [indexEntry()[0]]: {} });
+        const getMapping = vi.mocked(SuperTokens.getUserIdMapping).getMockImplementation()!;
+        vi.mocked(SuperTokens.getUserIdMapping).mockImplementation(async (lookup) => {
+          // The policy check maps the owner once, before the index is read.
+          if (vi.mocked(UserMetadata.getUserMetadata).mock.calls.some(([id]) => id === indexId)) throw new Error("Core unavailable");
+          return getMapping(lookup);
+        });
+        vi.mocked(UserMetadata.getUserMetadata).mockClear();
+        await expectKept("DISCONNECT_POLICY_INVALID");
       });
 
       it("fails without a policy decision when the owner lookup keeps failing", async () => {
