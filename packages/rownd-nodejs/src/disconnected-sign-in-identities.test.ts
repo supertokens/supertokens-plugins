@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import SuperTokens from "supertokens-node";
 import UserMetadata from "supertokens-node/recipe/usermetadata";
@@ -8,6 +9,7 @@ import {
   assertNoDisconnectedSignInMethods,
   assertNoDisconnectedSignInMethodsAtInternalOwner,
   checkSignInMethodAuthentication,
+  checkSignInMethodRefresh,
   assertSignInIdentityNotIndexed,
   assertSignInMethodLinkAllowed,
   assertSignInMethodTenantAssociationAllowed,
@@ -28,6 +30,7 @@ import type { JsonRecord } from "./utils";
 import { fetchAdministrativeMigrationSource } from "./migration-email";
 import { prepareOwnerConsolidation } from "./migration-consolidation";
 import { setRowndClient } from "./rownd-repository";
+import { getPluginConfig, setPluginConfig } from "./config";
 import { OWNER_PLAN_KEY, readOwnerPlanCheckpoint, type OwnerPlanCheckpoint } from "./migration-owner-plan";
 
 type User = NonNullable<Awaited<ReturnType<typeof SuperTokens.getUser>>>;
@@ -157,6 +160,13 @@ describe("owner-scoped disconnected sign-in policy", () => {
     await expect(assertSignInMethodAuthenticationAllowed("survivor", recipe("survivor"), "public")).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
     expect(records.get("owner")![key]).toEqual(value);
     expect(records.get("survivor")![key]).toEqual(survivorRecord);
+
+    // Only the pinned owner's row still holds a valid record for this identity.
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    owners.set("survivor", user("survivor", [thirdparty("survivor", "apple", "separate"), thirdparty("google-new")]));
+    records.set("survivor", { [OWNER_PLAN_KEY]: plan, rownd_disconnected_sign_in_identity_bad: {} });
+    await expect(checkSignInMethodRefresh("survivor", recipe("google-new"), "public", {})).rejects.toMatchObject({ code: "SIGN_IN_METHOD_DISCONNECTED" });
+    await expect(checkSignInMethodRefresh("survivor", recipe("survivor"), "public", {})).resolves.toBeUndefined();
   });
 
   it("writes a hashed top-level owner checkpoint and is idempotent after credential removal", async () => {
@@ -656,5 +666,335 @@ describe("owner-scoped disconnected sign-in policy", () => {
     await expect(assertNoDisconnectedSignInMethodsAtInternalOwner("owner", {}, "survivor")).rejects.toMatchObject({ code: "DISCONNECT_RESTORATION_BLOCKED" });
     owners.set("survivor", user("survivor", [thirdparty("survivor", "apple", "separate")]));
     await expect(assertSignInMethodAuthenticationAllowed("survivor", recipe("survivor"), "public")).rejects.toMatchObject({ code: "DISCONNECT_OWNER_CHANGED" });
+  });
+
+  describe("refresh", () => {
+    const prefix = "rownd_disconnected_sign_in_identity_";
+    const intentKey = prefix + record.identityHash;
+    const completionKey = `${prefix}completion_${record.identityHash}`;
+    const malformedKey = `${prefix}bad`;
+    const indexId = `rownd_dsi:${record.identityHash}`;
+    const apple = () => thirdparty("apple", "apple", "apple-subject");
+    const denied = { code: "SIGN_IN_METHOD_DISCONNECTED" };
+    let events: Array<Record<string, unknown>>;
+    let previousConfig: ReturnType<typeof getPluginConfig>;
+
+    beforeEach(() => {
+      events = [];
+      previousConfig = getPluginConfig();
+      owners.set("owner", user("owner", [passwordless(), thirdparty(), apple()]));
+      for (const level of ["info", "warn", "error"] as const) {
+        vi.spyOn(console, level).mockImplementation((line) => { events.push({ level, ...JSON.parse(String(line)) }); });
+      }
+    });
+    afterEach(() => { setPluginConfig(previousConfig as Parameters<typeof setPluginConfig>[0]); });
+
+    const refresh = (recipeUserId = "google-old", userId = "owner", tenantId = "public") =>
+      checkSignInMethodRefresh(userId, recipe(recipeUserId), tenantId, {});
+    const patch = (id: string, fields: JsonRecord) => { records.set(id, { ...records.get(id), ...fields }); };
+    const inconsistencies = () => events.filter(({ event }) => event === "rownd_disconnect_refresh_inconsistent");
+    const expectKept = async (code: string | undefined, ...session: Parameters<typeof refresh>) => {
+      await expect(refresh(...session)).resolves.toBeUndefined();
+      expect(inconsistencies()).toEqual(code ? [{ level: "error", event: "rownd_disconnect_refresh_inconsistent", code,
+        step: "refresh_session", owner_hash: createHash("sha256").update("owner").digest("hex") }] : []);
+    };
+    const fence = () => ({ [`${prefix}owner_transition_conflict_${createHash("sha256").update("former").digest("hex")}`]:
+      { version: 1, userId: "owner", previousOwnerId: "former" } });
+
+    it.each([
+      ["a live SSO recipe", () => {}, "google-old", "owner"],
+      ["an unresolved recipe ID", () => {}, "ghost", "owner"],
+      ["a mapped user", () => { mappings.set("owner", "rownd-owner"); }, "google-old", "rownd-owner"],
+      ["conflicting mappings", () => { mappings.set("owner", "rownd-owner"); mappings.set("rownd-owner", "other"); }, "google-old", "rownd-owner"],
+    ])("keeps %s without records", async (_name, arrange, recipeId, userId) => {
+      arrange();
+      await expectKept(undefined, recipeId, userId);
+    });
+
+    it("adds no reads for a non-SSO method or an account without records", async () => {
+      await recordDisconnectedSignInMethod(input);
+      vi.mocked(UserMetadata.getUserMetadata).mockClear();
+      vi.mocked(SuperTokens.getUserIdMapping).mockClear();
+      await expectKept(undefined, "owner");
+      expect(UserMetadata.getUserMetadata).not.toHaveBeenCalled();
+      expect(SuperTokens.getUserIdMapping).not.toHaveBeenCalled();
+      records.clear();
+      vi.mocked(SuperTokens.getUser).mockClear();
+      await expectKept(undefined);
+      expect(SuperTokens.getUser).toHaveBeenCalledTimes(1);
+      // The owner, two other linked recipes, and the identity index.
+      expect(UserMetadata.getUserMetadata).toHaveBeenCalledTimes(4);
+      expect(SuperTokens.getUserIdMapping).toHaveBeenCalledTimes(1);
+    });
+
+    // The index is removed in these cases so that only the owner's records can deny.
+    const inconsistentSiblings: Array<[string, () => void]> = [
+      ["nothing else", () => {}],
+      ["a malformed sibling", () => patch("owner", { [malformedKey]: {} })],
+      ["a linked record of another owner", () => patch("apple", { [intentKey]: { ...record, userId: "former" } })],
+      ["an owner-transition fence", () => patch("owner", fence())],
+      ["a conflicting mapping", () => { mappings.set("owner", "rownd-owner"); mappings.set("rownd-owner", "other"); }],
+      ["a malformed index entry", () => records.set(indexId, { rownd_disconnected_sign_in_identity_index: {} })],
+    ];
+    const confirmed: Array<[string, () => Promise<void> | void, string?]> = [
+      ["a pending intent", () => {}],
+      ["a completion", () => completeDisconnectedSignInMethod(input)],
+      ["an intent for a removed recipe", () => { owners.set("owner", user("owner", [passwordless(), apple()])); }],
+      ["the identity under a recreated recipe", () => {
+        owners.set("owner", user("owner", [passwordless(), thirdparty("google-new"), apple()]));
+      }, "google-new"],
+      ["a readable unknown version", () => { records.set("owner", { [intentKey]: { ...record, version: 2 } }); }],
+      ["a retired primary anchor", () => {
+        records.set("owner", { rownd_retired_primary_anchor: { version: 1, userId: "owner", at: 1 } });
+        owners.set("owner", user("owner", [thirdparty(), apple()]));
+      }, "owner"],
+    ];
+    // Contradictory mappings hide a lone anchor from the owner lookup shared with sign-in, so neither path sees it.
+    const cases = confirmed.flatMap(([match, arrange, recipeId]) => inconsistentSiblings
+      .filter(([sibling]) => match !== "a retired primary anchor" || sibling !== "a conflicting mapping")
+      .map(([sibling, add]) => ({ match, arrange, recipeId, sibling, add })));
+    it.each(cases)("denies $match alongside $sibling", async ({ arrange, recipeId, add }) => {
+      await recordDisconnectedSignInMethod(input);
+      records.delete(indexId);
+      await arrange();
+      add();
+      await expect(refresh(recipeId)).rejects.toMatchObject(denied);
+      expect(inconsistencies()).toEqual([]);
+    });
+
+    it("denies a completion whose intent is gone", async () => {
+      await recordDisconnectedSignInMethod(input);
+      await completeDisconnectedSignInMethod(input);
+      records.delete(indexId);
+      delete records.get("owner")![intentKey];
+      expect(records.get("owner")).toHaveProperty(completionKey);
+      await expect(refresh()).rejects.toMatchObject(denied);
+    });
+
+    it("denies when only one of two conflicting owner copies is valid", async () => {
+      mappings.set("owner", "rownd-owner");
+      await recordDisconnectedSignInMethod({ ...input, userId: "rownd-owner" });
+      records.delete(indexId);
+      for (const id of ["owner", "rownd-owner"]) {
+        const valid = records.get(id);
+        records.set(id, { [intentKey]: {} });
+        await expect(refresh("google-old", "rownd-owner")).rejects.toMatchObject(denied);
+        records.set(id, valid!);
+      }
+    });
+
+    it("denies a disconnected recipe that the session names by its external ID after removal", async () => {
+      await recordDisconnectedSignInMethod(input);
+      records.delete(indexId);
+      owners.set("owner", user("owner", [passwordless(), apple()]));
+      mappings.set("google-old", "external-google");
+      await expect(refresh("external-google")).rejects.toMatchObject(denied);
+      patch("owner", { [malformedKey]: {} });
+      await expect(refresh("external-google")).rejects.toMatchObject(denied);
+    });
+
+    it("denies a retired primary recipe whose record is for another tenant, with or without a malformed sibling", async () => {
+      const retired = { ...record, tenantId: "other", recipeUserId: "owner",
+        identityHash: signInIdentityHash({ ...input, tenantId: "other" }) };
+      owners.set("owner", user("owner", [thirdparty(), apple()]));
+      records.set("owner", { [prefix + retired.identityHash]: retired });
+      await expect(refresh("owner")).rejects.toMatchObject(denied);
+      patch("owner", { [malformedKey]: {} });
+      await expect(refresh("owner")).rejects.toMatchObject(denied);
+    });
+
+    it("keeps a session when the same identity was only disconnected in another tenant", async () => {
+      owners.set("owner", user("owner", [passwordless(), thirdparty("google-old", "google", "subject", ["public", "other"]), apple()]));
+      await recordDisconnectedSignInMethod({ ...input, tenantId: "other" });
+      await expectKept(undefined);
+      patch("owner", { [malformedKey]: {} });
+      await expectKept("DISCONNECT_POLICY_INVALID");
+      await expect(refresh("google-old", "owner", "other")).rejects.toMatchObject(denied);
+    });
+
+    it("denies an identity disconnected by a former owner that only a fence names", async () => {
+      patch("owner", fence());
+      await expectKept("DISCONNECT_OWNER_CHANGED");
+      records.set("former", { [intentKey]: { ...record, userId: "former" } });
+      await expect(refresh()).rejects.toMatchObject(denied);
+      await expect(refresh("apple")).resolves.toBeUndefined();
+    });
+
+    it("follows fences between former owners without looping", async () => {
+      const conflictKey = (id: string) => `${prefix}owner_transition_conflict_${createHash("sha256").update(id).digest("hex")}`;
+      patch("owner", fence());
+      records.set("former", { [conflictKey("first")]: { version: 1, userId: "former", previousOwnerId: "first" } });
+      records.set("first", { [conflictKey("former")]: { version: 1, userId: "first", previousOwnerId: "former" } });
+      await expectKept("DISCONNECT_OWNER_CHANGED");
+      patch("first", { [intentKey]: { ...record, userId: "first" } });
+      await expect(refresh()).rejects.toMatchObject(denied);
+    });
+
+    it("denies the identity a linked former owner disconnected", async () => {
+      owners.set("other", user("other", [thirdparty("other", "google", "other-subject")]));
+      const factor = { ...input, userId: "other", recipeUserId: "other", providerUserId: "other-subject" };
+      await recordDisconnectedSignInMethod(factor);
+      records.delete(`rownd_dsi:${signInIdentityHash(factor)}`);
+      owners.delete("other");
+      owners.set("owner", user("owner", [passwordless(), thirdparty("other", "google", "other-subject"), apple()]));
+      await expect(refresh("other")).rejects.toMatchObject(denied);
+      await expectKept("DISCONNECT_OWNER_CHANGED", "apple");
+    });
+
+    it.each(["compatibility", "dual-write", "canonical"] as const)("applies the same decisions in %s mode", async (metadataMode) => {
+      setPluginConfig({ metadataMode } as Parameters<typeof setPluginConfig>[0]);
+      mappings.set("owner", "rownd-owner");
+      await expectKept(undefined, "google-old", "rownd-owner");
+      await recordDisconnectedSignInMethod({ ...input, userId: "rownd-owner" });
+      await expect(refresh("google-old", "rownd-owner")).rejects.toMatchObject(denied);
+      await expectKept(undefined, "apple", "rownd-owner");
+      for (const id of ["owner", "rownd-owner"]) patch(id, { [malformedKey]: {} });
+      records.delete(indexId);
+      await expect(refresh("google-old", "rownd-owner")).rejects.toMatchObject(denied);
+      await expectKept("DISCONNECT_POLICY_INVALID", "apple", "rownd-owner");
+    });
+
+    it("denies an interrupted canonical reconnect whose remaining policy is only on the internal owner", async () => {
+      setPluginConfig({ metadataMode: "canonical" } as Parameters<typeof setPluginConfig>[0]);
+      mappings.set("owner", "rownd-owner");
+      await recordDisconnectedSignInMethod({ ...input, userId: "rownd-owner" });
+      records.delete(indexId);
+      records.set("rownd-owner", { [`rownd_sign_in_method_reconnect_${record.identityHash}`]: { version: 1, attemptId: "attempt",
+        userId: "owner", tenantId: "public", providerId: "google", identityHash: record.identityHash,
+        disconnectedRecipeUserId: "google-old", startedAt: 1 } });
+      await expect(refresh("google-old", "rownd-owner")).rejects.toMatchObject(denied);
+      patch("rownd-owner", { [malformedKey]: {} });
+      await expect(refresh("google-old", "rownd-owner")).rejects.toMatchObject(denied);
+    });
+
+    it.each<[string, string, () => void, string?, string?]>([
+      ["a malformed record", "DISCONNECT_POLICY_INVALID", () => patch("owner", { [malformedKey]: {} })],
+      ["an owner-transition fence", "DISCONNECT_OWNER_CHANGED", () => patch("owner", fence())],
+      ["a linked record of another owner", "DISCONNECT_OWNER_CHANGED", () => patch("google-old", { [intentKey]: { ...record, userId: "former" } })],
+      ["an unresolvable recipe ID", "DISCONNECT_OWNER_CHANGED", () => {}, "ghost"],
+      ["a tenant the recipe is not in", "DISCONNECT_OWNER_CHANGED", () => {}, "apple", "other"],
+    ])("keeps and logs %s without a match", async (_name, code, arrange, recipeId = "apple", tenantId) => {
+      await recordDisconnectedSignInMethod(input);
+      arrange();
+      await expectKept(code, recipeId, "owner", tenantId);
+      expect(JSON.stringify(events)).not.toMatch(/google-old|ghost|subject|former|"owner"/);
+      if (recipeId === "apple" && !tenantId) {
+        await expect(assertSignInMethodAuthenticationAllowed("owner", recipe(recipeId), "public")).rejects.toMatchObject({ code });
+      }
+    });
+
+    describe("identity index", () => {
+      beforeEach(async () => {
+        owners.set("other", user("other", [thirdparty("other-google")]));
+        owners.set("owner", user("owner", [passwordless(), apple()]));
+        await recordDisconnectedSignInMethod({ ...input, userId: "other", recipeUserId: "other-google" });
+        owners.set("other", user("other", [passwordless()]));
+        owners.set("owner", user("owner", [passwordless(), thirdparty(), apple()]));
+      });
+      const indexEntry = () => Object.entries(records.get(indexId)!)[0]! as [string, JsonRecord];
+
+      it("denies while the indexed owner exists, with or without inconsistent records", async () => {
+        await expect(refresh()).rejects.toMatchObject(denied);
+        patch(indexId, { rownd_disconnected_sign_in_identity_index: {} });
+        await expect(refresh()).rejects.toMatchObject(denied);
+        patch("owner", { [malformedKey]: {} });
+        await expect(refresh()).rejects.toMatchObject(denied);
+        expect(inconsistencies()).toEqual([]);
+      });
+
+      it("keeps the session once the indexed owner is deleted", async () => {
+        owners.delete("other");
+        await expectKept(undefined);
+      });
+
+      it("denies when a missing owner was moved to a live account", async () => {
+        owners.delete("other");
+        owners.set("target", user("target", [passwordless()]));
+        records.set("other", { rownd_migration_canonical_target: "target" });
+        await expect(refresh()).rejects.toMatchObject(denied);
+      });
+
+      it.each<[string, (key: string, value: JsonRecord) => JsonRecord]>([
+        ["of an unknown version", (key, value) => ({ [key]: { ...value, version: 2 } })],
+        ["under the wrong key", (key, value) => ({ [`${key}0`]: value })],
+      ])("denies an entry %s that still names a live owner", async (_name, change) => {
+        records.set(indexId, change(...indexEntry()));
+        await expect(refresh()).rejects.toMatchObject(denied);
+      });
+
+      it.each<[string, string, () => void]>([
+        ["a malformed entry", "DISCONNECT_POLICY_INVALID", () => records.set(indexId, { [indexEntry()[0]]: {} })],
+        ["an entry for another tenant", "DISCONNECT_POLICY_INVALID", () => {
+          const [key, value] = indexEntry();
+          records.set(indexId, { [key]: { ...value, tenantId: "other" } });
+        }],
+        ["a missing owner that is still mapped", "DISCONNECT_OWNER_CHANGED", () => {
+          owners.delete("other");
+          mappings.set("other", "still-mapped");
+        }],
+      ])("keeps and logs %s, while sign-in still denies it", async (_name, code, arrange) => {
+        arrange();
+        await expectKept(code);
+        await expect(assertSignInIdentityNotIndexed(input)).rejects.toMatchObject(denied);
+      });
+
+      it("keeps the session when only the owner lookup for the log fails", async () => {
+        records.set(indexId, { [indexEntry()[0]]: {} });
+        const getMapping = vi.mocked(SuperTokens.getUserIdMapping).getMockImplementation()!;
+        vi.mocked(SuperTokens.getUserIdMapping).mockImplementation(async (lookup) => {
+          // The policy check maps the owner once, before the index is read.
+          if (vi.mocked(UserMetadata.getUserMetadata).mock.calls.some(([id]) => id === indexId)) throw new Error("Core unavailable");
+          return getMapping(lookup);
+        });
+        vi.mocked(UserMetadata.getUserMetadata).mockClear();
+        await expectKept("DISCONNECT_POLICY_INVALID");
+      });
+
+      it("fails without a policy decision when the owner lookup keeps failing", async () => {
+        const getUser = vi.mocked(SuperTokens.getUser).getMockImplementation()!;
+        vi.mocked(SuperTokens.getUser).mockImplementation(async (id, context) => {
+          if (id === "other") throw new Error("Core unavailable");
+          return getUser(id, context);
+        });
+        await expect(refresh()).rejects.toThrow("Core unavailable");
+        await expect(assertSignInIdentityNotIndexed(input)).rejects.toMatchObject(denied);
+      });
+    });
+
+    it("retries a transient read with a fresh Core cache and then decides", async () => {
+      const read = vi.mocked(UserMetadata.getUserMetadata);
+      const cached = { _default: { coreCallCache: { stale: true } } };
+      read.mockRejectedValueOnce(new Error("Core unavailable"));
+      await expect(checkSignInMethodRefresh("owner", recipe("google-old"), "public", cached)).resolves.toBeUndefined();
+      expect(read.mock.calls[0]![1]).toBe(cached);
+      expect(read.mock.calls[read.mock.calls.length - 1]![1]).toMatchObject({ _default: { coreCallCache: {} } });
+      expect(read.mock.calls[read.mock.calls.length - 1]![1]!._default.coreCallCache).not.toHaveProperty("stale");
+      expect(cached._default.coreCallCache).toEqual({ stale: true });
+      await recordDisconnectedSignInMethod(input);
+      read.mockRejectedValueOnce(new Error("Core unavailable"));
+      await expect(refresh()).rejects.toMatchObject(denied);
+    });
+
+    it("stops after two retries and never retries a policy decision", async () => {
+      const getUser = vi.mocked(SuperTokens.getUser);
+      vi.mocked(UserMetadata.getUserMetadata).mockRejectedValue(new Error("Core unavailable"));
+      await expect(refresh()).rejects.toThrow("Core unavailable");
+      expect(getUser).toHaveBeenCalledTimes(3);
+      vi.mocked(UserMetadata.getUserMetadata).mockImplementation(async (id) =>
+        ({ status: "OK", metadata: structuredClone(records.get(id) ?? {}) }));
+      records.set("owner", { rownd_retired_primary_anchor: { version: 1, userId: "owner", at: 1 } });
+      owners.set("owner", user("owner", [thirdparty()]));
+      getUser.mockClear();
+      await expect(refresh("owner")).rejects.toMatchObject(denied);
+      expect(getUser.mock.calls.length).toBeLessThan(3);
+    });
+
+    it("does not retry after a slow failure", async () => {
+      const now = vi.spyOn(Date, "now").mockReturnValueOnce(0).mockReturnValue(5000);
+      vi.mocked(UserMetadata.getUserMetadata).mockRejectedValue(new Error("Core timed out"));
+      await expect(refresh()).rejects.toThrow("Core timed out");
+      expect(SuperTokens.getUser).toHaveBeenCalledTimes(1);
+      now.mockRestore();
+    });
   });
 });

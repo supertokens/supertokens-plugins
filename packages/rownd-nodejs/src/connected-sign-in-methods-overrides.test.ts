@@ -100,6 +100,29 @@ describe("durable policy recipe seams", () => {
     expect(session.revokeSession).toHaveBeenCalledOnce();
   });
 
+  it("logs a refresh denial before revoking and withholds tokens when revocation fails", async () => {
+    vi.mocked(checkSignInMethodRefresh).mockRejectedValueOnce(new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED"));
+    const steps: string[] = [];
+    for (const level of ["warn", "error"] as const) {
+      vi.spyOn(console, level).mockImplementation((line) => { steps.push(JSON.parse(String(line)).event); });
+    }
+    session.revokeSession.mockImplementationOnce(async () => {
+      steps.push("revoke");
+      throw new Error("Core rejected session handle");
+    });
+    await expect(overrides.session.functions({ refreshSession: async () => session }).refreshSession({ userContext: {} }))
+      .rejects.toMatchObject({ type: Session.Error.UNAUTHORISED, payload: { clearTokens: true } });
+    expect(steps).toEqual(["rownd_disconnect_auth_denied", "revoke", "rownd_disconnect_revocation_failed"]);
+  });
+
+  it("fails a refresh without revoking when the check cannot read Core", async () => {
+    vi.mocked(checkSignInMethodRefresh).mockRejectedValueOnce(new Error("Core unavailable"));
+    const original = { refreshSession: vi.fn(async () => session) };
+    await expect(overrides.session.functions(original).refreshSession({ userContext: {} })).rejects.toThrow("Core unavailable");
+    expect(original.refreshSession).toHaveBeenCalledOnce();
+    expect(session.revokeSession).not.toHaveBeenCalled();
+  });
+
   it("blocks explicit linking and tenant reassociation before Core writes", async () => {
     vi.mocked(assertSignInMethodLinkAllowed).mockRejectedValueOnce(new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED"));
     vi.mocked(assertSignInMethodTenantAssociationAllowed).mockRejectedValueOnce(new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED"));

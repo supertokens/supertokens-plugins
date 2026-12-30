@@ -18,7 +18,7 @@ import Multitenancy from "supertokens-node/recipe/multitenancy";
 import { init } from "./plugin";
 import { getPluginConfig } from "./config";
 import { assertNoDisconnectedSignInMethods, assertSignInIdentityNotIndexed, getDisconnectedSignInMethods, hasSignInMethodPolicy, inspectSignInMethodPolicy,
-  isDisconnectedSignInMethodMetadataKey, publishSignInMethodPolicy, repairSignInMethodPolicy } from "./disconnected-sign-in-identities";
+  isDisconnectedSignInMethodMetadataKey, publishSignInMethodPolicy, repairSignInMethodPolicy, signInIdentityHash } from "./disconnected-sign-in-identities";
 import { republishAfterMigration } from "./canonical-republish";
 import { setRowndClient, setRowndTokenValidator } from "./rownd-repository";
 import { getAdministrativeRepairMetadata } from "./migration-admin-email";
@@ -895,6 +895,58 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
       }
     } finally {
       Object.assign(config, previous);
+    }
+  });
+
+  it.each(["compatibility", "dual-write", "canonical"] as const)("separates inconsistent policy from a confirmed disconnect on refresh (%s)", async (metadataMode) => {
+    const config = getPluginConfig()!;
+    const previous = config.metadataMode;
+    config.metadataMode = metadataMode;
+    const events: string[] = [];
+    const logs = (["warn", "error"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation((line) => { events.push(String(line)); }));
+    const refresh = (token: string) => request(`${origin}/session/refresh`, { method: "POST",
+      headers: { authorization: `Bearer ${token}`, "st-auth-mode": "header", rid: "session" } });
+    try {
+      const f = await fixture();
+      const handle = f.ssoSession.getHandle();
+      const malformed = { rownd_disconnected_sign_in_identity_invalid: true };
+      await UserMetadata.updateUserMetadata(f.internalId, malformed);
+      await UserMetadata.updateUserMetadata(f.rowndId, malformed);
+      const kept = await refresh(f.ssoSession.getAllSessionTokensDangerously().refreshToken!);
+      expect(kept.status).toBe(200);
+      expect(kept.headers.get("st-access-token")).toBeTruthy();
+      expect(events.filter((line) => line.includes('"event":"rownd_disconnect_refresh_inconsistent"'))).toHaveLength(1);
+
+      let failures = 1;
+      interruptCoreRequest = (path, method) => {
+        if (method === "get" && path.endsWith("/recipe/user/metadata") && failures-- > 0) throw new Error("Injected Core read failure");
+      };
+      const retried = await refresh(kept.headers.get("st-refresh-token")!);
+      expect(retried.headers.get("st-access-token")).toBeTruthy();
+      expect(failures).toBeLessThan(1);
+
+      interruptCoreRequest = (path, method) => {
+        if (method === "get" && path.endsWith("/recipe/user/metadata")) throw new Error("Injected Core read failure");
+      };
+      await expect(refresh(retried.headers.get("st-refresh-token")!)).rejects.toThrow("Injected Core read failure");
+      interruptCoreRequest = undefined;
+      expect(await Session.getSessionInformation(handle)).toBeDefined();
+
+      // A committed intent without its index entry or completion is a pending disconnect.
+      const identityHash = signInIdentityHash({ tenantId: "public", providerId: "google", providerUserId: f.subject });
+      const intent = { [`rownd_disconnected_sign_in_identity_${identityHash}`]: { version: 1, userId: f.internalId,
+        tenantId: "public", recipeUserId: f.internalId, providerId: "google", identityHash } };
+      await UserMetadata.updateUserMetadata(f.internalId, intent);
+      await UserMetadata.updateUserMetadata(f.rowndId, intent);
+      const denied = await refresh(retried.headers.get("st-refresh-token")!);
+      expect(denied.status).toBe(401);
+      expect(denied.headers.get("st-access-token")).toBe("");
+      expect(await Session.getSessionInformation(handle)).toBeUndefined();
+    } finally {
+      interruptCoreRequest = undefined;
+      for (const log of logs) log.mockRestore();
+      config.metadataMode = previous;
     }
   });
 
