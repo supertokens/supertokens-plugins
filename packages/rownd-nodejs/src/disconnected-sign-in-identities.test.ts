@@ -789,6 +789,45 @@ describe("owner-scoped disconnected sign-in policy", () => {
       owners.set("owner", user("owner", [passwordless(), apple()]));
       mappings.set("google-old", "external-google");
       await expect(refresh("external-google")).rejects.toMatchObject(denied);
+      patch("owner", { [malformedKey]: {} });
+      await expect(refresh("external-google")).rejects.toMatchObject(denied);
+    });
+
+    it("denies a retired primary recipe whose record is for another tenant, with or without a malformed sibling", async () => {
+      const retired = { ...record, tenantId: "other", recipeUserId: "owner",
+        identityHash: signInIdentityHash({ ...input, tenantId: "other" }) };
+      owners.set("owner", user("owner", [thirdparty(), apple()]));
+      records.set("owner", { [prefix + retired.identityHash]: retired });
+      await expect(refresh("owner")).rejects.toMatchObject(denied);
+      patch("owner", { [malformedKey]: {} });
+      await expect(refresh("owner")).rejects.toMatchObject(denied);
+    });
+
+    it("keeps a session when the same identity was only disconnected in another tenant", async () => {
+      owners.set("owner", user("owner", [passwordless(), thirdparty("google-old", "google", "subject", ["public", "other"]), apple()]));
+      await recordDisconnectedSignInMethod({ ...input, tenantId: "other" });
+      await expectKept(undefined);
+      patch("owner", { [malformedKey]: {} });
+      await expectKept("DISCONNECT_POLICY_INVALID");
+      await expect(refresh("google-old", "owner", "other")).rejects.toMatchObject(denied);
+    });
+
+    it("denies an identity disconnected by a former owner that only a fence names", async () => {
+      patch("owner", fence());
+      await expectKept("DISCONNECT_OWNER_CHANGED");
+      records.set("former", { [intentKey]: { ...record, userId: "former" } });
+      await expect(refresh()).rejects.toMatchObject(denied);
+      await expect(refresh("apple")).resolves.toBeUndefined();
+    });
+
+    it("follows fences between former owners without looping", async () => {
+      const conflictKey = (id: string) => `${prefix}owner_transition_conflict_${createHash("sha256").update(id).digest("hex")}`;
+      patch("owner", fence());
+      records.set("former", { [conflictKey("first")]: { version: 1, userId: "former", previousOwnerId: "first" } });
+      records.set("first", { [conflictKey("former")]: { version: 1, userId: "first", previousOwnerId: "former" } });
+      await expectKept("DISCONNECT_OWNER_CHANGED");
+      patch("first", { [intentKey]: { ...record, userId: "first" } });
+      await expect(refresh()).rejects.toMatchObject(denied);
     });
 
     it("denies the identity a linked former owner disconnected", async () => {
@@ -875,9 +914,11 @@ describe("owner-scoped disconnected sign-in policy", () => {
         await expect(refresh()).rejects.toMatchObject(denied);
       });
 
-      it("denies an unknown entry version that still names a live owner", async () => {
-        const [key, value] = indexEntry();
-        records.set(indexId, { [key]: { ...value, version: 2 } });
+      it.each<[string, (key: string, value: JsonRecord) => JsonRecord]>([
+        ["of an unknown version", (key, value) => ({ [key]: { ...value, version: 2 } })],
+        ["under the wrong key", (key, value) => ({ [`${key}0`]: value })],
+      ])("denies an entry %s that still names a live owner", async (_name, change) => {
+        records.set(indexId, change(...indexEntry()));
         await expect(refresh()).rejects.toMatchObject(denied);
       });
 

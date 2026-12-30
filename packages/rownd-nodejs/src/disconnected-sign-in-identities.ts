@@ -118,7 +118,7 @@ function readIndexEntries(metadata: Record<string, unknown>) {
       return {
         key,
         entry: readable?.version === 1 && (key === indexField || key === ownerIndexKey(readable.ownerId)) ? readable : undefined,
-        unknownVersion: readable?.version !== undefined && readable.version !== 1 ? readable : undefined,
+        readable,
       };
     });
 }
@@ -903,7 +903,8 @@ export async function checkSignInMethodRefresh(userId: string, recipeUserId: Rec
       await inspectRefresh(userId, recipeUserId, tenantId, attempt === 0 ? context : uncachedContext(context));
       return;
     } catch (error) {
-      // Core has already rotated the refresh token, so a failed read here costs the client its session.
+      // Core has already issued new tokens, and a failed check withholds them. The client must retry with its old
+      // refresh token, which Core on CDI 5.6+ accepts only for a grace period (30 seconds by default).
       const delay = refreshRetryDelaysMs[attempt];
       if (error instanceof DisconnectedSignInMethodError || delay === undefined ||
         Date.now() - startedAt + delay > refreshRetryWindowMs) throw error;
@@ -973,18 +974,26 @@ async function assertNoConfirmedDisconnect(
     for (const id of pinnedOwners(owner.id, metadata)) if (!rows.has(id)) rows.set(id, id);
   }
 
-  const matches = await Promise.all([...rows].map(async ([rowId, internalId]) => {
+  const matchesRow = async ([rowId, internalId]: [string, string]) => {
     const metadata = await read(rowId);
     return [...new Set([rowId, internalId])].some((boundId) => {
-      const { intents, completions, unknown } = inspectPolicyRow(boundId, metadata);
+      const { intents, completions, unknown, fences } = inspectPolicyRow(boundId, metadata);
+      for (const { previousOwnerId } of fences) if (!rows.has(previousOwnerId)) rows.set(previousOwnerId, previousOwnerId);
       const records = [...intents, ...completions];
       return (recipeIds.has(boundId) && (retiredAnchorKey in metadata || records.some((entry) => entry.recipeUserId === boundId))) ||
         records.some((entry) => entry.tenantId === tenantId && recipeIds.has(entry.recipeUserId)) ||
         [...records, ...unknown.map(({ identity }) => identity)].some((entry) =>
           entry?.tenantId === tenantId && hashes.has(entry.identityHash));
     });
-  }));
-  if (matches.includes(true)) throw new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", owner.id);
+  };
+  // Reading a row can add the former owners its fences name, whose disconnects still apply to this account.
+  for (let checked = 0; checked < rows.size;) {
+    const batch = [...rows].slice(checked);
+    checked = rows.size;
+    if ((await Promise.all(batch.map(matchesRow))).includes(true)) {
+      throw new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", owner.id);
+    }
+  }
   return methods;
 }
 
@@ -993,8 +1002,8 @@ async function inspectRefreshIndex(method: User["loginMethods"][number], tenantI
   const identity = { tenantId, providerId: method.thirdParty.id, providerUserId: method.thirdParty.userId };
   const { metadata } = await UserMetadata.getUserMetadata(indexPrefix + signInIdentityHash(identity), context);
   let inconsistency: DisconnectedSignInMethodError | undefined;
-  for (const { entry, unknownVersion } of readIndexEntries(metadata)) {
-    const indexed = entry ?? unknownVersion;
+  // The row's ID already names the identity, so an entry with an unknown version or key still counts if its owner is live.
+  for (const { readable: indexed } of readIndexEntries(metadata)) {
     if (!indexed || indexed.tenantId !== tenantId || indexed.providerId !== identity.providerId) {
       inconsistency ??= new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID");
       continue;

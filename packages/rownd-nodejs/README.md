@@ -125,7 +125,9 @@ including an unresolvable recipe ID or index entry), refresh keeps the session a
 `rownd_disconnect_refresh_inconsistent` at error level with the code and hashed owner ID.
 Alert on this event: sign-in can still reject the account until the policy is repaired.
 Failed Core reads are retried up to twice within about a second. If they keep failing, the
-refresh request fails without publishing tokens or revoking the session.
+refresh request fails without publishing tokens or revoking the session. The client keeps its
+old refresh token, which Core on CDI 5.6 and later accepts only for a grace period
+(`refresh_token_rotation_grace_period`, 30 seconds by default). A retry after that signs the user out.
 
 Disconnect revokes Core sessions before and after removing the recipe. A
 previously issued access token can still pass stateless verification until expiry.
