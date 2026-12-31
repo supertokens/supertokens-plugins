@@ -312,11 +312,13 @@ export async function disconnectConnectedSignInMethod(input: ConnectedSignInMeth
     }
   };
   let step = "intent";
+  let intentMayBeSaved = false;
   try {
     // Intent precedes every destructive call and survives an ambiguous response.
     await recordDisconnectedSignInMethod(target, userContext, async () => {
       await verify();
       proof = await assertRetainedPasswordlessAuthentication(proofInput);
+      intentMayBeSaved = true;
     });
     step = "revoke_before_removal";
     assertRetainedPasswordlessAuthenticationFresh(proof);
@@ -356,6 +358,15 @@ export async function disconnectConnectedSignInMethod(input: ConnectedSignInMeth
     const code = error instanceof DisconnectedSignInMethodError ? error.code : error instanceof RowndSignInMethodError
       ? error.errorCode : "SIGN_IN_METHOD_OPERATION_INCOMPLETE";
     logSignInMethodPolicy(signInMethodPolicyFailureLevel(code), "rownd_disconnect_step_failed", { ...logFields, step, code });
+    if (intentMayBeSaved) {
+      // The intent already blocks this method from signing in, but nothing else ends its existing sessions.
+      const revocations = await Promise.allSettled([...sessionUserIds].map(async (id) =>
+        Session.revokeAllSessionsForUser(id, sessionOwnerIds.has(id), undefined, userContext)));
+      const failed = revocations.filter(({ status }) => status === "rejected").length;
+      if (failed) {
+        logSignInMethodPolicy("error", "rownd_disconnect_revocation_failed", { ...logFields, step, code, count: failed });
+      }
+    }
     throw error;
   }
   return { status: "OK" as const, signed_out: true as const };

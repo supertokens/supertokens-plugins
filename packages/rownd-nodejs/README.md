@@ -81,7 +81,9 @@ A sign-in racing the removal can leave a standalone recipe user, but the
 denied attempt does not issue a session. See the cleanup procedure below.
 
 The plugin stores intent and the per-tenant identity index before destructive work.
-Neither is rolled back. After interrupted cleanup, sign in with the retained email
+Neither is rolled back. If the disconnect fails once the intent may have been saved, the plugin
+also tries to revoke every session of the account, including the one making the request, and
+returns the original error. After interrupted cleanup, sign in with the retained email
 and retry the pending row. This also rebuilds the index if Core committed intent
 but the index write failed. Completion does not lift suppression.
 The primary ID, Rownd mapping, canonical email, profile, tenant roles and backend
@@ -104,44 +106,50 @@ recipe's ID; the plugin does not silently change which factor a session represen
 This remains true after the owner reconnects: the newly linked recipe has its own ID.
 
 Enforcement stays on at sign-in, session issuance, linking and tenant association
-regardless of the management flag. `getSession` still uses normal SDK verification;
-every successful SDK refresh adds one Core user lookup, even for apps with
-management disabled and accounts without policy. For a real SSO recipe or an
-unresolved recipe ID, the plugin also checks disconnect policy and the applicable
-identity index before publishing refreshed tokens. A refresh token may predate
-a policy change, and the refresh response does not identify the credential type
-or current policy.
-
-A refresh ends the session only for a confirmed disconnect: a valid intent, completion or
-retired primary anchor that matches the session's method, a readable matching record of an
-unknown version, or an identity-index entry whose owner still exists. Each record is
-checked on its own, so an unrelated malformed or conflicting record cannot hide a match.
-The plugin logs `rownd_disconnect_auth_denied`, revokes the session and returns
-`UNAUTHORISED` with cleared tokens. If revocation fails, it also logs
-`rownd_disconnect_revocation_failed` and still withholds the tokens.
-
-If policy is only inconsistent (`DISCONNECT_OWNER_CHANGED` or `DISCONNECT_POLICY_INVALID`,
-including an unresolvable recipe ID or index entry), refresh keeps the session and logs
-`rownd_disconnect_refresh_inconsistent` at error level with the code and hashed owner ID.
-Alert on this event: sign-in can still reject the account until the policy is repaired.
-Failed Core reads are retried up to twice within about a second. If they keep failing, the
-refresh request fails without publishing tokens or revoking the session. The client keeps its
-old refresh token, which Core on CDI 5.6 and later accepts only for a grace period
-(`refresh_token_rotation_grace_period`, 30 seconds by default). A retry after that signs the user out.
+regardless of the management flag. `getSession` and session refresh use the SDK as is: the plugin
+doesn't check disconnect policy there and adds no Core calls.
 
 Disconnect revokes Core sessions before and after removing the recipe. A
 previously issued access token can still pass stateless verification until expiry.
 For sensitive endpoints, use `checkDatabase: true` to check Core revocation.
-The issuance/publication checks and session revocation aren't one transaction.
-The buffered Passwordless and ThirdParty HTTP APIs recheck policy after issuing
-a session and before returning its credentials. If that check misses a later
-disconnect, the session already exists for disconnect's revocation to find.
-Other `createNewSession` calls (including app code, guest issuance and
-`/migrate`) check policy before creating the session, not after. If one creates
-a session after a concurrent disconnect's final revocation, its access token
-can still verify until expiry or revocation is checked. Serialize custom issuance
-with disconnect where that race is unacceptable. Don't restore or move
-credentials directly in Core: those changes bypass the plugin's checks.
+The issuance/publication checks and session revocation aren't one transaction, so policy is
+checked again after a session is created and before its tokens are returned:
+
+- The buffered Passwordless and ThirdParty HTTP APIs recheck policy before returning credentials.
+- Other `createNewSession` calls for a real SSO recipe (including app code and `/migrate`) read
+  the identity index again, outside the Core call cache. If the method was disconnected
+  meanwhile, the plugin logs `rownd_disconnect_auth_denied`, revokes the new session and returns
+  `UNAUTHORISED` (`/migrate` returns HTTP 400). If Core can't be read, it revokes the new session and rethrows the error.
+  Passwordless and guest sessions need no second check.
+
+If the recheck runs too early to see a disconnect, that disconnect's own revocation finds the session.
+
+#### Sessions that can outlive a disconnect
+
+Refresh does not look for disconnected methods. A session that escapes revocation keeps working
+**for as long as the client keeps refreshing it**, because each refresh extends its expiry:
+
+- **Interrupted disconnects.** The process crashes after the intent is saved but before sessions are
+  revoked, or a Core outage also blocks the extra revocation. New sign-ins with the method are
+  blocked, but its existing sessions stay active until the disconnect is retried.
+- **Changes made directly in Core.** They bypass the plugin's checks. Don't restore or move
+  credentials there.
+- **Backends without the plugin, or on an older version during a rollout.** They can create a
+  session without the second check. Upgrade every instance.
+- **Sessions that escaped before this version.** Earlier versions ended them on refresh.
+
+Alert on these events:
+
+- `rownd_disconnect_step_failed`: a disconnect failed. Check that the user has retried it, or revoke
+  the account's sessions.
+- `rownd_disconnect_revocation_failed`: sessions could not be revoked. With step `create_session`, the
+  new session's tokens were never returned, so no action is needed. With any other step, revoke
+  the account's sessions.
+
+A crash logs nothing. To check an account, call `inspectSignInMethodPolicy({ userId })`: an intent
+without `completed: true` is a disconnect that never finished. There is no way to list all such
+accounts, because Core can't search metadata. To end every session of an account, call
+`Session.revokeAllSessionsForUser(userId)` from `supertokens-node/recipe/session`.
 
 Ordinary sign-in uses the existing owner metadata read. Real-provider SSO adds
 one identity-index read on return and a second after a new recipe is created.
@@ -214,10 +222,10 @@ recipe is not a supported way to move or clear disconnect policy.
 ### Support procedure
 
 1. For an incomplete disconnect, have the user sign in with the retained email and
-   finish the pending row. If it fails again, correlate the logged failure step
+   finish the pending row. Until then, revoke the account's sessions if they may have survived (see
+   [Sessions that can outlive a disconnect](#sessions-that-can-outlive-a-disconnect)). If it fails again, correlate the logged failure step
    and code with the SHA-256 hash of the internal owner ID.
-2. For `DISCONNECT_OWNER_CHANGED` or `DISCONNECT_POLICY_INVALID`, including in
-   `rownd_disconnect_refresh_inconsistent` logs, run
+2. For `DISCONNECT_OWNER_CHANGED` or `DISCONNECT_POLICY_INVALID`, run
    `inspectSignInMethodPolicy({ userId, tenantId })` **server-side**. It reports
    intents, completions, reconnect attempts, retired anchors, invalid records, fences, unknown versions, dual ID
    mappings, and linked/pinned owners. Treat the output as sensitive.
@@ -239,8 +247,7 @@ recipe is not a supported way to move or clear disconnect policy.
    erase the owner's index entries and leftover metadata. Recipe-only deletion
    used to disconnect a method does not erase policy. Core-direct deletions
    bypass cleanup; sign-in treats entries as lapsed only after a fresh owner
-   absence check succeeds. At sign-in, mapping conflicts and lookup errors fail closed;
-   see the refresh behavior above for existing sessions.
+   absence check succeeds. Mapping conflicts and lookup errors fail closed.
    For erasure after Core-direct deletion or a failed cleanup, use the **original
    internal owner ID**: preview `repairSignInMethodPolicy({ userId, remove:
    ["deleted-owner"], dryRun: true })`, review the metadata keys and index IDs,

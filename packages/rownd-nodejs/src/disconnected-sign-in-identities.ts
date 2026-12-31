@@ -36,6 +36,8 @@ const indexField = "rownd_disconnected_sign_in_identity_index";
 const indexPrefix = "rownd_dsi:";
 const reconnectPrefix = "rownd_sign_in_method_reconnect_";
 const retiredAnchorKey = "rownd_retired_primary_anchor";
+/** User context key for callers that check disconnect policy themselves between creating a session and publishing it. */
+export const SESSION_POLICY_CHECKED_BY_CALLER = Symbol("rownd.sessionPolicyCheckedByCaller");
 const isHash = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
 type ReconnectRecord = {
@@ -112,15 +114,13 @@ function ownerIndexKey(ownerId: string) {
 
 function readIndexEntries(metadata: Record<string, unknown>) {
   return Object.entries(metadata ?? {}).filter(([key]) => key === indexField || key.startsWith(`${indexField}:`))
-    .map(([key, value]) => {
-      const readable = isRecord(value) && nonempty(value.ownerId) && nonempty(value.tenantId) && realProvider(value.providerId)
-        ? { version: value.version, ownerId: value.ownerId, tenantId: value.tenantId, providerId: value.providerId } : undefined;
-      return {
-        key,
-        entry: readable?.version === 1 && (key === indexField || key === ownerIndexKey(readable.ownerId)) ? readable : undefined,
-        readable,
-      };
-    });
+    .map(([key, value]) => ({
+      key,
+      entry: isRecord(value) && value.version === 1 && nonempty(value.ownerId) &&
+        nonempty(value.tenantId) && realProvider(value.providerId) &&
+        (key === indexField || key === ownerIndexKey(value.ownerId))
+        ? { ownerId: value.ownerId, tenantId: value.tenantId, providerId: value.providerId } : undefined,
+    }));
 }
 
 export async function assertSignInIdentityNotIndexed(identity: Identity, userContext?: Context) {
@@ -129,15 +129,12 @@ export async function assertSignInIdentityNotIndexed(identity: Identity, userCon
   for (const { entry } of readIndexEntries(metadata)) {
     if (entry && entry.tenantId === identity.tenantId && entry.providerId === identity.providerId &&
       await confirmedAbsentOwner(entry.ownerId, userContext).catch(() => false)) continue;
-    throw indexDenial(identity, "signin", entry?.ownerId);
+    logSignInMethodPolicy("warn", "rownd_disconnect_index_denied", {
+      code: "SIGN_IN_METHOD_DISCONNECTED", step: "signin", tenantId: identity.tenantId,
+      providerId: identity.providerId, ownerId: entry?.ownerId,
+    });
+    throw new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", entry?.ownerId);
   }
-}
-
-function indexDenial(identity: Identity, step: string, ownerId?: string) {
-  logSignInMethodPolicy("warn", "rownd_disconnect_index_denied", {
-    code: "SIGN_IN_METHOD_DISCONNECTED", step, tenantId: identity.tenantId, providerId: identity.providerId, ownerId,
-  });
-  return new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", ownerId);
 }
 
 async function writeIdentityIndex(method: DisconnectedSignInMethod, userContext?: Context) {
@@ -887,144 +884,6 @@ export async function checkSignInMethodAuthentication(
     if (method) await assertRecipeIdentityNotIndexed(method, tenantId, userContext);
   }
   return { gate, method };
-}
-
-const refreshRetryDelaysMs = [50, 150];
-const refreshRetryWindowMs = 1000;
-
-/**
- * Throws SIGN_IN_METHOD_DISCONNECTED only for a confirmed disconnect. Sign-in can reject inconsistent
- * policy because the user can retry; doing so here would end a session that was already valid, so it is only logged.
- */
-export async function checkSignInMethodRefresh(userId: string, recipeUserId: RecipeUserId, tenantId: string, context: Context) {
-  const startedAt = Date.now();
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await inspectRefresh(userId, recipeUserId, tenantId, attempt === 0 ? context : uncachedContext(context));
-      return;
-    } catch (error) {
-      // Core has already issued new tokens, and a failed check withholds them. The client must retry with its old
-      // refresh token, which Core on CDI 5.6+ accepts only for a grace period (30 seconds by default).
-      const delay = refreshRetryDelaysMs[attempt];
-      if (error instanceof DisconnectedSignInMethodError || delay === undefined ||
-        Date.now() - startedAt + delay > refreshRetryWindowMs) throw error;
-      await new Promise((resolve) => setTimeout(resolve, delay));
-    }
-  }
-}
-
-async function inspectRefresh(userId: string, recipeUserId: RecipeUserId, tenantId: string, context: Context) {
-  const user = await SuperTokens.getUser(userId, context);
-  if (!user) return;
-  const method = user.loginMethods.find((entry) => entry.recipeUserId.getAsString() === recipeUserId.getAsString());
-  if (method && (method.recipeId !== "thirdparty" || !realProvider(method.thirdParty?.id))) return;
-  let inconsistency: DisconnectedSignInMethodError | undefined;
-  let methods: User["loginMethods"];
-  try {
-    const checked = await checkSignInMethodAuthentication(userId, recipeUserId, tenantId, context, { user });
-    const resolved = checked.method ?? await lenientRecipeMethod(checked.gate.owner, recipeUserId, context);
-    methods = resolved ? [resolved] : [];
-  } catch (error) {
-    if (!(error instanceof DisconnectedSignInMethodError) || error.code === "SIGN_IN_METHOD_DISCONNECTED") throw error;
-    inconsistency = error;
-    methods = await assertNoConfirmedDisconnect(userId, user, recipeUserId, tenantId, context);
-  }
-  for (const candidate of methods) {
-    const indexInconsistency = await inspectRefreshIndex(candidate, tenantId, context);
-    inconsistency ??= indexInconsistency;
-  }
-  if (inconsistency) {
-    // The session is already allowed, so a failed lookup for the log must not fail the refresh.
-    const ownerId = await lenientOwner(user.id, context).then(({ id }) => id, () => user.id);
-    logSignInMethodPolicy("error", "rownd_disconnect_refresh_inconsistent", {
-      code: inconsistency.code, step: "refresh_session", ownerId,
-    });
-  }
-}
-
-/**
- * The sign-in check stops at the first inconsistency, which can hide a valid disconnect record.
- * This parses every reachable row separately so that a bad record can't mask a good one.
- * Returns the login methods the session's recipe ID can refer to.
- */
-async function assertNoConfirmedDisconnect(
-  userId: string, user: User, recipeUserId: RecipeUserId, tenantId: string, context: Context,
-) {
-  const recipeId = recipeUserId.getAsString();
-  const [owner, internal, external] = await Promise.all([
-    lenientOwner(user.id, context),
-    SuperTokens.getUserIdMapping({ userId: recipeId, userIdType: "SUPERTOKENS", userContext: context }),
-    SuperTokens.getUserIdMapping({ userId: recipeId, userIdType: "EXTERNAL", userContext: context }),
-  ]);
-  const recipeIds = new Set([recipeId, ...(internal.status === "OK" ? [internal.externalUserId] : []),
-    ...(external.status === "OK" ? [external.superTokensUserId] : [])]);
-  const exact = user.loginMethods.filter((method) => method.recipeUserId.getAsString() === recipeId);
-  const methods = exact.length ? exact : user.loginMethods.filter((method) => recipeIds.has(method.recipeUserId.getAsString()));
-  const hashes = new Set(methods.flatMap(({ thirdParty }) => thirdParty
-    ? [signInIdentityHash({ tenantId, providerId: thirdParty.id, providerUserId: thirdParty.userId })] : []));
-
-  const rows = new Map<string, string>();
-  const linkedIds = [...new Set([userId, ...user.loginMethods.map((method) => method.recipeUserId.getAsString())])];
-  for (const [i, { id }] of (await Promise.all(linkedIds.map((linked) => lenientOwner(linked, context)))).entries()) {
-    rows.set(linkedIds[i]!, id).set(id, id);
-  }
-  rows.set(user.id, owner.id).set(owner.id, owner.id);
-  const read = async (id: string) => (await UserMetadata.getUserMetadata(id, context)).metadata ?? {};
-  for (const metadata of await Promise.all([...new Set([owner.id, user.id])].map(read))) {
-    for (const id of pinnedOwners(owner.id, metadata)) if (!rows.has(id)) rows.set(id, id);
-  }
-
-  const matchesRow = async ([rowId, internalId]: [string, string]) => {
-    const metadata = await read(rowId);
-    return [...new Set([rowId, internalId])].some((boundId) => {
-      const { intents, completions, unknown, fences } = inspectPolicyRow(boundId, metadata);
-      for (const { previousOwnerId } of fences) if (!rows.has(previousOwnerId)) rows.set(previousOwnerId, previousOwnerId);
-      const records = [...intents, ...completions];
-      return (recipeIds.has(boundId) && (retiredAnchorKey in metadata || records.some((entry) => entry.recipeUserId === boundId))) ||
-        records.some((entry) => entry.tenantId === tenantId && recipeIds.has(entry.recipeUserId)) ||
-        [...records, ...unknown.map(({ identity }) => identity)].some((entry) =>
-          entry?.tenantId === tenantId && hashes.has(entry.identityHash));
-    });
-  };
-  // Reading a row can add the former owners its fences name, whose disconnects still apply to this account.
-  for (let checked = 0; checked < rows.size;) {
-    const batch = [...rows].slice(checked);
-    checked = rows.size;
-    if ((await Promise.all(batch.map(matchesRow))).includes(true)) {
-      throw new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED", owner.id);
-    }
-  }
-  return methods;
-}
-
-async function inspectRefreshIndex(method: User["loginMethods"][number], tenantId: string, context: Context) {
-  if (method.recipeId !== "thirdparty" || !method.thirdParty || !realProvider(method.thirdParty.id)) return;
-  const identity = { tenantId, providerId: method.thirdParty.id, providerUserId: method.thirdParty.userId };
-  const { metadata } = await UserMetadata.getUserMetadata(indexPrefix + signInIdentityHash(identity), context);
-  let inconsistency: DisconnectedSignInMethodError | undefined;
-  // The row's ID already names the identity, so an entry with an unknown version or key still counts if its owner is live.
-  for (const { readable: indexed } of readIndexEntries(metadata)) {
-    if (!indexed || indexed.tenantId !== tenantId || indexed.providerId !== identity.providerId) {
-      inconsistency ??= new DisconnectedSignInMethodError("DISCONNECT_POLICY_INVALID");
-      continue;
-    }
-    const state = await indexedOwnerState(indexed.ownerId, context);
-    if (state === "live") throw indexDenial(identity, "refresh_session", indexed.ownerId);
-    if (state === "ambiguous") inconsistency ??= new DisconnectedSignInMethodError("DISCONNECT_OWNER_CHANGED");
-  }
-  return inconsistency;
-}
-
-async function indexedOwnerState(ownerId: string, context: Context): Promise<"live" | "absent" | "ambiguous"> {
-  if (await SuperTokens.getUser(ownerId, context)) return "live";
-  try {
-    if (await confirmedAbsentOwner(ownerId, context)) return "absent";
-    // A migrated owner has no user of its own, but its disconnect still belongs to the live target.
-    return (await ownerFor(ownerId, context)).user ? "live" : "ambiguous";
-  } catch (error) {
-    if (!(error instanceof DisconnectedSignInMethodError)) throw error;
-    return "ambiguous";
-  }
 }
 
 export async function assertSignInMethodLinkAllowed(

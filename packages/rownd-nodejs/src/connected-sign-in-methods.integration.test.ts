@@ -377,11 +377,6 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     expect(attempt).toBeTruthy();
     await expect(Session.createNewSessionWithoutRequestResponse("public", linked.recipeUserId))
       .rejects.toMatchObject({ type: Session.Error.UNAUTHORISED, message: "SIGN_IN_METHOD_DISCONNECTED" });
-    if (step === "index") {
-      const seeded = await seedPreviouslyIssuedSession(linked.recipeUserId);
-      await expect(Session.refreshSessionWithoutRequestResponse(seeded.getAllSessionTokensDangerously().refreshToken!, true))
-        .rejects.toMatchObject({ type: Session.Error.UNAUTHORISED, message: "SIGN_IN_METHOD_DISCONNECTED" });
-    }
     expect(await (await googleSignIn(f)).json()).toEqual(disconnectedReason);
     expect(await (await googleSignIn(f, retained.token, { fdi: "3.1" })).json()).toEqual(disconnectedReason);
     if (step === "internal-policy") {
@@ -452,11 +447,9 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     expect(candidate.user.isPrimaryUser).toBe(false);
     const id = candidate.recipeUserId.getAsString();
     const deletion = leftover === "delete failure" ? vi.spyOn(SuperTokens, "deleteUser").mockRejectedValue(new Error("Injected delete failure")) : undefined;
-    let refreshToken: string | undefined;
     try {
       if (leftover === "session") {
-        const seeded = await seedPreviouslyIssuedSession(candidate.recipeUserId);
-        refreshToken = seeded.getAllSessionTokensDangerously().refreshToken;
+        await seedPreviouslyIssuedSession(candidate.recipeUserId);
       } else {
         await UserMetadata.updateUserMetadata(id, { abandoned: true });
       }
@@ -467,10 +460,6 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
       } else {
         expect(await response.json()).toEqual(reason("SIGN_IN_METHOD_RECONNECT_CONFLICT"));
         expect(await SuperTokens.getUser(id)).toMatchObject({ id });
-      }
-      if (refreshToken) {
-        await expect(Session.refreshSessionWithoutRequestResponse(refreshToken, true))
-          .rejects.toMatchObject({ type: Session.Error.UNAUTHORISED, message: "SIGN_IN_METHOD_DISCONNECTED" });
       }
     } finally {
       deletion?.mockRestore();
@@ -898,56 +887,291 @@ describe("connected sign-in methods against Core", { timeout: 30000 }, () => {
     }
   });
 
-  it.each(["compatibility", "dual-write", "canonical"] as const)("separates inconsistent policy from a confirmed disconnect on refresh (%s)", async (metadataMode) => {
-    const config = getPluginConfig()!;
-    const previous = config.metadataMode;
-    config.metadataMode = metadataMode;
-    const events: string[] = [];
-    const logs = (["warn", "error"] as const).map((level) =>
-      vi.spyOn(console, level).mockImplementation((line) => { events.push(String(line)); }));
-    const refresh = (token: string) => request(`${origin}/session/refresh`, { method: "POST",
-      headers: { authorization: `Bearer ${token}`, "st-auth-mode": "header", rid: "session" } });
+  it("refreshes with a single Core call, even while every metadata read fails", async () => {
+    const f = await fixture();
+    const transport = await import("supertokens-node/lib/build/querier");
+    const doFetch = transport.doFetch;
+    const calls: string[] = [];
+    const network = vi.spyOn(transport, "doFetch").mockImplementation(async (url, options) => {
+      const { pathname } = new URL(String(url));
+      calls.push(pathname);
+      if (pathname.endsWith("/user/metadata")) throw new Error("Injected metadata outage");
+      return doFetch(url, options);
+    });
     try {
-      const f = await fixture();
-      const handle = f.ssoSession.getHandle();
-      const malformed = { rownd_disconnected_sign_in_identity_invalid: true };
-      await UserMetadata.updateUserMetadata(f.internalId, malformed);
-      await UserMetadata.updateUserMetadata(f.rowndId, malformed);
-      const kept = await refresh(f.ssoSession.getAllSessionTokensDangerously().refreshToken!);
-      expect(kept.status).toBe(200);
-      expect(kept.headers.get("st-access-token")).toBeTruthy();
-      expect(events.filter((line) => line.includes('"event":"rownd_disconnect_refresh_inconsistent"'))).toHaveLength(1);
-
-      let failures = 1;
-      interruptCoreRequest = (path, method) => {
-        if (method === "get" && path.endsWith("/recipe/user/metadata") && failures-- > 0) throw new Error("Injected Core read failure");
-      };
-      const retried = await refresh(kept.headers.get("st-refresh-token")!);
-      expect(retried.headers.get("st-access-token")).toBeTruthy();
-      expect(failures).toBeLessThan(1);
-
-      interruptCoreRequest = (path, method) => {
-        if (method === "get" && path.endsWith("/recipe/user/metadata")) throw new Error("Injected Core read failure");
-      };
-      await expect(refresh(retried.headers.get("st-refresh-token")!)).rejects.toThrow("Injected Core read failure");
-      interruptCoreRequest = undefined;
-      expect(await Session.getSessionInformation(handle)).toBeDefined();
-
-      // A committed intent without its index entry or completion is a pending disconnect.
-      const identityHash = signInIdentityHash({ tenantId: "public", providerId: "google", providerUserId: f.subject });
-      const intent = { [`rownd_disconnected_sign_in_identity_${identityHash}`]: { version: 1, userId: f.internalId,
-        tenantId: "public", recipeUserId: f.internalId, providerId: "google", identityHash } };
-      await UserMetadata.updateUserMetadata(f.internalId, intent);
-      await UserMetadata.updateUserMetadata(f.rowndId, intent);
-      const denied = await refresh(retried.headers.get("st-refresh-token")!);
-      expect(denied.status).toBe(401);
-      expect(denied.headers.get("st-access-token")).toBe("");
-      expect(await Session.getSessionInformation(handle)).toBeUndefined();
+      const response = await request(`${origin}/session/refresh`, { method: "POST", headers: { rid: "session", "st-auth-mode": "header",
+        authorization: `Bearer ${f.ssoSession.getAllSessionTokensDangerously().refreshToken}` } });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("st-refresh-token")).toBeTruthy();
+      expect(calls).toEqual([expect.stringMatching(/\/recipe\/session\/refresh$/)]);
     } finally {
-      interruptCoreRequest = undefined;
-      for (const log of logs) log.mockRestore();
-      config.metadataMode = previous;
+      network.mockRestore();
     }
+  });
+
+  /** Pauses the first Core request that matches, until released. */
+  async function holdCoreRequest(matches: (path: string, method: string | undefined, body: string) => boolean) {
+    const transport = await import("supertokens-node/lib/build/querier");
+    const doFetch = transport.doFetch;
+    let reach!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((resolve) => { reach = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let held = false;
+    const network = vi.spyOn(transport, "doFetch").mockImplementation(async (url, options) => {
+      if (!held && matches(new URL(String(url)).pathname, options?.method, String(options?.body ?? ""))) {
+        held = true;
+        reach();
+        await released;
+      }
+      return doFetch(url, options);
+    });
+    return { reached, release, restore: () => { release(); network.mockRestore(); } };
+  }
+
+  const createsSession = (path: string, method?: string) => method === "POST" && path.endsWith("/recipe/session");
+  const liveSessions = async (f: { rowndId: string; internalId: string }, recipeId: string) =>
+    (await Promise.all([f.rowndId, f.internalId, recipeId].map((id) => Session.getAllSessionHandlesForUser(id, true)))).flat();
+
+  /** An account whose Google method is linked to an email account instead of being its primary ID. */
+  async function linkedFixture() {
+    const subject = randomUUID();
+    const oldEmail = `${randomUUID()}@old.example.com`;
+    const email = `${randomUUID()}@new.example.com`;
+    const passwordless = await Passwordless.signInUp({ tenantId: "public", email });
+    const internalId = passwordless.recipeUserId.getAsString();
+    const provider = await ThirdParty.manuallyCreateOrUpdateUser("public", "google", subject, oldEmail, true);
+    if (provider.status !== "OK") throw new Error("Provider seed failed");
+    expect(await AccountLinking.createPrimaryUser(passwordless.recipeUserId)).toMatchObject({ status: "OK" });
+    expect(await AccountLinking.linkAccounts(provider.recipeUserId, internalId)).toMatchObject({ status: "OK" });
+    await UserMetadata.updateUserMetadata(internalId, { rownd_email_recipe_user_ids: { public: internalId } });
+    return { rowndId: internalId, internalId, subject, oldEmail, email, googleRecipe: provider.recipeUserId };
+  }
+  const primaryFixture = async () => {
+    const f = await fixture();
+    return { ...f, googleRecipe: SuperTokens.convertToRecipeUserId(f.rowndId) };
+  };
+
+  describe.each([["primary", primaryFixture], ["linked", linkedFixture]] as const)("racing a disconnect of the %s Google method", (_name, seed) => {
+    const issue: Array<[string, (f: Awaited<ReturnType<typeof seed>>, res: CollectingResponse) => Promise<unknown>]> = [
+      ["createNewSession", (f, res) => Session.createNewSession(new PreParsedRequest({ url: `${origin}/custom`, method: "post",
+        headers: new Headers({ "st-auth-mode": "header" }), cookies: {}, query: {}, getJSONBody: async () => ({}), getFormBody: async () => ({}) }),
+      res, "public", f.googleRecipe)],
+      ["createNewSessionWithoutRequestResponse", (f) => Session.createNewSessionWithoutRequestResponse("public", f.googleRecipe)],
+    ];
+
+    it.each(issue)("revokes a session Core creates after the final revocation (%s)", async (_api, create) => {
+      const f = await seed();
+      const res = new CollectingResponse();
+      const creation = await holdCoreRequest(createsSession);
+      try {
+        const pending = create(f, res).then(() => "issued", (error: unknown) => error);
+        await creation.reached;
+        await disconnect(f);
+        creation.release();
+        expect(await pending).toMatchObject({ type: Session.Error.UNAUTHORISED, message: "SIGN_IN_METHOD_DISCONNECTED" });
+        expect([...res.headers.keys()].filter((name) => /st-|front-token|cookie/.test(name))).toEqual([]);
+        expect(await liveSessions(f, f.googleRecipe.getAsString())).toEqual([]);
+      } finally {
+        creation.restore();
+      }
+    });
+
+    it("revokes a session Core creates between the intent and the first revocation", async () => {
+      const f = await seed();
+      const creation = await holdCoreRequest(createsSession);
+      const pending = Session.createNewSessionWithoutRequestResponse("public", f.googleRecipe).then(() => "issued", (error: unknown) => error);
+      await creation.reached;
+      const revocation = await holdCoreRequest((path) => path.endsWith("/recipe/session/remove"));
+      try {
+        const disconnecting = disconnect(f);
+        await revocation.reached;
+        creation.release();
+        expect(await pending).toMatchObject({ message: "SIGN_IN_METHOD_DISCONNECTED" });
+        revocation.release();
+        await disconnecting;
+        expect(await liveSessions(f, f.googleRecipe.getAsString())).toEqual([]);
+      } finally {
+        revocation.restore();
+        creation.restore();
+      }
+    });
+
+    it("lets the disconnect revoke a session whose recheck ran before the index entry", async () => {
+      const f = await seed();
+      const creation = await holdCoreRequest(createsSession);
+      const pending = Session.createNewSessionWithoutRequestResponse("public", f.googleRecipe);
+      await creation.reached;
+      const indexWrite = await holdCoreRequest((path, method, body) => method === "PUT" && path.endsWith("/user/metadata") && body.includes("rownd_dsi:"));
+      try {
+        const disconnecting = disconnect(f);
+        await indexWrite.reached;
+        creation.release();
+        const session = await pending;
+        expect(await Session.getSessionInformation(session.getHandle())).toBeDefined();
+        indexWrite.release();
+        await disconnecting;
+        expect(await Session.getSessionInformation(session.getHandle())).toBeUndefined();
+        await expect(Session.refreshSessionWithoutRequestResponse(session.getAllSessionTokensDangerously().refreshToken!, true))
+          .rejects.toMatchObject({ type: Session.Error.UNAUTHORISED });
+      } finally {
+        indexWrite.restore();
+        creation.restore();
+      }
+    });
+
+    it("withholds the tokens of a Google sign-in that races the whole disconnect", async () => {
+      const f = await seed();
+      const creation = await holdCoreRequest(createsSession);
+      try {
+        const pending = googleSignIn(f);
+        await creation.reached;
+        await disconnect(f);
+        creation.release();
+        const response = await pending;
+        expect(await response.json()).toMatchObject({ status: "SIGN_IN_UP_NOT_ALLOWED" });
+        expect(response.headers.get("st-access-token")).toBeNull();
+        expect(await liveSessions(f, f.googleRecipe.getAsString())).toEqual([]);
+      } finally {
+        creation.restore();
+      }
+    });
+  });
+
+  it.each([true, false])("withholds a /migrate session that races the whole disconnect (Rownd secret configured=%s)", async (configured) => {
+    const f = await fixture();
+    const config = getPluginConfig()!;
+    const previousSecret = config.rowndAppSecret;
+    config.rowndAppSecret = configured ? "test-migration-secret" : undefined;
+    const { metadata } = await UserMetadata.getUserMetadata(f.internalId);
+    setRowndClient({ fetchUserInfo: async () => metadata.original_rownd_user, validateToken: async () => ({ user_id: f.rowndId }) });
+    setRowndTokenValidator(async () => ({ user_id: f.rowndId }));
+    const creation = await holdCoreRequest(createsSession);
+    try {
+      const pending = request(`${origin}/plugin/rownd/migrate`, { method: "POST",
+        headers: { authorization: "Bearer test-rownd-token", "st-auth-mode": "header" } });
+      await Promise.race([creation.reached, pending.then(async (early) => { throw new Error(`No session requested: ${await early.text()}`); })]);
+      await disconnect(f);
+      creation.release();
+      const response = await pending;
+      expect(response.status).toBe(400);
+      expect(response.headers.get("st-access-token")).toBeNull();
+      expect(await liveSessions(f, f.rowndId)).toEqual([]);
+    } finally {
+      creation.restore();
+      config.rowndAppSecret = previousSecret;
+      setRowndClient(undefined);
+    }
+  });
+
+  it("leaves a completed disconnect intact when an overlapping request for the same method fails", async () => {
+    const f = await fixture();
+    const { token } = await emailSignIn(f.email);
+    const headers = { authorization: `Bearer ${token}`, "st-auth-mode": "header", "content-type": "application/json" };
+    const method = (await listFor(token)).methods.find((entry: { kind: string }) => entry.kind === "sso");
+    let reached!: () => void;
+    let release!: () => void;
+    const removing = new Promise<void>((resolve) => { reached = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const removal = vi.spyOn(SuperTokens, "deleteUser").mockImplementationOnce(async () => {
+      reached();
+      await released;
+      throw new Error("Injected removal failure");
+    });
+    try {
+      const first = request(`${origin}/plugin/rownd/user/sign-in-methods/disconnect`, { method: "POST", headers,
+        body: JSON.stringify({ method_id: method.id, expected_user_id: f.rowndId, expected_tenant_id: "public" }) });
+      await removing;
+      const reconnect = await disconnect(f);
+      release();
+      expect((await first).status).toBe(409);
+      expect(await getDisconnectedSignInMethods(f.rowndId)).toMatchObject([{ completed: true }]);
+      const retained = await emailSignIn(f.email);
+      expect(await (await googleSignIn(f, retained.token, { reconnect, fdi: "3.1" })).json()).toMatchObject({ status: "OK", user: { id: f.rowndId } });
+    } finally {
+      release();
+      removal.mockRestore();
+    }
+  });
+
+  const failures: Array<[string, string, () => { mockRestore: () => void }]> = [
+    ["an ambiguous intent write", "intent", () => {
+      const update = UserMetadata.updateUserMetadata.bind(UserMetadata);
+      let failed = false;
+      return vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(async (id, patch, context) => {
+        const result = await update(id, patch, context);
+        if (!failed && Object.keys(patch).some(isDisconnectedSignInMethodMetadataKey)) {
+          failed = true;
+          throw new Error("Injected lost response");
+        }
+        return result;
+      });
+    }],
+    ["the index write", "intent", () => {
+      const update = UserMetadata.updateUserMetadata.bind(UserMetadata);
+      return vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(async (id, patch, context) => {
+        if (id.startsWith("rownd_dsi:")) throw new Error("Injected index failure");
+        return update(id, patch, context);
+      });
+    }],
+    ["the first revocation", "revoke_before_removal", () =>
+      vi.spyOn(Session, "revokeAllSessionsForUser").mockRejectedValueOnce(new Error("Injected revocation failure"))],
+    ["recipe removal", "delete_recipe", () => vi.spyOn(SuperTokens, "deleteUser").mockRejectedValue(new Error("Injected removal failure"))],
+    ["the later revocation", "revoke_after_removal", () => {
+      const revoke = Session.revokeAllSessionsForUser.bind(Session);
+      let removed = false;
+      let failed = false;
+      const remove = SuperTokens.deleteUser.bind(SuperTokens);
+      const removal = vi.spyOn(SuperTokens, "deleteUser").mockImplementation(async (...args) => {
+        const result = await remove(...args);
+        removed = true;
+        return result;
+      });
+      const revocation = vi.spyOn(Session, "revokeAllSessionsForUser").mockImplementation(async (...args) => {
+        if (removed && !failed) {
+          failed = true;
+          throw new Error("Injected later revocation failure");
+        }
+        return revoke(...args);
+      });
+      return { mockRestore: () => { removal.mockRestore(); revocation.mockRestore(); } };
+    }],
+    ["completion", "complete", () => {
+      const update = UserMetadata.updateUserMetadata.bind(UserMetadata);
+      return vi.spyOn(UserMetadata, "updateUserMetadata").mockImplementation(async (id, patch, context) => {
+        if (Object.keys(patch).some((key) => key.includes("_completion_"))) throw new Error("Injected completion failure");
+        return update(id, patch, context);
+      });
+    }],
+  ];
+  it.each(failures)("ends every session when a disconnect fails at %s, and can be retried", async (_name, step, inject) => {
+    const f = await fixture();
+    const { token, session } = await emailSignIn(f.email);
+    const headers = { authorization: `Bearer ${token}`, "st-auth-mode": "header", "content-type": "application/json" };
+    const method = (await listFor(token)).methods.find((entry: { kind: string }) => entry.kind === "sso");
+    const events: string[] = [];
+    const log = vi.spyOn(console, "error").mockImplementation((line) => { events.push(String(line)); });
+    const failure = inject();
+    try {
+      const response = await request(`${origin}/plugin/rownd/user/sign-in-methods/disconnect`, { method: "POST", headers,
+        body: JSON.stringify({ method_id: method.id, expected_user_id: f.rowndId, expected_tenant_id: "public" }) });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ status: "ERROR", error_code: "SIGN_IN_METHOD_OPERATION_INCOMPLETE" });
+      expect(events.map((line) => JSON.parse(line))).toContainEqual(expect.objectContaining({ event: "rownd_disconnect_step_failed", step }));
+    } finally {
+      failure.mockRestore();
+      log.mockRestore();
+    }
+    await expect(Session.refreshSessionWithoutRequestResponse(f.ssoSession.getAllSessionTokensDangerously().refreshToken!, true))
+      .rejects.toMatchObject({ type: Session.Error.UNAUTHORISED });
+    expect(await Session.getSessionInformation(session.getHandle())).toBeUndefined();
+    expect(await (await googleSignIn(f)).json()).toEqual(disconnectedReason);
+    const pending = await inspectSignInMethodPolicy({ userId: f.rowndId });
+    expect(pending.rows.flatMap((row) => row.intents)).not.toHaveLength(0);
+    expect(pending.rows.flatMap((row) => row.intents).some((intent) => intent.completed)).toBe(false);
+
+    await disconnect(f);
+    expect((await getDisconnectedSignInMethods(f.rowndId))[0]).toMatchObject({ completed: true });
   });
 
   it("signs in with the retained email when the request still carries a revoked SSO access token", async () => {
