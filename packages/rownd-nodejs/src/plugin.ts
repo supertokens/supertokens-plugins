@@ -62,9 +62,9 @@ import {
   assertStandaloneLinkCandidateHasNoPolicy,
   assertSignInMethodTenantAssociationAllowed,
   checkSignInMethodAuthentication,
-  checkSignInMethodRefresh,
   readPolicyGate,
   realProvider,
+  SESSION_POLICY_CHECKED_BY_CALLER,
   DisconnectedSignInMethodError,
 } from "./disconnected-sign-in-identities";
 import {
@@ -118,6 +118,7 @@ import {
   rewriteLinkPath,
   rewriteMagicLink,
   createDerivedUserContext,
+  createUncachedUserContext,
   isRecord,
 } from "./utils";
 import { getMagicLinkCompaction } from "./compact-magic-link";
@@ -1750,17 +1751,22 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                     input.recipeUserId.getAsString(),
                     true,
                   );
+                const denyIssuance = (error: unknown) => {
+                  if (!(error instanceof DisconnectedSignInMethodError) || authentication || passwordlessIssuance ||
+                    input.userContext.rowndMigrationRequestId) return error;
+                  logPolicyDenial(error, "create_session", input.userId);
+                  return unauthorizedPolicy(error);
+                };
+                let provider: User["loginMethods"][number]["thirdParty"];
                 try {
-                  const { gate } = await checkSignInMethodAuthentication(input.userId, input.recipeUserId,
+                  const { gate, method } = await checkSignInMethodAuthentication(input.userId, input.recipeUserId,
                     input.tenantId, resolved.userContext, { presence: inspection, checkIndex: !authentication });
+                  provider = method?.thirdParty;
                   if (reconnectAuthorization(input.userContext)) reconnectFailure("SIGN_IN_METHOD_OPERATION_INCOMPLETE");
                   if (passwordlessIssuance && gate.policy) passwordlessIssuance.policyGate = gate;
                   if (authentication && gate.policy) authentication.policyGate = gate;
                 } catch (error) {
-                  if (!(error instanceof DisconnectedSignInMethodError) || authentication || passwordlessIssuance ||
-                    input.userContext.rowndMigrationRequestId) throw error;
-                  logPolicyDenial(error, "create_session", input.userId);
-                  throw unauthorizedPolicy(error);
+                  throw denyIssuance(error);
                 }
                 const consumed = passwordlessIssuance?.consumed;
                 const receipt = resolved.config.connectedSignInMethods?.enabled && consumed
@@ -1773,26 +1779,26 @@ export const init: (config: RowndPluginConfig) => SuperTokensPlugin =
                 });
                 authentication?.sessions.add(session);
                 if (passwordlessIssuance) passwordlessIssuance.session = session;
-                return session;
-              },
-              refreshSession: async (input) => {
-                const session = await originalImplementation.refreshSession(input);
-                try {
-                  await checkSignInMethodRefresh(session.getUserId(input.userContext), session.getRecipeUserId(input.userContext),
-                    session.getTenantId(input.userContext), input.userContext);
-                } catch (error) {
-                  if (!(error instanceof DisconnectedSignInMethodError)) throw error;
-                  const ownerId = error.ownerId ?? session.getUserId(input.userContext);
-                  logPolicyDenial(error, "refresh_session", ownerId);
+                // The ThirdParty API checks policy again before it publishes the session.
+                if (provider && realProvider(provider.id) && !authentication &&
+                  !Reflect.get(input.userContext, SESSION_POLICY_CHECKED_BY_CALLER)) {
+                  const recheckContext = createUncachedUserContext(resolved.userContext);
                   try {
-                    await session.revokeSession(input.userContext);
-                  } catch {
-                    // The Core error can contain raw IDs, so only the policy code is logged.
-                    logSignInMethodPolicy("error", "rownd_disconnect_revocation_failed", {
-                      code: error.code, step: "refresh_session", ownerId,
+                    // A disconnect indexes the identity before it revokes sessions. If this read misses the entry,
+                    // that revocation starts after this session exists and ends it.
+                    await assertSignInIdentityNotIndexed({ tenantId: input.tenantId, providerId: provider.id,
+                      providerUserId: provider.userId }, recheckContext);
+                  } catch (error) {
+                    const failure = denyIssuance(error);
+                    // The caller never receives this session, so its tokens can't be used even if revocation fails.
+                    await Session.revokeSession(session.getHandle(recheckContext), recheckContext).catch(() => {
+                      logSignInMethodPolicy("error", "rownd_disconnect_revocation_failed", {
+                        code: error instanceof DisconnectedSignInMethodError ? error.code : "POLICY_CHECK_FAILED",
+                        step: "create_session", ownerId: input.userId,
+                      });
                     });
+                    throw failure;
                   }
-                  throw unauthorizedPolicy(error);
                 }
                 return session;
               },

@@ -339,4 +339,58 @@ describe("connected sign-in method management", () => {
     await expect(disconnectConnectedSignInMethod({ ...input, body: await body() })).rejects.toMatchObject({ httpStatus: 409 });
     expect(records).toHaveLength(1);
   });
+
+  describe("when it fails after the intent may have been saved", () => {
+    const revoked = () => vi.mocked(Session.revokeAllSessionsForUser).mock.calls.map(([id, fanOut]) => [id, fanOut]);
+    const everyId = [["owner", true], ["rownd", true], ["secondary", false], ["email", false]];
+    beforeEach(() => { user.loginMethods[0].recipeUserId = recipe("secondary"); });
+
+    it("revokes every account ID after an ambiguous intent write and keeps the original error", async () => {
+      const request = await body();
+      const error = new Error("response lost");
+      vi.mocked(recordDisconnectedSignInMethod).mockImplementationOnce(async (_record, _context, beforeCommit) => {
+        await beforeCommit?.();
+        throw error;
+      });
+      await expect(disconnectConnectedSignInMethod({ ...input, body: request })).rejects.toBe(error);
+      expect(revoked()).toEqual(expect.arrayContaining(everyId));
+      expect(revoked()).toHaveLength(everyId.length);
+      expect(SuperTokens.deleteUser).not.toHaveBeenCalled();
+    });
+
+    it("tries every ID when some fail, logs without raw IDs and keeps the original error", async () => {
+      const request = await body();
+      const error = new Error("delete failed");
+      const lines: string[] = [];
+      const log = vi.spyOn(console, "error").mockImplementation((line) => { lines.push(String(line)); });
+      vi.mocked(SuperTokens.deleteUser).mockImplementationOnce(async () => {
+        vi.mocked(Session.revokeAllSessionsForUser).mockClear().mockImplementation(async (id) => {
+          if (id === "owner" || id === "secondary") throw new Error(`Core rejected ${id}`);
+          return [];
+        });
+        throw error;
+      });
+      try {
+        await expect(disconnectConnectedSignInMethod({ ...input, body: request })).rejects.toBe(error);
+        expect(revoked()).toHaveLength(everyId.length);
+        expect(lines.map((line) => JSON.parse(line))).toMatchObject([
+          { event: "rownd_disconnect_step_failed", step: "delete_recipe" },
+          { event: "rownd_disconnect_revocation_failed", step: "delete_recipe", code: "SIGN_IN_METHOD_OPERATION_INCOMPLETE", count: 2 },
+        ]);
+        expect(lines.join()).not.toMatch(/Core rejected|"owner"|"secondary"|"rownd"/);
+      } finally {
+        log.mockRestore();
+      }
+    });
+
+    it("signs nobody out when the account changes before the intent", async () => {
+      const request = await body();
+      vi.mocked(recordDisconnectedSignInMethod).mockImplementationOnce(async (_record, _context, beforeCommit) => {
+        user.loginMethods[1].email = "changed@example.com";
+        await beforeCommit?.();
+      });
+      await expect(disconnectConnectedSignInMethod({ ...input, body: request })).rejects.toMatchObject({ httpStatus: 409 });
+      expect(Session.revokeAllSessionsForUser).not.toHaveBeenCalled();
+    });
+  });
 });

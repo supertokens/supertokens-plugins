@@ -31,6 +31,7 @@ import {
   hasSignInMethodPolicy,
   isLoginMethodAllowedByPolicyGate,
   readPolicyGate,
+  SESSION_POLICY_CHECKED_BY_CALLER,
 } from "./disconnected-sign-in-identities";
 import { logSignInMethodPolicy, signInMethodPolicyFailureLevel } from "./sign-in-method-policy-log";
 import { logDebugMessage } from "./logger";
@@ -758,7 +759,9 @@ async function migrateExistingMappedUser(input: {
   sessionResponse.setCookie = (...args) => { responseWrites.push(() => res.setCookie(...args)); };
   const createSession = () => Session.createNewSession(
     req, sessionResponse, tenantId, owner.recipeUserId,
-    { ...buildRowndAudience({}, appVariantId, config) }, {}, userContext,
+    { ...buildRowndAudience({}, appVariantId, config) }, {},
+    // checkOwner runs again below, before the tokens reach the response.
+    createDerivedUserContext(userContext, { [SESSION_POLICY_CHECKED_BY_CALLER]: true }),
   );
   const createdSession = await (owner.provenAuthentication
     ? withProvenSessionAuthentication(createSession) : createSession());

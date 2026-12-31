@@ -7,25 +7,25 @@ import { buildRowndSessionAndAnonymousClaims } from "./supertokens-repository";
 import { buildRowndSessionClaimPayload } from "./rownd-compatibility";
 import {
   checkSignInMethodAuthentication,
-  checkSignInMethodRefresh,
   assertSignInIdentityNotIndexed,
   assertIdentityAllowedByOwner,
   assertSignInMethodLinkAllowed,
   assertSignInMethodTenantAssociationAllowed,
   readPolicyGate,
+  SESSION_POLICY_CHECKED_BY_CALLER,
   DisconnectedSignInMethodError,
 } from "./disconnected-sign-in-identities";
 
 vi.mock("./disconnected-sign-in-identities", () => ({
   assertNoDisconnectedSignInMethods: vi.fn(),
   checkSignInMethodAuthentication: vi.fn(),
-  checkSignInMethodRefresh: vi.fn(),
   assertSignInIdentityNotIndexed: vi.fn(),
   assertIdentityAllowedByOwner: vi.fn(),
   assertSignInMethodLinkAllowed: vi.fn(),
   assertSignInMethodTenantAssociationAllowed: vi.fn(),
   isSignInMethodOperationalMetadataKey: () => false,
   readPolicyGate: vi.fn(),
+  SESSION_POLICY_CHECKED_BY_CALLER: Symbol("checked by caller"),
   realProvider: (id: string) => !["instant", "guest"].includes(id),
   recordDisconnectedSignInMethod: vi.fn(),
   completeDisconnectedSignInMethod: vi.fn(),
@@ -85,42 +85,88 @@ describe("durable policy recipe seams", () => {
     expect(original.getSessionInformation).not.toHaveBeenCalled();
   });
 
-  it("rechecks the recipe on refresh without opting out of index enforcement", async () => {
-    const original = { refreshSession: vi.fn(async () => session) };
-    await expect(overrides.session.functions(original).refreshSession({ userContext: {} })).resolves.toBe(session);
-    expect(checkSignInMethodRefresh).toHaveBeenCalledWith("owner", recipe, "public", {});
-    expect(session.revokeSession).not.toHaveBeenCalled();
+  it("leaves refresh entirely to the SDK", () => {
+    const original = { refreshSession: vi.fn() };
+    expect(overrides.session.functions(original).refreshSession).toBe(original.refreshSession);
   });
 
-  it("revokes a refresh for a blocked recipe without publishing the refreshed tokens", async () => {
-    vi.mocked(checkSignInMethodRefresh).mockRejectedValueOnce(new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED"));
-    const original = { refreshSession: vi.fn(async () => session) };
-    await expect(overrides.session.functions(original).refreshSession({ userContext: {} }))
-      .rejects.toMatchObject({ type: Session.Error.UNAUTHORISED });
-    expect(session.revokeSession).toHaveBeenCalledOnce();
-  });
-
-  it("logs a refresh denial before revoking and withholds tokens when revocation fails", async () => {
-    vi.mocked(checkSignInMethodRefresh).mockRejectedValueOnce(new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED"));
-    const steps: string[] = [];
-    for (const level of ["warn", "error"] as const) {
-      vi.spyOn(console, level).mockImplementation((line) => { steps.push(JSON.parse(String(line)).event); });
-    }
-    session.revokeSession.mockImplementationOnce(async () => {
-      steps.push("revoke");
-      throw new Error("Core rejected session handle");
+  describe("recheck after creating a session", () => {
+    const denied = () => new DisconnectedSignInMethodError("SIGN_IN_METHOD_DISCONNECTED");
+    let events: Array<Record<string, unknown>>;
+    let revoke: any;
+    beforeEach(() => {
+      events = [];
+      for (const level of ["warn", "error"] as const) {
+        vi.spyOn(console, level).mockImplementation((line) => { events.push(JSON.parse(String(line))); });
+      }
+      revoke = vi.spyOn(Session, "revokeSession").mockResolvedValue(true);
+      vi.mocked(checkSignInMethodAuthentication).mockResolvedValue({
+        gate, method: { thirdParty: { id: "google", userId: "subject" } } } as any);
     });
-    await expect(overrides.session.functions({ refreshSession: async () => session }).refreshSession({ userContext: {} }))
-      .rejects.toMatchObject({ type: Session.Error.UNAUTHORISED, payload: { clearTokens: true } });
-    expect(steps).toEqual(["rownd_disconnect_auth_denied", "revoke", "rownd_disconnect_revocation_failed"]);
-  });
+    const create = (userContext: Record<string, unknown> = {}) => overrides.session.functions({ createNewSession: vi.fn(async () => session) })
+      .createNewSession({ userId: "owner", recipeUserId: recipe, tenantId: "public", userContext });
 
-  it("fails a refresh without revoking when the check cannot read Core", async () => {
-    vi.mocked(checkSignInMethodRefresh).mockRejectedValueOnce(new Error("Core unavailable"));
-    const original = { refreshSession: vi.fn(async () => session) };
-    await expect(overrides.session.functions(original).refreshSession({ userContext: {} })).rejects.toThrow("Core unavailable");
-    expect(original.refreshSession).toHaveBeenCalledOnce();
-    expect(session.revokeSession).not.toHaveBeenCalled();
+    it("reads the identity index once, after creation and outside the request's Core cache", async () => {
+      const cache = { stale: true };
+      const steps: string[] = [];
+      vi.mocked(assertSignInIdentityNotIndexed).mockImplementation(async (_identity, context) => {
+        steps.push("recheck");
+        expect(context!.coreRegion).toBe("eu");
+        expect(context!._default.coreCallCache).toBeUndefined();
+      });
+      const original = { createNewSession: async () => { steps.push("create"); return session; } };
+      const userContext = { coreRegion: "eu", _default: { coreCallCache: cache } };
+      await expect(overrides.session.functions(original).createNewSession({ userId: "owner", recipeUserId: recipe, tenantId: "public", userContext }))
+        .resolves.toBe(session);
+      expect(steps).toEqual(["create", "recheck"]);
+      expect(vi.mocked(assertSignInIdentityNotIndexed).mock.calls[0]![0]).toEqual(identity);
+      expect(revoke).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["passwordless", { recipeId: "passwordless" }], ["guest", { thirdParty: { id: "guest", userId: "guest" } }], ["an unknown method", undefined],
+    ])("adds no read for %s", async (_name, method) => {
+      vi.mocked(checkSignInMethodAuthentication).mockResolvedValue({ gate, method } as any);
+      await expect(create()).resolves.toBe(session);
+      expect(assertSignInIdentityNotIndexed).not.toHaveBeenCalled();
+    });
+
+    it("skips the read when the caller checks policy before publishing", async () => {
+      await expect(create({ [SESSION_POLICY_CHECKED_BY_CALLER]: true })).resolves.toBe(session);
+      expect(assertSignInIdentityNotIndexed).not.toHaveBeenCalled();
+    });
+
+    it("logs, revokes by handle and rejects a method disconnected during creation", async () => {
+      vi.mocked(assertSignInIdentityNotIndexed).mockRejectedValue(denied());
+      await expect(create()).rejects.toMatchObject({ type: Session.Error.UNAUTHORISED, message: "SIGN_IN_METHOD_DISCONNECTED", payload: { clearTokens: true } });
+      expect(revoke.mock.calls).toEqual([["handle", expect.anything()]]);
+      expect(events).toMatchObject([{ event: "rownd_disconnect_auth_denied", step: "create_session" }]);
+    });
+
+    it("gives /migrate the policy error it maps to its own response", async () => {
+      const error = denied();
+      vi.mocked(assertSignInIdentityNotIndexed).mockRejectedValue(error);
+      await expect(create({ rowndMigrationRequestId: "request" })).rejects.toBe(error);
+      expect(revoke).toHaveBeenCalledOnce();
+    });
+
+    it("revokes the session and rethrows when the recheck cannot read Core", async () => {
+      vi.mocked(assertSignInIdentityNotIndexed).mockRejectedValue(new Error("Core unavailable"));
+      await expect(create()).rejects.toThrow("Core unavailable");
+      expect(revoke).toHaveBeenCalledOnce();
+      expect(events).toEqual([]);
+    });
+
+    it.each([
+      ["a denial", denied, { type: Session.Error.UNAUTHORISED }, "SIGN_IN_METHOD_DISCONNECTED"],
+      ["a failed read", () => new Error("Core unavailable"), { message: "Core unavailable" }, "POLICY_CHECK_FAILED"],
+    ])("keeps the original error and logs when revoking after %s fails", async (_name, error, expected, code) => {
+      vi.mocked(assertSignInIdentityNotIndexed).mockRejectedValue(error());
+      revoke.mockRejectedValue(new Error("Core rejected handle"));
+      await expect(create()).rejects.toMatchObject(expected);
+      expect(events.at(-1)).toEqual({ event: "rownd_disconnect_revocation_failed", code, step: "create_session",
+        owner_hash: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    });
   });
 
   it("blocks explicit linking and tenant reassociation before Core writes", async () => {
